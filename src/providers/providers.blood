@@ -27,6 +27,7 @@ priv fn describe(code: str) -> str {
         "curl_missing" => "Install curl and ensure it is available on PATH."
         "denied" => "The provider denied access to this resource."
         "authentication" => "The provider rejected the API credentials."
+        "login_required" => "MiniMax sign-in is unavailable. Run miniblood login and try again."
         "redirect" => "The provider redirected the request. Configure the final endpoint directly."
         "rate_limit" => "The provider rate limit was reached."
         "quota" => "The provider quota is exhausted. Check account limits."
@@ -126,6 +127,17 @@ priv fn exchange(config: std.json.Value, url: str, body: str, sequence: u64, tim
     loop {
         if std.tasks.scope_cancelled() { return HttpReply { code: "cancelled" } }
         let .Some(headers) = request_headers(api, keys[which], extras) else { return HttpReply { code: "bad_headers" } }
+        if mcode.j.text(config, "providerKind") == "minimax-managed" {
+            let region_name = managed_region(url)
+            if region_name.is_empty() || api != MESSAGES { return HttpReply { code: "invalid_url" } }
+            let token = managed_token(mcode.j.text(config, "oauthHelper"), region_name, remaining(timer, budget))
+            if token.is_empty() { return HttpReply { code: "login_required" } }
+            headers.insert("authorization", "Bearer $token")
+            headers.insert("user-agent", "MiniMaxAgent")
+            headers.insert("x-mavis-agent-id", "main")
+            let session = mcode.j.text(config, "sessionId")
+            if !session.is_empty() && !has_controls(session) { headers.insert("x-mavis-session-id", session) }
+        }
         if body.is_empty() && api != GEMINI && !keys[which].is_empty() {
             if !headers.contains("authorization") { headers.insert("authorization", "Bearer ${keys[which]}") }
             if !headers.contains("x-api-key") { headers.insert("x-api-key", keys[which].clone()) }

@@ -1,0 +1,29 @@
+namespace mcode.providers
+
+pub fn managed_base(region_name: str) -> str {
+    if region_name == "cn" { "https://code.minimax.cn/mavis/api/v1/llm/v1" }
+    else { "https://code.minimax.io/mavis/api/v1/llm/v1" }
+}
+
+priv fn managed_region(url: str) -> str {
+    for region_name in ["en", "cn"] {
+        if url == "${managed_base(region_name)}/messages" { return region_name.clone() }
+    }
+    ""
+}
+
+// The helper owns login and refresh. Read a short-lived access token only at
+// request time, through a pipe. Never put it in config, argv or the environment.
+priv fn managed_token(helper: str, region_name: str, ms: u64) -> str needs { std.sys.Process } {
+    if !helper.starts_with("/") || ms == 0 { return "" }
+    let cmd = std.sys.command(helper)
+    cmd.args = [region_name.clone()]
+    cmd.timeout_ns = std.num.min<u64>(ms, 30000) * 1000000
+    let .Ok(reply) = try std.sys.run_bytes(cmd, 32768) else { return "" }
+    if reply.timed_out || reply.truncated || reply.spawn.is_some() { return "" }
+    let .Code { code } = reply.status else { return "" }
+    if code != 0 { return "" }
+    let token = std.sys.decode_utf8_lossy(reply.stdout).trim()
+    if has_controls(token) || token.contains(" ") { return "" }
+    token
+}

@@ -2,7 +2,7 @@
 
 The [66 CLI scenarios](parity.md) make 74 CLI invocations per executable. Of those, 64 run `exec` (including help, invalid inputs and review), eight run `provider`, one prints root help and one prints the version. **No scenario opens the terminal UI or starts ACP.** Of the 17 tools advertised in the official `exec.json` capture, six return a tool result to the scripted model.
 
-The biggest gaps for interactive work are managed sign-in and Token Plan, remote MCP authorization, marketplace installs, live steering and queued agent follow-ups. For automation, check permission gates, session portability and the [PTC subset](ptc.md) before relying on an upstream workflow. The [SDK workflows](../tests/workflows/README.md), [Desktop bridge tests](bridge.md), [plugin checks](plugins.md) and [PTC comparison](../tests/ptc_parity/README.md) are separate from the 66 scenarios.
+The native binary can use a [Token Plan through an external OAuth helper](../README.md). Built-in sign-in, remote MCP authorization, marketplace installs, live steering and queued agent follow-ups remain gaps. For automation, check permission gates, session portability and the [PTC subset](ptc.md) before relying on an upstream workflow. The [SDK workflows](../tests/workflows/README.md), [Desktop bridge tests](bridge.md), [plugin checks](plugins.md) and the [PTC comparison](../tests/ptc_parity/README.md) are separate from the 66 scenarios.
 
 This inventory records implementation scope. **Supported** means the stated operation has a test. **Limited** means a subset works, with the boundary stated in the row. **Missing** means the upstream operation is unavailable, even if the spelling is recognized. Evidence names point to [scenarios](../parity/cases.py), [Python tests](../tests) or Blood files by basename. A source reference identifies where to inspect a decision or omission. Only running the relevant checks can establish a result for a build.
 
@@ -97,11 +97,13 @@ The [agent configuration](https://github.com/MiniMax-AI/minimax-code/blob/17405e
 | `save_run_code_script` | missing | `ptc_children.blood` | No saved PTC scripts. |
 | `website_deploy` | missing | `runtime_tools.blood` | No managed publishing. |
 
-| Matrix | Status | Evidence | Missing managed operations |
+The [managed tools worker](../support/managed/README.md) runs the pinned upstream implementations. The [worker suite](../support/managed/test.cjs) exercises every tool with simulated transfers and API responses. The native CLI tests cover registration, dispatch and permission gates.
+
+| Matrix | Status | Evidence | Scope with the worker |
 | --- | --- | --- | --- |
-| `images_understand` `image_synthesize` `images_search_and_download` `image_reverse_search` | missing | `runtime_tools.blood` | Image analysis, generation and search. Attachments are a different path. |
-| `submit_video_generation` `query_video_generation` `gen_videos` `batch_text_to_video` `batch_image_to_video` `videos_understand` | missing | `runtime_tools.blood` | Video generation, job management and analysis. |
-| `get_voice_list` `batch_text_to_audio` `batch_text_to_music` `synthesize_speech` `batch_synthesize_speech` `audios_understand` `transcribe_audio` | missing | `runtime_tools.blood` | Voices, audio generation, analysis and transcription. |
+| `images_understand` `image_synthesize` `images_search_and_download` `image_reverse_search` | limited | `runtime_managed.blood` `test_managed.py` | Image analysis, generation and search with workspace files. |
+| `submit_video_generation` `query_video_generation` `gen_videos` `batch_text_to_video` `batch_image_to_video` `videos_understand` | limited | `runtime_managed.blood` `test_managed.py` | Submit and query jobs, batch generation and video analysis. |
+| `get_voice_list` `batch_text_to_audio` `batch_text_to_music` `synthesize_speech` `batch_synthesize_speech` `audios_understand` `transcribe_audio` | limited | `runtime_managed.blood` `test_managed.py` | Voices, audio generation, analysis and transcription. |
 
 The [namespace registry](https://github.com/MiniMax-AI/minimax-code/blob/17405ed74dc78f592f16e0e486ec6330f31879fc/packages/agent-tools/src/shared/builtin-tool-namespaces.ts) groups tools by host capability. These rows describe model-facing families, including Desktop-only groups. Actual availability depends on the host, agent, enabled features and skills.
 
@@ -118,6 +120,7 @@ Additional examples outside the extracted registries depend on the host or turn.
 - [Bunny](bunny.md) has [local `working_state` and foreground `assignment_create`](../tests/test_bunny.py), without remote assignments or continuations.
 - Blood uses response markers for `/goal`. The [goal tools](https://github.com/MiniMax-AI/minimax-code/blob/17405ed74dc78f592f16e0e486ec6330f31879fc/packages/agent-modules/goal/src/tool-defs.ts) `get_goal` and `update_goal` are missing.
 - The [upstream browser](https://github.com/MiniMax-AI/minimax-code/blob/17405ed74dc78f592f16e0e486ec6330f31879fc/packages/agent-tools/src/desktop/builtin-browser-defs.ts) and its `run_script` action are missing. [Web fetch](web.md) reads HTTP responses without a browser.
+- The worker provides all 12 [Desktop Space tools](https://github.com/MiniMax-AI/minimax-code/blob/17405ed74dc78f592f16e0e486ec6330f31879fc/packages/agent-tools/src/space/tool-names.ts) for cloud Drive access and [signed object storage transfers](https://github.com/MiniMax-AI/minimax-code/blob/17405ed74dc78f592f16e0e486ec6330f31879fc/packages/agent-tools/src/cloud/matrix-tools/file-transfer.ts) for media. Bunny task spaces remain local.
 
 ## Verify the inventory
 

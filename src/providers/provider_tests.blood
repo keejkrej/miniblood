@@ -37,6 +37,16 @@ priv fn example_stream(api: str, raw: str) -> std.json.Value fails { BadReply } 
     result
 }
 
+test "managed tokens are restricted to exact regional message endpoints" {
+    for name in ["en", "cn"] {
+        let url = endpoint(MESSAGES, managed_base(name), "test", true)
+        assert managed_region(url) == name
+        assert managed_region("$url?redirect=1").is_empty()
+    }
+    assert managed_region("https://code.minimax.io.example.org/mavis/api/v1/llm/v1/messages").is_empty()
+    assert managed_region("http://code.minimax.io/mavis/api/v1/llm/v1/messages").is_empty()
+}
+
 test "provider URL normalization preserves protocol paths and rejects non-HTTP targets" {
     assert endpoint(CHAT, "https://gw.example/v1/responses/", "m", true) == "https://gw.example/v1/chat/completions"
     assert endpoint(RESPONSES, "https://gw.example/chat/completions", "m", true) == "https://gw.example/responses"

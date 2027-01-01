@@ -1,0 +1,15 @@
+{
+  "name": "miniblood-managed-tools",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test.cjs"
+  },
+  "devDependencies": {
+    "@sinclair/typebox": "0.34.52",
+    "esbuild": "0.28.2",
+    "typebox": "1.1.38",
+    "undici": "8.10.2",
+    "zod": "3.25.76"
+  }
+}

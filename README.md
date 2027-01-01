@@ -35,6 +35,30 @@ The last command checks a saved answer, a file read and a resumed conversation
 using a scripted server on `127.0.0.1`, disposable profiles and synthetic keys.
 Add `--report -` to inspect requests and results.
 
+## Browser sign-in through a launcher
+
+The native binary can use an external MiniMax OAuth helper. The launcher
+handles browser sign-in, sign-out and refresh. Set `MINIBLOOD_OAUTH_HELPER`
+to the absolute path of a trusted executable and select
+`minimaxModelSource: token_plan` in the profile. For each model request the
+binary passes the helper one argument, `cn` or `en`. The helper must write
+only a short-lived access token to stdout and exit successfully. Keep
+refresh tokens in the helper's credential store. The binary sends the bearer
+token only to the matching MiniMax Code messages endpoint and ignores
+saved provider URLs and headers for this route.
+
+The repository does not bundle an OAuth helper. Running `./mcode login`
+directly is unsupported. An API key remains sufficient for direct API access.
+
+## Media and Space
+
+The optional [managed tools worker](support/managed/README.md) adds the
+17 MiniMax media tools and 12 Space tools to a managed account session.
+In an interactive terminal, ask the agent to list your voices, check your
+Space quota, or generate an image in a workspace file. In the default
+`smart` mode, review the arguments and approve each call individually.
+Generation can use account credits. Input files may be uploaded to MiniMax.
+
 ## Bring your own key
 
 **These examples send requests to a real provider and can incur charges.**
@@ -237,8 +261,8 @@ refresh and normalization. Separate tests exercise the terminal, ACP and
 
 ## Known limits
 
-The port uses API keys. MiniMax account sign-in, OAuth, Token Plan
-authentication, managed cloud services and automatic updates are unavailable.
+Browser sign-in requires an external launcher and helper. Media and Space
+require the optional worker and account access. Automatic updates are unavailable.
 The [Desktop bridges](docs/bridge.md) support read-only `app-server` queries
 and local `ppt preview` requests. The desktop app itself is outside the port.
 Live model quality, service reliability and other operating systems remain

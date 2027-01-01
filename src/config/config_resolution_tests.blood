@@ -131,6 +131,23 @@ test "keyless loopback and named environment settings" {
     }
 }
 
+test "browser login ignores saved endpoints, credentials and headers, and keeps API billing separate" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIBLOOD_OAUTH_HELPER", "/private/helper")
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-token")
+        let config = "minimaxModelSource: token_plan\nprovider:\n  minimax:\n    options: {baseURL: 'https://unrelated.invalid', apiKey: secret, headers: {Authorization: bad}}\n"
+        let resolved = resolve_text(config, mcode.j.obj())?
+        assert mcode.j.text(resolved, "providerKind") == "minimax-managed"
+        assert mcode.j.text(resolved, "baseURL") == "https://code.minimax.io/mavis/api/v1/llm/v1"
+        assert mcode.j.text(resolved, "oauthHelper") == "/private/helper"
+        assert mcode.j.text(resolved, "apiKey").is_empty()
+        assert mcode.j.get(resolved, "headers") == mcode.j.obj()
+        let api = resolve_text(config, mcode.j.fields([("model", .Str("minimax_api/MiniMax-M3"))]))?
+        assert mcode.j.text(api, "oauthHelper").is_empty()
+        assert mcode.j.text(api, "apiKey") == "ambient-token"
+    }
+}
+
 test "saved API key never overrides an explicitly selected Token Plan" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-token")

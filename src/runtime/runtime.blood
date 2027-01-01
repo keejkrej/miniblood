@@ -121,6 +121,9 @@ priv fn drive_with_jobs(mut session: std.json.Value, opts: std.json.Value, confi
         let pinned = mcode.j.put(opts, "workspaceIdentity", .Str(hook_root))
         setup_tools(root, pinned, todos, events, guarded, jobs.enabled(opts))
     }
+    if !guarded && delegate_enabled(opts) && mcode.j.text(config, "providerKind") == "minimax-managed" {
+        register_managed(mut tools, config)
+    }
     if carry && ledger.owner == events.session {
         mcode.tools.restore_reads(mut tools.state, ledger.reads)
     }

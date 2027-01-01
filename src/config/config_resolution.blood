@@ -181,11 +181,21 @@ priv fn select_effort(root: std.json.Value, opts: std.json.Value, model: std.jso
 priv fn resolve_from(root: std.json.Value, opts: std.json.Value) -> std.json.Value needs { std.sys.Env } fails { Problem } {
     let selection = select_model(root, opts)?
     let id = selection.id.clone()
-    let entry = provider_entry(root, id)
+    // Only the launcher can enable browser credentials. Never inherit a saved
+    // endpoint, header, or key from a provider with the same name.
+    let helper = env("MINIBLOOD_OAUTH_HELPER")
+    let managed = (id == "minimax" || id == "minimax_oauth") && helper.starts_with("/")
+    let entry = if managed {
+        let region_name = if mcode.j.text(root, "region") == "cn" { "cn" } else { "en" }
+        mcode.j.fields([
+            ("name", .Str("MiniMax OAuth")), ("models", builtin_models()),
+            ("options", mcode.j.fields([("baseURL", .Str(mcode.providers.managed_base(region_name)))])),
+        ])
+    } else { provider_entry(root, id) }
     let options = mcode.j.get(entry, "options")
     let auth = mcode.j.text(options, "authMode")
-    if id == "minimax_oauth" || id == "minimax" || auth == "managed-login" || auth == "oauth" ||
-        mcode.j.text(entry, "kind") == "oauth" {
+    if !managed && (id == "minimax_oauth" || id == "minimax" || auth == "managed-login" || auth == "oauth" ||
+        mcode.j.text(entry, "kind") == "oauth") {
         fail Problem { message: "Managed login is unavailable. Use minimax_api with an API key or choose a custom provider.", code: "AUTH_UNSUPPORTED" }
     }
     if !(entry is .Object { .. }) || !enabled(entry) {
@@ -200,7 +210,7 @@ priv fn resolve_from(root: std.json.Value, opts: std.json.Value) -> std.json.Val
     let url = mcode.j.text(options, "baseURL").trim()
     if !valid_api(api) { fail problem("Unsupported provider API format.") }
     if !checked_url(url) { fail problem("Provider baseURL must be HTTP or HTTPS without credentials, query or fragment.") }
-    let api_keys = credentials(options, url)?
+    let api_keys: Vec<std.json.Value> = if managed { [] } else { credentials(options, url)? }
     let headers = merge_headers(options, model)?
     let variant = variant_for(model, selection.variant)
     let effort = select_effort(root, opts, model, variant)?
@@ -210,8 +220,8 @@ priv fn resolve_from(root: std.json.Value, opts: std.json.Value) -> std.json.Val
     let context = positive(mcode.j.num(limit, "context"), 512000)
     let timeout = positive(mcode.j.num(opts, "timeoutMs"), positive(mcode.j.num(options, "timeout"), 120000))
     let max_tokens = positive(mcode.j.num(opts, "maxTokens"), positive(mcode.j.num(limit, "output"), positive(mcode.j.num(options, "maxTokens"), 16384)))
-    let source = if id.starts_with(CUSTOM) { "custom_provider" } else if id == "minimax_api" { "minimax_api" } else { "provider" }
-    let kind = if id == "minimax_api" { "minimax-api-key" } else { "custom" }
+    let source = if managed { "token_plan" } else if id.starts_with(CUSTOM) { "custom_provider" } else if id == "minimax_api" { "minimax_api" } else { "provider" }
+    let kind = if managed { "minimax-managed" } else if id == "minimax_api" { "minimax-api-key" } else { "custom" }
     let result = mcode.j.fields([
         ("provider", .Str(provider_key(id))), ("providerId", .Str(id.clone())), ("providerSource", .Str(source)),
         ("providerKind", .Str(kind)), ("providerName", .Str(first([mcode.j.text(entry, "name"), provider_key(id)]))),
@@ -224,6 +234,7 @@ priv fn resolve_from(root: std.json.Value, opts: std.json.Value) -> std.json.Val
         ("supportImage", .Bool(image_support(model))), ("capabilities", mcode.j.get(model, "capabilities")),
         ("compat", mcode.j.get(model, "compat")), ("effort", .Str(effort)),
     ])
+    if managed { result = mcode.j.put(result, "oauthHelper", .Str(helper)) }
     for key in ["outputSchema", "temperature", "stream", "sessionId"] {
         let value = mcode.j.get(opts, key)
         if !(value is .Null) { result = mcode.j.put(result, key, value) }
