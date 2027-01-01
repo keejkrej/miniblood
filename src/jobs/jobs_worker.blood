@@ -1,0 +1,132 @@
+namespace mcode.jobs
+
+priv fn answer(content: str, details: std.json.Value, failed: bool) -> std.json.Value {
+    mcode.j.fields([
+        ("content", .Str(content.clone())), ("details", details.clone()), ("isError", .Bool(failed)),
+    ])
+}
+
+priv fn refused(reason: str) -> std.json.Value {
+    answer("<task_error>$reason</task_error>", mcode.j.obj(), true)
+}
+
+priv fn stopped(pool: Pool, id: str) -> bool {
+    if std.tasks.scope_cancelled() { return true }
+    pool.tasks.with { mut rows =>
+        for row in rows {
+            if row.id == id { break row.status != "running" }
+        } else { true }
+    }
+}
+
+priv fn append_output(mut row: Record, piece: str) {
+    let room = MAX_OUTPUT - row.output.len()
+    let end = piece.floor_char_boundary(std.num.min(room, piece.len()))
+    row.output.push(piece[0..end])
+    if end < piece.len() { row.truncated = true }
+}
+
+priv fn publish(pool: Pool, id: str, piece: str) {
+    pool.tasks.with { mut rows =>
+        for row in mut rows {
+            if row.id == id && row.status == "running" { append_output(mut row, piece); break }
+        }
+    }
+    let _ = pool.changed.try_send(())
+}
+
+priv fn finish(pool: Pool, id: str, result: std.json.Value) {
+    let metadata = mcode.j.get(result, "details")
+    let failed = mcode.j.flag(result, "isError")
+    pool.tasks.with { mut rows =>
+        for row in mut rows {
+            if row.id != id { continue }
+            if row.status == "stopping" || std.tasks.scope_cancelled() { row.status = "canceled" }
+            else if failed { row.status = "failed" }
+            else { row.status = "succeeded" }
+            if failed && row.output.is_empty() { append_output(mut row, mcode.j.text(result, "content")) }
+            if metadata.is_object() {
+                row.truncated = row.truncated || mcode.j.flag(metadata, "truncated")
+                row.execution = metadata.clone()
+            }
+            break
+        }
+    }
+    let _ = pool.changed.try_send(())
+}
+
+priv fn execute(pool: Pool, id: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let pending: Option<Request> = pool.tasks.with { mut rows =>
+        let _ = expire(mut rows)
+        for row in mut rows {
+            if row.id == id && row.status == "queued" && row.pending.is_some() {
+                row.status = "running"
+                break row.pending.take()
+            }
+        } else { .None }
+    }
+    let .Some(item) = pending else { return }
+    let elapsed = item.created.elapsed_ms()
+    if elapsed >= item.timeout_ms {
+        let facts = mcode.j.fields([("timedOut", .Bool(true)), ("durationMs", mcode.j.n(elapsed))])
+        finish(pool, id, answer("The command deadline elapsed in the queue.", facts, true))
+        return
+    }
+    let state = mcode.tools.State {
+        sandbox: item.sandbox.clone(), workspace_root: item.root.clone(),
+        workspace_identity: item.identity.clone(), private_paths: item.protected.clone(),
+        data_dir: item.data_dir.clone(), timeout_ms: item.timeout_ms - elapsed,
+    }
+    let result = mcode.tools.background_shell(state, item.args, || stopped(pool, id)) { piece =>
+        publish(pool, id, piece)
+    }
+    finish(pool, id, result)
+}
+
+/// Called only after the runtime's normal Bash authorization and hooks.
+pub fn start(pool: Pool, owner: str, root: str, state: mcode.tools.State, args: std.json.Value, permission: str) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if !pool.running || owner.is_empty() || pool.queue.is_closed() || std.tasks.scope_cancelled() {
+        return refused("Background shell execution is unavailable.")
+    }
+    let timeout = mcode.tools.background_timeout(state, args, permission)
+    if timeout == 0 { return refused("A valid background command, shell approval and an active sandbox are required.") }
+    if (std.sys.Fs.resolve(root) ?? "") != state.workspace_root {
+        return refused("The approved workspace changed before admission.")
+    }
+    let created = std.time.Timer.start()
+    let uuid = std.Uuid.v7() catch {
+        std.os.Errno { .. } => return refused("Could not allocate a task ID."),
+    }
+    let id = "bash-${uuid.text()}"
+    let title = mcode.j.text(args, "description").trim().replace("\n", " ").replace("\r", " ")
+    if title.len() > 512 { title = title[0..title.floor_char_boundary(512)].clone() }
+    if title.is_empty() { title = "Bash command" }
+    let request = Request {
+        root: state.workspace_root.clone(), identity: state.workspace_identity.clone(),
+        sandbox: state.sandbox.clone(), data_dir: state.data_dir.clone(), protected: state.private_paths.clone(),
+        args: mcode.j.put(args, "description", .Str(title.clone())), created, timeout_ms: timeout,
+    }
+    let admitted = pool.tasks.with { mut rows =>
+        let _ = expire(mut rows)
+        let occupied: u64 = 0
+        for row in rows { if active(row.status) { occupied += 1 } }
+        if rows.len() >= MAX_TASKS || occupied >= MAX_ACTIVE || std.tasks.scope_cancelled() { false }
+        else {
+            rows.push(Record { owner: owner.clone(), id: id.clone(), title: title.clone(), pending: .Some(request.clone()) })
+            true
+        }
+    }
+    if !admitted { return refused("Background task limit reached or the turn was cancelled.") }
+    if pool.queue.try_send(id.clone()).is_err() {
+        pool.tasks.with { mut rows =>
+            for i in 0..rows.len() {
+                if rows[i].id == id { let _ = rows.swap_remove(i) ?? break; break }
+            }
+        }
+        return refused("The background queue is full or closed.")
+    }
+    let details = mcode.j.fields([("task_id", .Str(id.clone())), ("status", .Str("queued"))])
+    answer("<task_background task_id=\"$id\">\nQueued a sandboxed command. Collect its output with task_output before leaving this session.\n</task_background>", details, false)
+}

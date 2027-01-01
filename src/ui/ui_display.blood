@@ -1,0 +1,373 @@
+namespace mcode.ui
+
+priv fn visible(shell: Shell, cmd: str) -> bool {
+    if shell.input.side && !side_command(cmd) { return false }
+    if mcode.j.text(shell.opts, "mode") == "lightweight" && workspace_command(cmd) { return false }
+    if cmd == "/jobs" || cmd == "/stop" || cmd == "/output" { return mcode.jobs.requested(shell.opts) }
+    let bunny = mcode.j.flag(shell.opts, "bunny")
+    if cmd == "/space" || cmd == "/new-bunny" { return bunny }
+    !bunny || (cmd != "/new" && cmd != "/clear" && cmd != "/fork")
+}
+
+priv fn commands(shell: Shell) -> Vec<str> {
+    let all: Vec<str> = [
+        "/help", "/theme", "/hotkeys", "/copy", "/plugins", "/mcp", "/status", "/doctor", "/config",
+        "/model", "/provider", "/advisor", "/permission", "/plan", "/goal", "/review", "/init",
+        "/new", "/clear", "/new-bunny", "/space", "/sessions", "/resume", "/continue", "/rename", "/history", "/fork",
+        "/parent", "/rewind", "/edit", "/retry", "/btw", "/side", "/transcript", "/export",
+        "/context", "/compact", "/usage", "/tasks", "/jobs", "/stop", "/output", "/skills", "/reload", "/quit", "/exit",
+    ]
+    let options: Vec<str> = []
+    for cmd in all { if visible(shell, cmd) { options.push(cmd.clone()) } }
+    if shell.input.side { return options }
+    for skill in shell.skills {
+        let name = "/${mcode.j.text(skill, "name")}"
+        if single_line(name) == name && !options.contains(name) { options.push(name) }
+    }
+    options
+}
+
+priv fn help(shell: Shell) -> str {
+    let lines: Vec<str> = [
+        "MiniMax Code  ·  Commands",
+        "",
+        "  /status                  Session, workspace and model",
+        "  /doctor                  Check local configuration and model settings",
+        "  /config                  Show effective configuration without credentials",
+        "  /model [provider/model]  Show or change the current model",
+        "  /advisor [model|off]     Inspect or set the review advisor",
+        "  /permission [mode]       read, ask, smart, full or off",
+        "  /plan [on|off|view]      Toggle read-only planning or read the last plan",
+        "  /review                  Review uncommitted changes",
+        "  /init                    Ask the agent to create AGENTS.md",
+        "  /skills [query]          List skills. Run one with /name [instructions]",
+        "  /plugins                 List installed local plugins",
+        "  /mcp [server]            Check MCP server configuration",
+        "  /reload                  Refresh the skill catalog and configuration",
+        "",
+        "  /new or /clear           Start another conversation",
+        "  /new-bunny [prompt]      Reset chat, keeping spaces and working state",
+        "  /space [name|id|clear]   List spaces or select one",
+        "  /sessions [query]        List saved conversations in this workspace",
+        "  /resume <id|number>      Restore a session, or /continue for the latest",
+        "  /rename <title>          Set the session title",
+        "  /fork [title]            Copy this conversation to a new session",
+        "  /btw [question]          Open a temporary side conversation",
+        "  /parent                  Return to the main conversation",
+        "  /history                 Show earlier prompts",
+        "  /rewind [turns]          Drop recent turns, leaving files alone",
+        "  /edit <new prompt>       Replace the most recent turn",
+        "  /retry                   Retry the last failed request",
+        "  /goal [objective]        Run up to 3 turns. See /goal help for controls",
+        "  /transcript [query]      View or search the conversation",
+        "  /export [path.md]        Save a new Markdown transcript",
+        "  /copy                    Copy the last reply via the terminal",
+        "",
+        "  /context   /compact      Inspect or condense conversation history",
+        "  /usage     /tasks        Show token counts or current tasks",
+        "  /jobs [id]               Check background shell tasks",
+        "  /output <id> [offset]    Read background command output",
+        "  /stop <id>               Cancel a background shell task",
+        "  !cmd or !!cmd            Run locally in full mode. !! omits history",
+        "  /theme [color|plain]     Change colors for this session",
+        "  /hotkeys                 View all editing shortcuts",
+        "  /quit or /exit           End the session",
+        "",
+        "  ↑ ↓  history    Tab  complete    Shift+Tab  plan    Ctrl+D  quit",
+        "  Ctrl+/  side    Ctrl+J  newline    Ctrl+R  retry or search history",
+    ]
+    let active: Vec<str> = []
+    for line in lines {
+        let start = line.trim()
+        if start.starts_with("/") && !visible(shell, command(start).0) { continue }
+        if start.starts_with("!") && (shell.input.side || mcode.j.text(shell.opts, "mode") == "lightweight") { continue }
+        active.push(line.clone())
+    }
+    std.text.join(active, "\n")
+}
+
+priv fn paint(color: bool, code: str, text: str) -> str {
+    if color { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = emit("$text\n")
+}
+
+priv fn info(text: str) needs { std.sys.Stdio } {
+    say(safe_text(text))
+}
+
+priv fn warn(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mcode  ${safe_text(text)}")
+}
+
+priv fn theme_label(enabled: bool, text: str) -> str {
+    paint(enabled, "1;38;5;210", text)
+}
+
+priv fn prompt(shell: Shell) -> str {
+    if shell.input.side { return paint(shell.color, "1;36", "◇ ") }
+    if mcode.j.flag(shell.opts, "plan") { return paint(shell.color, "1;33", "△ ") }
+    theme_label(shell.color, "› ")
+}
+
+priv fn show_start(shell: Shell) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cwd = single_line(mcode.j.text(shell.opts, "cwd"))
+    let permission = mcode.j.text(shell.opts, "permission")
+    let config = mcode.config.resolve(shell.opts)
+    let id = mcode.j.text(shell.session, "id")
+    let model = active_model(shell, config)
+    say("")
+    say("  ${theme_label(shell.color, "▟▙ ▟▙  MiniMax Code")}  ${paint(shell.color, "2", "Blood")}")
+    say("  ${paint(shell.color, "2", cwd)}")
+    let err = mcode.j.text(config, "error")
+    if err.is_empty() { info("  $model  ·  $permission") }
+    else {
+        info("  Offline  ·  $permission")
+        info("  ${single_line(err)}")
+    }
+    if mcode.j.flag(shell.opts, "bunny") { info("  Bunny  ·  /space  select    /new-bunny  reset") }
+    if mcode.j.flag(shell.session, "resumed") {
+        info("  Resumed ${mcode.j.text(shell.session, "title")}  ·  $id")
+        show_recent(shell)
+    }
+    say("")
+    let hint = if mcode.j.text(shell.opts, "mode") == "lightweight" {
+        "/help  commands    /history  prompts    /new  start over"
+    } else { "/help  commands    /sessions  resume    /plan  read-only" }
+    say("  ${paint(shell.color, "2", hint)}")
+    say("")
+}
+
+priv fn last_reply(session: std.json.Value) -> str {
+    let history = mcode.j.list(mcode.j.get(session, "messages"))
+    let at = history.len()
+    while at > 0 {
+        at -= 1
+        let msg = history[at]
+        if mcode.j.text(msg, "role") != "assistant" { continue }
+        let text = message_text(msg)
+        if !text.trim().is_empty() { return text }
+    }
+    ""
+}
+
+priv fn show_recent(shell: Shell) needs { std.sys.Stdio } {
+    if !shell.raw { return }
+    let text = last_reply(shell.session).trim()
+    if !text.is_empty() {
+        let end = text.floor_char_boundary(std.num.min(text.len(), 640))
+        let line = single_line(text[0..end])
+        let preview = fit(line, 128)
+        let more = if end != text.len() || preview.len() < line.len() { "…" } else { "" }
+        say("  ${paint(shell.color, "2", "Last reply")}  $preview$more")
+    }
+    let goal = mcode.j.get(shell.session, "goal")
+    let state = mcode.j.text(goal, "status")
+    if state == "paused" || state == "blocked" {
+        info("  Goal $state  ·  /goal for details, /goal resume to continue")
+    }
+}
+
+priv fn active_model(shell: Shell, config: std.json.Value) -> str {
+    let override = mcode.j.text(shell.opts, "model")
+    if !override.is_empty() { return single_line(override) }
+    let model = mcode.j.text(config, "model")
+    let provider = mcode.j.text(config, "providerId")
+    if !provider.is_empty() { return single_line("$provider/$model") }
+    if model.is_empty() { "No model configured" } else { single_line(model) }
+}
+
+priv fn show_status(shell: Shell) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let conf = mcode.config.resolve(shell.opts)
+    let mode = if shell.input.side { "read" } else if mcode.j.flag(shell.opts, "plan") { "plan (read only)" } else { mcode.j.text(shell.opts, "permission") }
+    let title = mcode.j.text(shell.session, "title")
+    info("Session     ${mcode.j.text(shell.session, "id")}")
+    if !title.is_empty() { info("Title       $title") }
+    if shell.input.side { info("Side chat   Temporary. Use /parent to return.") }
+    if mcode.j.flag(shell.opts, "bunny") {
+        let space = mcode.j.text(shell.opts, "spaceId")
+        if space.is_empty() { info("Bunny       No space selected") } else { info("Bunny       $space") }
+    }
+    info("Workspace   ${mcode.j.text(shell.opts, "cwd")}")
+    info("Model       ${active_model(shell, conf)}")
+    info("Permission  $mode")
+    let sandbox = mcode.j.text(shell.opts, "sandbox")
+    if !sandbox.is_empty() && sandbox != "off" { info("Sandbox     $sandbox") }
+    let api = mcode.j.text(conf, "api")
+    if !api.is_empty() { info("Protocol    $api") }
+    let err = mcode.j.text(conf, "error")
+    if !err.is_empty() { warn(err) }
+}
+
+priv fn show_config(shell: Shell, details: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let view = mcode.config.inspect(shell.opts)
+    let code = mcode.j.text(view, "code")
+    let status = if code.is_empty() { "VALID" } else { "ISSUES" }
+    let title = if details { "Effective configuration" } else { "Configuration check" }
+    info("$title  ·  $status")
+    let path = single_line(mcode.j.text(view, "path"))
+    if !path.is_empty() { info("Path              $path") }
+    let presence = match mcode.j.get(view, "present") {
+        .Bool(true) => "Present",
+        .Bool(false) => "Missing",
+        _ => "Unavailable",
+    }
+    info("Config file       $presence")
+    if details {
+        info("Data directory    ${single_line(mcode.j.text(shell.opts, "dataDir"))}")
+        if !mcode.j.get(view, "customProviders").is_null() {
+            info("Custom providers  ${mcode.j.num(view, "customProviders")}")
+        }
+    }
+    if code.is_empty() {
+        info("Model             ${single_line(mcode.j.text(view, "sessionModel"))}")
+        info("Provider          ${single_line(mcode.j.text(view, "providerId"))}")
+        if details { info("Protocol          ${mcode.j.text(view, "api")}") }
+    } else {
+        let action = match code {
+            "CONFIG_READ_FAILED" => "Check the file path, permissions and symbolic links.",
+            "CONFIG_PARSE_FAILED" | "CONFIG_ROOT_INVALID" => "Use a UTF-8 YAML or JSON object.",
+            "PROVIDER_NOT_FOUND" | "MODEL_NOT_FOUND" => "Use /model to select an enabled provider and model.",
+            "AUTH_UNSUPPORTED" => "Choose an API key or a custom provider. Managed login is unavailable.",
+            "API_KEY_MISSING" => "Set the provider API key or configure a provider with mcode provider add.",
+            _ => "Check the model, provider settings and environment references.",
+        }
+        info("Issue             $code")
+        info("Next step         $action")
+    }
+    info("Read only · no files changed")
+}
+
+priv fn show_usage(session: std.json.Value) needs { std.sys.Stdio } {
+    let usage = mcode.j.get(session, "usage")
+    if usage.is_null() { info("No token usage reported yet."); return }
+    let sent = mcode.j.num(usage, "inputTokens")
+    let got = mcode.j.num(usage, "outputTokens")
+    let total = mcode.j.num(usage, "totalTokens")
+    info("Tokens  $sent input  ·  $got output  ·  $total total")
+}
+
+priv fn show_context(shell: Shell) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let messages = mcode.j.list(mcode.j.get(shell.session, "messages"))
+    let users: u64 = 0
+    let tools: u64 = 0
+    for message in messages {
+        let role = mcode.j.text(message, "role")
+        if role == "user" { users += 1 }
+        if role == "tool" { tools += 1 }
+    }
+    let approx = mcode.runtime.estimate(messages)
+    let limit = mcode.j.num(mcode.config.resolve(shell.opts), "contextLimit")
+    let budget = if limit == 0 { "" } else { "  ·  $limit token window" }
+    info("History  ${messages.len()} messages  ·  $users prompts  ·  $tools tool results")
+    info("Estimated history size  $approx tokens$budget")
+}
+
+priv fn show_tasks(session: std.json.Value) needs { std.sys.Stdio } {
+    let items = mcode.j.list(mcode.j.get(session, "todos"))
+    if items.is_empty() { info("No tasks yet."); return }
+    for item in items {
+        let mark = match mcode.j.text(item, "status") {
+            "completed" => "✓",
+            "in_progress" => "→",
+            _ => "○",
+        }
+        let text = mcode.j.text(item, "content")
+        info("$mark  $text")
+    }
+}
+
+priv fn message_text(msg: std.json.Value) -> str {
+    let content = mcode.j.get(msg, "content")
+    if content.is_str() { return mcode.j.strval(content) }
+    let lines: Vec<str> = []
+    for part in mcode.j.list(content) {
+        if mcode.j.text(part, "type") == "text" {
+            lines.push(mcode.j.text(part, "text"))
+        } else { lines.push("[attachment]") }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn transcript(session: std.json.Value, filter: str) -> str {
+    let query = std.text.ascii_lower_str(filter)
+    let entries: Vec<str> = []
+    for message in mcode.j.list(mcode.j.get(session, "messages")) {
+        let role = mcode.j.text(message, "role")
+        let name = match role {
+            "user" => "You",
+            "assistant" => "MiniMax Code",
+            "tool" => "Tool result",
+            _ => "Context",
+        }
+        let text = message_text(message)
+        for call in mcode.j.list(mcode.j.get(message, "tool_calls")) {
+            let f = mcode.j.get(call, "function")
+            if !text.is_empty() { text.push("\n") }
+            text.push("Tool call  ${mcode.j.text(f, "name")}  ${mcode.j.text(f, "arguments")}")
+        }
+        if query.is_empty() || std.text.ascii_lower_str(text).contains(query) {
+            entries.push("## $name\n\n$text")
+        }
+    }
+    std.text.join(entries, "\n\n")
+}
+
+priv fn show_history(session: std.json.Value) needs { std.sys.Stdio } {
+    let n: u64 = 0
+    for msg in mcode.j.list(mcode.j.get(session, "messages")) {
+        if mcode.j.text(msg, "role") != "user" { continue }
+        n += 1
+        let text = fit(single_line(message_text(msg)), 100)
+        info("  $n  $text")
+    }
+    if n == 0 { info("No prompts in this session.") }
+}
+
+priv fn show_answer(text: str, color: bool) needs { std.sys.Stdio } {
+    let clean = safe_text(text)
+    if !color { say(clean); return }
+    let code = false
+    for line in clean.lines() {
+        let fence = line.starts_with("```")
+        if fence { code = !code }
+        if fence { say(paint(true, "2", line)) }
+        else if code { say(paint(true, "38;5;116", line)) }
+        else if line.starts_with("#") { say(paint(true, "1", line)) }
+        else { say(line) }
+    }
+}
+
+priv fn show_models(shell: Shell, providers: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let snapshot = mcode.config.snapshot(shell.opts)
+    let error = mcode.j.text(snapshot, "error")
+    if !error.is_empty() { warn(error); return }
+    let selected = active_model(shell, mcode.config.resolve(shell.opts))
+    info("Current model  $selected")
+    for p in mcode.j.list(mcode.j.get(snapshot, "providers")) {
+        let id = mcode.j.text(p, "providerId")
+        if providers {
+            let state = if !mcode.j.flag(p, "enabled") { "disabled" }
+                else if mcode.j.flag(p, "hasApiKey") { "key configured" } else { "no key" }
+            info("  $id  ·  ${mcode.j.text(p, "apiFormat")}  ·  $state")
+        } else {
+            for model in mcode.j.list(mcode.j.get(p, "models")) {
+                let key = "$id/${mcode.j.text(model, "modelId")}"
+                let mark = if key == selected { "•" } else { " " }
+                info("$mark $key")
+            }
+        }
+    }
+    if !providers { info("Use /model <provider/model> to switch.") }
+}
+
+// Deltas are model-controlled text. Only the UI emits escape sequences.
+pub fn live_delta(piece: str) needs { std.sys.Stdio } {
+    let _ = emit(safe_text(piece))
+}

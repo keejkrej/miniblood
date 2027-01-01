@@ -1,0 +1,222 @@
+namespace mcode.sandbox
+
+pub struct Failure {
+    pub message: str,
+}
+
+// The host keeps this open until after spawn and child cleanup. Bubblewrap's
+// --bind-fd additionally compares the mounted directory with the opened inode.
+pub linear struct Prepared {
+    pub cmd: std.sys.Command,
+    priv workspace: std.os.DirFd,
+}
+
+pub fn close(move prepared: Prepared) needs { std.os.Libc } {
+    let Prepared { workspace, .. } = move prepared
+    workspace.close_quiet()
+}
+
+priv fn refused(reason: str) -> Failure {
+    Failure { message: "Sandbox refused the command. $reason" }
+}
+
+priv fn within(path: str, root: str) -> bool {
+    !root.is_empty() && (path == root || path.starts_with("$root/"))
+}
+
+// Only canonical project directories may be mounted. Never fold an active
+// profile into a writable project or bind an ancestor of the host home.
+priv fn allowed_root(base: str, home: str, data: str) -> bool {
+    if !base.starts_with("/") || base == "/" || base.ends_with("/") ||
+        within(home, base) || within(base, data) { return false }
+    match base {
+        "/tmp" | "/var" | "/opt" | "/srv" | "/home" | "/root" | "/mnt" | "/media" => return false,
+        _ => {},
+    }
+    for system in ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr"] {
+        if within(base, system) { return false }
+    }
+    for part in base.split("/") {
+        if part == ".." || part == "." || mcode.tools.sensitive(part) { return false }
+    }
+    true
+}
+
+priv fn open_root(base: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let parts = base.split("/")
+    let first = std.os.DirFd.open_dir_nofollow("/")?
+    loop (i: u64 = 1, dir = move first) {
+        if i >= parts.len() { break move dir }
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            std.os.Errno { code } => {
+                dir.close_quiet()
+                fail std.os.Errno { code }
+            },
+        }
+        dir.close_quiet()
+        continue(i + 1, move next)
+    }
+}
+
+// Blood 0.0.22's statx buffer calls the fields after stx_dev_minor "spare".
+// Linux UAPI places stx_mnt_id in the first of those 64-bit slots.
+priv const MOUNT_ID: u32 = 0x1000
+priv const STAT_FIELDS: u32 = MOUNT_ID | std.os.STATX_TYPE | std.os.STATX_NLINK
+
+priv struct Scan {
+    started: std.time.Timer,
+    timeout_ns: u64,
+    mount: u64,
+    root: str,
+    private_paths: Vec<str>,
+    masks: Vec<str> = [],
+    count: u64 = 0,
+    mask_bytes: u64 = 0,
+}
+
+priv fn mask(mut scan: Scan, relative: str, kind: u16) fails { Failure } {
+    let target = "/workspace/$relative"
+    scan.mask_bytes += target.len() * 2 + 40
+    if scan.mask_bytes > 131072 || scan.masks.len() >= 4096 {
+        fail refused("Too many protected paths in this workspace.")
+    }
+    if kind == 0x4000 {
+        scan.masks.push("--tmpfs")
+        scan.masks.push(target.clone())
+        scan.masks.push("--remount-ro")
+        scan.masks.push(target)
+    } else if kind == 0x8000 {
+        scan.masks.push("--ro-bind")
+        scan.masks.push("/dev/null")
+        scan.masks.push(target)
+    } else {
+        fail refused("A protected path is a symlink or special file.")
+    }
+}
+
+priv fn check_budget(scan: Scan) needs { std.sys.Clock } fails { Failure } {
+    if std.tasks.scope_cancelled() { fail refused("Command cancelled.") }
+    if scan.count > 300000 { fail refused("Workspace exceeds the sandbox limit of 300000 entries.") }
+    if scan.started.elapsed_ns() >= scan.timeout_ns { fail refused("Command timed out while checking the workspace.") }
+}
+
+// Walk relative to already-open directories. Ordinary symlinks resolve inside
+// the new mount namespace. Sockets, nested mounts and multiply-linked files
+// can reach outside a workspace, so reject them before starting a command.
+priv fn inspect(dir: std.os.DirFd, parent: str, depth: u64, mut scan: Scan)
+    needs { std.os.Libc, std.sys.Clock } fails { Failure, std.os.Errno } {
+    if depth > 64 { fail refused("Workspace directories exceed the sandbox depth limit of 64.") }
+    let buf = std.bytes.Bytes.new()
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let .Some(item) = cursor.next(dir, mut buf, 16384)? else { break }
+        scan.count += 1
+        if scan.count % 64 == 0 { check_budget(scan)? }
+        let name = buf.to_str_range(item.name_off, item.name_off + item.name_len) catch {
+            std.Malformed { .. } => fail refused("A workspace path is not valid UTF-8."),
+        }
+        let st = std.os.zero_statx()
+        dir.statx_in(buf, item.name_off, item.name_len, std.os.AT_SYMLINK_NOFOLLOW, STAT_FIELDS, mut st)?
+        if (st.mask & STAT_FIELDS) != STAT_FIELDS || st.spare[0] != scan.mount {
+            fail refused("Workspace has a nested mount or unsupported statx metadata.")
+        }
+        let relative = if parent.is_empty() { name.clone() } else { "$parent/$name" }
+        let kind = st.mode & 0xf000
+        if mcode.tools.sensitive(name) || scan.private_paths.contains("${scan.root}/$relative") {
+            mask(mut scan, relative, kind)?
+        } else if kind == 0x4000 {
+            let child = dir.open_dir_at_nofollow(name)?
+            defer child.close_quiet()
+            inspect(child, relative, depth + 1, mut scan)?
+        } else if kind == 0x8000 {
+            if st.nlink != 1 { fail refused("A workspace file has multiple hard links.") }
+        } else if kind != 0xa000 {
+            fail refused("The workspace contains a socket, FIFO or device.")
+        }
+    }
+}
+
+// spawn_io intentionally closes the parent's directory descriptor on exec.
+// Only this fixed shim runs on the host. It drops unrelated inherited handles,
+// reopens the pinned directory as fd 3, then execs a fixed absolute binary.
+// Each option and the model's entire Bash program remain separate argv items.
+priv const SHIM: str = r#"for f in /proc/self/fd/*; do case "$f" in /proc/self/fd/[012]) continue;; esac; n=${f##*/}; exec {n}>&- || exit 126; done; exec 3<"$1" || exit 126; shift; exec /usr/bin/bwrap "$@""#
+
+priv fn wrapped(cmd: std.sys.Command, mode: str, source: str, masks: Vec<str>) -> std.sys.Command {
+    let result = cmd.clone()
+    result.cwd = "/"
+    result.env = .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+    result.args = [
+        "--noprofile", "--norc", "-c", SHIM, "mcode-sandbox", source.clone(),
+        "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
+        "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--hostname", "mcode",
+        "--clearenv", "--setenv", "HOME", "/home/mcode", "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "TERM", "dumb", "--setenv", "GIT_TERMINAL_PROMPT", "0",
+        "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
+        "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+        "--proc", "/proc", "--remount-ro", "/proc", "--dev", "/dev",
+        "--tmpfs", "/tmp", "--tmpfs", "/home/mcode",
+        if mode == "read-only" { "--ro-bind-fd" } else { "--bind-fd" }, "3", "/workspace",
+    ]
+    for item in masks { result.args.push(item.clone()) }
+    for item in ["--remount-ro", "/", "--chdir", "/workspace", "--", "/bin/bash"] {
+        result.args.push(item.clone())
+    }
+    for item in cmd.args { result.args.push(item.clone()) }
+    result
+}
+
+priv fn prepare_linux(base: str, mode: str, paths: Vec<str>, data: str, cmd: std.sys.Command) -> Prepared
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc } fails { Failure, std.os.Errno } {
+    let started = std.time.Timer.start()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let profile = std.sys.Fs.resolve(data) ?? std.path.normalize(data)
+    if !allowed_root(base, std.sys.Fs.resolve(home) ?? home.clone(), profile) {
+        fail refused("Choose a project directory outside system paths and the active profile.")
+    }
+    let .Ok(tool) = try std.sys.Fs.lstat("/usr/bin/bwrap") else {
+        fail refused("Linux Bubblewrap is required at /usr/bin/bwrap.")
+    }
+    if !(tool.kind is .File) || (tool.mode & 18) != 0 || (tool.mode & 73) == 0 {
+        fail refused("Expected a trusted executable at /usr/bin/bwrap.")
+    }
+    let workspace = open_root(base)?
+    errdefer workspace.close_quiet()
+    let st = std.os.zero_statx()
+    workspace.statx_self(MOUNT_ID, mut st)?
+    if (st.mask & MOUNT_ID) == 0 { fail refused("Linux statx mount ID support is required.") }
+    let scan = Scan {
+        started, timeout_ns: cmd.timeout_ns, mount: st.spare[0], root: base.clone(), private_paths: paths.clone(),
+    }
+    if within(profile, base) && !scan.private_paths.contains(profile) { scan.private_paths.push(profile) }
+    inspect(workspace, "", 0, mut scan)?
+    check_budget(scan)?
+    let source = "/proc/${std.os.current_pid()}/fd/${workspace.raw_fd()}"
+    let built = wrapped(cmd, mode, source, scan.masks)
+    let elapsed = started.elapsed_ns()
+    if elapsed >= cmd.timeout_ns { fail refused("Command timed out while preparing the sandbox.") }
+    built.timeout_ns = cmd.timeout_ns - elapsed
+    Prepared { cmd: built, workspace: move workspace }
+}
+
+pub fn prepare(base: str, mode: str, paths: Vec<str>, data: str, cmd: std.sys.Command) -> Prepared
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc } fails { Failure } {
+    if mode != "read-only" && mode != "workspace-write" { fail refused("Unknown isolation mode.") }
+    if cmd.program != "/bin/bash" || cmd.args.len() != 4 || cmd.args[0] != "--noprofile" ||
+        cmd.args[1] != "--norc" || cmd.args[2] != "-c" { fail refused("Expected a foreground Bash command.") }
+    if std.os.target_os() != 0 { fail refused("This sandbox requires Linux Bubblewrap.") }
+    prepare_linux(base, mode, paths, data, cmd) catch {
+        std.os.Errno { .. } => fail refused("Could not verify the workspace. Check permissions, symlinks and Linux statx support."),
+        Failure { message } => fail Failure { message },
+    }
+}
+
+/// Identity of the pinned directory that --bind-fd will mount. The shell
+/// compares this with the session's original workspace before spawning.
+pub fn workspace_identity(prepared: Prepared) -> str needs { std.os.Libc } {
+    let .Ok(raw) = try prepared.workspace.borrow().fstat() else { return "" }
+    let stat = std.sys.stat_meta(raw)
+    "${stat.dev}:${stat.inode}:${stat.inode_hi}"
+}

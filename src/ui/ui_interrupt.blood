@@ -1,0 +1,68 @@
+namespace mcode.ui
+
+// The watcher outlives the scoped task. Only the borrowed descriptor number
+// crosses the worker boundary. No terminal input is consumed by this poll.
+priv fn watch_interrupt(fd: i32, token: std.tasks.CancelToken, done: std.sync.Atomic<bool>)
+    needs { std.tasks.Tasks, std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return,
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while !done.load(.Acquire) && !token.is_cancelled() {
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000)) catch {
+            std.sys.IoError { .. } => return,
+        }
+        if n > 0 && !done.load(.Acquire) {
+            token.cancel()
+            return
+        }
+    }
+}
+
+@inline
+pub fn interruptible(terminal: bool, work: () -> std.json.Value) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    provide { std.sys.Signals.Live, std.sys.Poll.Live } {
+        // Poll waits lend a carrier even with a one-CPU task budget.
+        // An exhausted pool can run a fork inline, where a watcher cannot
+        // race its caller. Check carrier capacity rather than CPU count.
+        let enabled = (!terminal || std.sys.Stdio.is_tty(0)) && std.tasks.Tasks.carrier_limit() > 1
+        let signal: Option<std.sys.SignalWatcher> = if enabled {
+            let watched: Vec<std.sys.Signal> = if terminal { [.Int] } else { [.Int, .Term] }
+            try { .Some(std.sys.Signals.open(watched)?) } catch { std.sys.IoError { .. } => .None }
+        } else { .None }
+        let fd: i32 = if signal is .Some(active) {
+            if std.sys.Signals.poll_fd(active) is .Some(watched) { watched.raw_fd() } else { -1 }
+        } else { -1 }
+        let done = std.sync.Atomic.new(false)
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let watcher = fork { if fd >= 0 { watch_interrupt(fd, token, done) } }
+            let response = work()
+            done.store(true, .Release)
+            watcher.join_ok()
+            response
+        }
+        if move signal is .Some(active) {
+            let _ = std.sys.Signals.try_recv(active) ?? .None
+            std.sys.Signals.close(move active) catch { std.sys.IoError { .. } => warn("Failed to restore the interrupt handler.") }
+        }
+        result
+    }
+}
+
+priv fn request(pool: mcode.jobs.Pool, mut shell: Shell, opts: std.json.Value, config: std.json.Value, text: str)
+    -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let staged = shell.session.clone()
+    let result = interruptible(true) {
+        mcode.runtime.run_with_session(mut staged, opts, config, text, pool, mut shell.ledger) { _, name, args, remaining =>
+            mcode.runtime.approve_tty(name, args, mcode.j.text(opts, "cwd"), remaining)
+        }
+    }
+    // Keep completed tool results because cancelling cannot undo their
+    // effects. An interrupted initial prompt can simply be edited again.
+    if mcode.j.text(result, "status") != "cancelled" || mcode.j.flag(result, "toolProgress") { shell.session = move staged }
+    result
+}

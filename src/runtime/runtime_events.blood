@@ -1,0 +1,338 @@
+namespace mcode.runtime
+
+// One timeline per run. Only the versioned public payload ever goes to stdout.
+// The CLI owns text/JSON output, so progress and final answers cannot mix.
+priv struct Timeline {
+    run: str
+    session: str
+    turn: str
+    timer: std.time.Timer
+    stream: bool
+    acp: bool
+    deferred: bool = false
+    interactive: bool
+    live_text: bool = false
+    displayed: bool = false
+    sequence: u64 = 0
+    io_error: u64 = 0
+    live_fd: bool = false
+    timeout: u64 = 0
+    terminal: bool = false
+    drain: Drain = Drain {}
+}
+
+priv fn random_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let uuid = std.Uuid.v4() catch {
+        std.os.Errno { .. } => return "$prefix-${std.time.wall_ns()}-${std.sys.Clock.now()}"
+    }
+    "${prefix}_${uuid.text().replace("-", "")}"
+}
+
+priv fn start(session: std.json.Value, opts: std.json.Value, live_fd: bool = false) -> Timeline
+    needs { std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let timer = std.time.Timer.start()
+    let id = mcode.j.text(session, "id")
+    let format = mcode.j.text(opts, "outputFormat")
+    let acp = format == "acp"
+    let stream = format == "stream-json" || acp
+    let turn = random_id("turn")
+    let events = Timeline {
+        run: "exec_$turn",
+        session: if id.is_empty() { random_id("mvs") } else { id },
+        turn,
+        timer,
+        stream,
+        acp,
+        live_fd: live_fd && format == "stream-json",
+        timeout: mcode.j.num(opts, "timeoutMs"),
+        deferred: format == "stream-json" && mcode.j.flag(opts, "deferTerminal"),
+        interactive: mcode.j.flag(opts, "interactive") && !stream,
+        live_text: !stream && !is_acp(opts) && mcode.j.flag(opts, "interactive") && mcode.j.flag(opts, "liveText") &&
+            !mcode.j.flag(opts, "review") && mcode.j.get(opts, "outputSchema").is_null(),
+    }
+    let resumed = mcode.j.flag(opts, "resumed") || mcode.j.flag(opts, "continued") || mcode.j.flag(session, "resumed")
+    emit(mut events, "exec.started", std.json.object())
+    emit(mut events, if resumed { "session.resumed" } else { "session.started" }, std.json.object())
+    emit(mut events, "turn.started", std.json.object())
+    events
+}
+
+priv fn envelope(events: Timeline, kind: str, mut fields: std.json.ObjectBuilder) {
+    fields.push("schemaVersion", mcode.j.n(1))
+    fields.push("type", .Str(kind.clone()))
+    fields.push("runId", .Str(events.run.clone()))
+    fields.push("sessionId", .Str(events.session.clone()))
+    fields.push("turnId", .Str(events.turn.clone()))
+}
+
+priv fn emit(mut events: Timeline, kind: str, move details: std.json.ObjectBuilder)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if !events.stream || events.io_error != 0 { return }
+    if events.drain.code != 0 && !events.terminal { return }
+    events.sequence += 1
+    let timestamp = std.time.wall_ns() / 1000000
+    envelope(events, kind, mut details)
+    details.push("sequence", mcode.j.n(events.sequence))
+    details.push("timestampMs", std.json.Value.from_i64(timestamp))
+    let event = details.finish()
+    if events.acp {
+        mcode.acp.event(event)
+        return
+    }
+    let line = event.encode()
+    if events.live_fd {
+        let budget = Budget { timer: events.timer, timeout: events.timeout }
+        events.io_error = write_sink(1, "$line\n", budget, events.terminal, mut events.drain)
+        return
+    }
+    let ok = std.sys.Stdio.write_out_or_broken_pipe("$line\n") catch {
+        std.sys.IoError { .. } => {
+            events.io_error = 70
+            return
+        }
+    }
+    if !ok { events.io_error = 141 }
+}
+
+priv fn emit_item(mut events: Timeline, kind: str, item: std.json.Value)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let payload = std.json.object()
+    payload.push("item", item)
+    emit(mut events, kind, move payload)
+}
+
+priv fn delta_event(mut events: Timeline, id: str, kind: str, content: str, first: bool)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if !events.stream || content.is_empty() { return }
+    let item = mcode.j.fields([
+        ("id", .Str(id.clone())), ("type", .Str(kind.clone())), ("contentDelta", .Str(content.clone())),
+    ])
+    emit_item(mut events, if first { "item.started" } else { "item.updated" }, item)
+}
+
+priv fn text_event(mut events: Timeline, id: str, kind: str, content: str, streamed: bool)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if !events.stream || content.is_empty() { return }
+    let item = mcode.j.fields([("id", .Str(id.clone())), ("type", .Str(kind.clone()))])
+    if !streamed { delta_event(mut events, id, kind, content, true) }
+    emit_item(mut events, "item.completed", mcode.j.put(item, "content", .Str(content.clone())))
+}
+
+priv fn tool_event(mut events: Timeline, call: std.json.Value, kind: str)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if !events.stream { return }
+    emit_item(mut events, kind, mcode.j.fields([
+        ("id", mcode.j.get(call, "id")),
+        ("type", .Str("tool_call")),
+        ("toolCall", call.clone()),
+    ]))
+}
+
+priv fn plus(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv fn merge_usage(total: std.json.Value, addition: std.json.Value) -> std.json.Value {
+    let result = std.json.object()
+    for key in ["inputTokens", "outputTokens", "reasoningTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"] {
+        let a = mcode.j.get(total, key).as_u64()
+        let b = mcode.j.get(addition, key).as_u64()
+        if a.is_some() || b.is_some() {
+            result.push(key, mcode.j.n(plus(a ?? 0, b ?? 0)))
+        }
+    }
+    result.finish()
+}
+
+priv struct Meter {
+    usage: std.json.Value = .Null
+    incomplete: bool = false
+    main_steps: u64 = 0
+    calls: u64 = 0
+    consultations: Vec<std.json.Value> = []
+}
+
+priv fn record(mut meter: Meter, response: std.json.Value) {
+    if mcode.j.flag(response, "usageIncomplete") { meter.incomplete = true }
+    let sample = mcode.j.get(response, "usage")
+    if !sample.is_object() || sample.len() == 0 {
+        meter.incomplete = true
+        return
+    }
+    if sample.get_view("totalTokens").is_none() {
+        let base = plus(mcode.j.num(sample, "inputTokens"), mcode.j.num(sample, "outputTokens"))
+        let cached = plus(mcode.j.num(sample, "cacheReadTokens"), mcode.j.num(sample, "cacheWriteTokens"))
+        let total = plus(base, cached)
+        sample = mcode.j.put(sample, "totalTokens", mcode.j.n(total))
+    }
+    meter.usage = merge_usage(meter.usage, sample)
+}
+
+priv fn model_identity(config: std.json.Value) -> std.json.Value {
+    let identity = std.json.object()
+    identity.push("providerId", config.get("providerId") ?? .Str(mcode.j.text(config, "provider")))
+    identity.push("modelId", .Str(mcode.j.text(config, "model")))
+    identity.push("variant", .Str(mcode.j.text(config, "variant")))
+    for key in ["providerSource", "providerKind"] {
+        if config.get_view(key) is .Some(value) { identity.push(key, value) }
+    }
+    identity.push("protocol", .Str(mcode.j.text(config, "api")))
+    identity.finish()
+}
+
+priv fn metadata(mut fields: std.json.ObjectBuilder, config: std.json.Value, meter: Meter, completed: bool) {
+    if !mcode.j.text(config, "model").is_empty() {
+        let model = model_identity(config)
+        if mcode.j.get(config, "outputSchema").is_object() {
+            model = mcode.j.put(model, "structuredOutputMode", .Str("native_strict"))
+        }
+        fields.push("model", model)
+    }
+    if meter.usage.is_object() {
+        fields.push("usage", meter.usage)
+        fields.push("usageSource", .Str("completed_responses"))
+        fields.push("usageTotalIncludesCacheRead", .Bool(true))
+    } else {
+        fields.push("usageSource", .Str("unavailable"))
+    }
+    fields.push("usageIncomplete", .Bool(!completed || meter.incomplete || meter.usage.is_null()))
+}
+
+priv struct Outcome {
+    status: str
+    exit_code: u64
+    output: std.json.Value = .Null
+    error: std.json.Value = .Null
+}
+
+priv fn failure(status: str, exit_code: u64, code: str, message: str, retryable: bool) -> Outcome {
+    let category = match exit_code {
+        3 => "config"
+        70 | 141 => "internal"
+        _ => "runtime"
+    }
+    Outcome {
+        status: status.clone(),
+        exit_code,
+        error: mcode.j.fields([
+            ("category", .Str(category)),
+            ("code", .Str(code.clone())),
+            ("message", .Str(message.clone())),
+            ("retryable", .Bool(retryable)),
+        ]),
+    }
+}
+
+priv fn io_failure(events: Timeline) -> Outcome {
+    let code = if events.io_error != 0 { events.io_error } else { events.drain.code }
+    if code == 130 { return stopped("cancelled", 130) }
+    if code == 6 { return stopped("timeout", 6) }
+    if events.io_error == 141 {
+        failure("failed", 141, "BROKEN_PIPE", "stdout pipe was closed.", false)
+    } else {
+        failure("failed", 70, "OUTPUT_WRITE_FAILED", "stdout writer failed.", false)
+    }
+}
+
+priv fn project_terminal(mut events: Timeline, public: std.json.Value)
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    events.terminal = true
+    if events.live_fd {
+        match mcode.j.text(public, "status") {
+            "cancelled" => stop_output(mut events.drain, 130)
+            "timeout" => stop_output(mut events.drain, 6)
+            "limit_exceeded" => stop_output(mut events.drain, 7)
+            _ => {}
+        }
+    }
+    let turn = std.json.object()
+    turn.push("durationMs", mcode.j.get(public, "durationMs"))
+    if mcode.j.text(public, "status") == "succeeded" {
+        for key in ["model", "usage", "usageSource", "usageIncomplete", "usageTotalIncludesCacheRead"] {
+            if public.get_view(key) is .Some(field) { turn.push(key, field) }
+        }
+        emit(mut events, "turn.completed", move turn)
+    } else {
+        turn.push("status", mcode.j.get(public, "status"))
+        if public.get_view("error") is .Some(error) { turn.push("error", error) }
+        emit(mut events, "turn.failed", move turn)
+    }
+    let terminal = std.json.object()
+    terminal.push("result", public)
+    emit(mut events, "exec.completed", move terminal)
+}
+
+priv fn finish(mut events: Timeline, outcome: Outcome, config: std.json.Value, meter: Meter) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let result = std.json.object()
+    envelope(events, "exec.result", mut result)
+    result.push("status", .Str(outcome.status.clone()))
+    if outcome.status == "succeeded" {
+        result.push("output", outcome.output)
+    } else if !outcome.error.is_null() {
+        result.push("error", outcome.error)
+    }
+    if !mcode.j.text(config, "model").is_empty() { result.push("requestedModel", model_identity(config)) }
+    // A structured-output mismatch occurs after generation and metering
+    // have completed. It is not an interrupted provider response.
+    let completed = outcome.status == "succeeded" || mcode.j.text(outcome.error, "code") == "STRUCTURED_OUTPUT_INVALID"
+    metadata(mut result, config, meter, completed)
+    if !meter.consultations.is_empty() {
+        result.push("advisor", mcode.j.fields([
+            ("stepCount", mcode.j.n(meter.main_steps)),
+            ("toolCallCount", mcode.j.n(meter.calls)),
+            ("calls", mcode.j.arr(meter.consultations)),
+        ]))
+    }
+    result.push("durationMs", mcode.j.n(events.timer.elapsed_ms()))
+    if events.deferred {
+        result.push("streamSequence", mcode.j.n(events.sequence))
+        if events.live_fd {
+            // A partial line cannot be followed by another valid JSON record.
+            result.push("streamWriter", .Str(if events.io_error == 0 { "live" } else { "closed" }))
+            if events.drain.code != 0 { result.push("streamDeadline", mcode.j.n(events.drain.deadline)) }
+        }
+    }
+    if events.displayed { result.push("uiStreamed", .Bool(true)) }
+    let public = result.finish()
+    if events.stream && !events.deferred { project_terminal(mut events, public) }
+    let exit_code = if events.io_error != 0 { events.io_error } else { outcome.exit_code }
+    mcode.j.put(public, "exitCode", mcode.j.n(exit_code))
+}
+
+// The CLI commits its session and --output-last-message first. Its final outcome
+// (including a persistence failure) is the only one emitted on the JSONL stream.
+pub fn finish_stream(result: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let exit_code = mcode.j.num(result, "exitCode")
+    let writer = mcode.j.text(result, "streamWriter")
+    if exit_code == 141 || writer == "closed" { return exit_code }
+    let events = Timeline {
+        run: mcode.j.text(result, "runId"),
+        session: mcode.j.text(result, "sessionId"),
+        turn: mcode.j.text(result, "turnId"),
+        timer: std.time.Timer.start(),
+        stream: true,
+        acp: false,
+        interactive: false,
+        live_fd: writer == "live",
+        sequence: mcode.j.num(result, "streamSequence"),
+    }
+    let deadline = mcode.j.num(result, "streamDeadline")
+    if deadline != 0 { events.drain = Drain { code: exit_code, deadline } }
+    project_terminal(mut events, public_result(result))
+    if events.io_error == 70 && (exit_code == 130 || exit_code == 6 || exit_code == 7) { return exit_code }
+    if events.io_error != 0 { events.io_error } else { exit_code }
+}
+
+pub fn public_result(result: std.json.Value) -> std.json.Value {
+    let public = std.json.object()
+    if result is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let key = keys.get(i)
+            if key != "exitCode" && key != "streamSequence" && key != "streamWriter" && key != "streamDeadline" &&
+                key != "uiStreamed" &&
+                key != "historyChanged" && key != "toolProgress" { public.push(key, values.get(i)) }
+        }
+    }
+    public.finish()
+}

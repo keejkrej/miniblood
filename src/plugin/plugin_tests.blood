@@ -1,0 +1,75 @@
+namespace mcode.plugin
+
+priv fn fixture() -> std.json.Value {
+    mcode.j.parse(r#"{"cwd":"/work","dataDir":"/profile"}"#)
+}
+
+priv fn install(folder: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/profile/plugins/$folder"
+    std.sys.Fs.make_dir_all("$path/.claude-plugin")?
+    std.sys.Fs.make_dir_all("$path/skills/outline")?
+    std.sys.write_text("$path/.claude-plugin/plugin.json", "{\"name\":\"$name\",\"version\":\"2.0.0\"}")?
+    std.sys.write_text("$path/skills/outline/SKILL.md", "---\ndescription: Outline notes\n---\n$body")?
+}
+
+test "local plugin arguments restrict selectors and marketplace operations" {
+    let request = parse(["list", "-m", "LOCAL", "--available", "--json"])?
+    assert request.json && request.enabled.is_none()
+    assert parse(["disable", "Reports@LOCAL"])?.selector == "Reports@local"
+    assert parse(["enable", "--json", "reports"])?.enabled == .Some(true)
+    let bad: Vec<Vec<str>> = [["list", "extra"], ["remove", "mine"], ["list", "--marketplace=official"],
+        ["disable", "mine@local@local"], ["enable", "mine@other"], ["disable", "x", "--available"]]
+    for args in bad {
+        assert (try parse(args)).is_err()
+    }
+}
+
+test "profile plugin display and agent discovery use the same validated local packages" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/work")?
+        let opts = fixture()
+        assert describe(opts) == "No local Plugins installed."
+        install("first", "reports", "First copy")?
+        install("second", "REPORTS", "Ignored duplicate")?
+        install("other", "design", "Another copy")?
+        install("remote@vendor", "remote", "Managed elsewhere")?
+        let expected = "[*] design@local\tenabled\n[*] reports@local\tenabled"
+        assert describe(opts) == expected
+        assert command(opts, ["list", "--marketplace", "local"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert command(opts, ["list", "--available", "--json"]) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let result = mcode.j.parse(text)
+        assert !text.contains("First copy") && !text.contains("/profile")
+        assert mcode.j.get(result, "available") == mcode.j.arr([])
+        let items = mcode.j.list(mcode.j.get(result, "installed"))
+        assert items.len() == 2
+        let cap = mcode.j.get(items[1], "capabilities")
+        assert mcode.j.num(cap, "skillCount") == 1
+        let catalog = mcode.skills.discover(opts)
+        assert catalog.len() == 2
+        assert mcode.skills.expand(catalog, "/reports:outline").contains("First copy")
+        assert !std.sys.Fs.exists("/profile/mcode-plugins.json")?
+    }
+}
+
+test "disabled package roots stay out of agent discovery including explicit paths" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/work")?
+        install("installed-folder", "demo", "Private")?
+        let dir = "/profile/plugins/installed-folder"
+        let opts = mcode.j.put(fixture(), "plugins", mcode.j.arr([.Str(dir.clone())]))
+        let file = "/profile/mcode-plugins.json"
+        std.sys.write_text(file, "{\"version\":1,\"disabledRoots\":[\"$dir\"]}")?
+        assert describe(opts) == "[-] demo@local\tdisabled"
+        assert mcode.skills.discover(opts).is_empty()
+        std.sys.write_text(file, "{\"version\":1,\"disabledRoots\":[]}")?
+        assert mcode.skills.discover(opts).len() == 1
+        std.sys.write_text(file, "{\"version\":2,\"disabledRoots\":[]}")?
+        assert mcode.skills.discover(opts).is_empty()
+        assert command(opts, ["list", "--json"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("private plugin state")
+    }
+}

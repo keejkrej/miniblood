@@ -1,0 +1,386 @@
+namespace mcode.skills
+
+priv fn fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.write_text(path, text)?
+}
+
+test "metadata uses YAML, CRLF delimiters and first-paragraph fallbacks" {
+    let source = "---\r\nname: quick-start\r\ndescription: >-\r\n  safe: in YAML\r\n  and UTF-8 雪\r\n---\r\n# Title\r\nBody"
+    let .Some(meta) = metadata(source, "elsewhere", .Local) else { assert false; return }
+    assert meta.name == "quick-start"
+    assert meta.description == "safe: in YAML and UTF-8 雪"
+    let md = "# Title\n\nFirst line.\nNext line.\n\nPrivate details."
+    let .Some(fallback) = metadata(md, "plain", .Local) else { assert false; return }
+    assert fallback.name == "plain"
+    assert fallback.description == "First line. Next line."
+    assert metadata("---\nname: broken", "fallback", .Local).is_none()
+    assert metadata("---\nname: [\n---\nBody", "fallback", .Local).is_none()
+    assert metadata("---\nname: two\nname: one\n---\nBody", "fallback", .Local).is_none()
+    assert metadata("---\nname: a:b\n---\nBody", "fallback", .Local).is_none()
+    assert metadata(source, "mismatch", .MiniMax).is_none()
+    assert metadata(md, "no-description", .Compatible).is_none()
+    assert summary("A\x1b[2J\t  B\nC") == "A [2J B C"
+    let padding = " "
+    for _ in 0..18 { padding.push(padding.clone()) }
+    assert metadata("---\n$padding\n---\nBody", "at-limit", .Local).is_some()
+    assert metadata("---\n$padding \n---\nBody", "over-limit", .Local).is_none()
+}
+
+test "placeholder expansion is literal, single-pass and bounded" {
+    let text = r"☃ {{DATA_DIR}}/$ARGUMENTS:$ARGUMENTS"
+    assert substitute(text, r"$ARGUMENTS", .Some("{{DATA_DIR}}")) == .Some(r"☃ $ARGUMENTS/{{DATA_DIR}}:{{DATA_DIR}}")
+    assert substitute(text, "/tmp", .None) == .Some(r"☃ /tmp/$ARGUMENTS:$ARGUMENTS")
+    assert substitute(r"$ARGUMENTS_env $ARGUMENTS", "", .Some("body")) == .Some(r"$ARGUMENTS_env body")
+    let chunk = "a"
+    for _ in 0..20 { chunk.push(chunk.clone()) }
+    assert chunk.len() == FILE_LIMIT
+    assert substitute(r"$ARGUMENTS", "", .Some(chunk.clone())).is_some()
+    assert substitute(r"$ARGUMENTS+$ARGUMENTS", "", .Some(chunk.clone())).is_none()
+    assert substitute(r"$ARGUMENTS+", "", .Some(chunk.clone())).is_none()
+}
+
+test "file reads reject linked entries and enforce actual byte limits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-skills")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("demo/SKILL.md")?
+        fixture(path, "Skill text")?
+        assert read_file(path, 10)?.text == "Skill text"
+        assert (try read_file(path, 9)).is_err()
+        assert (try read_file(temp.path(), FILE_LIMIT)).is_err()
+        std.sys.Fs.write(path, [255])?
+        assert (try read_file(path, FILE_LIMIT)).is_err()
+        fixture(path, "Text\x00more")?
+        assert (try read_file(path, FILE_LIMIT)).is_err()
+        if std.os.target_os() < 2 {
+            fixture(path, "Skill text")?
+            let link = temp.join("link")?
+            std.sys.Fs.symlink(path, link)?
+            assert (try read_file(link, FILE_LIMIT)).is_err()
+            std.sys.Fs.symlink(temp.join("demo")?, temp.join("alias")?)?
+            assert (try read_file(temp.join("alias/SKILL.md")?, FILE_LIMIT)).is_err()
+        }
+    }
+}
+
+priv fn options() -> std.json.Value {
+    mcode.j.parse(r#"{"cwd":"/repo/work","profile":"dev"}"#)
+}
+
+priv fn containing(catalog: Vec<std.json.Value>, name: str) -> str {
+    let .Some(skill) = lookup(catalog, name) else { return "" }
+    mcode.j.text(skill, "source")
+}
+
+test "workspace, profile, agent and home precedence is deterministic and case-insensitive" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        for root in ["/repo/work/.agents", "/repo/work/.claude", "/repo/work/.minimax",
+            "/home/demo/.minimax-dev", "/home/demo/.claude", "/home/demo/.codex", "/home/demo/.agents"] {
+            fixture("$root/skills/alpha/SKILL.md", "Alpha from $root")?
+        }
+        fixture("/repo/work/.minimax/skills/z/SKILL.md", "---\nname: ALPHA\ndescription: Later duplicate\n---\ntext")?
+        fixture("/repo/work/.agents/skills/clear/SKILL.md", "Built-in command")?
+        fixture("/repo/work/.agents/skills/close-side/SKILL.md", "Side conversation command")?
+        fixture("/repo/work/.agents/skills/new-bunny/SKILL.md", "New Bunny command")?
+        fixture("/repo/work/.agents/skills/space/SKILL.md", "Space management command")?
+        fixture("/repo/work/.agents/skills/PLUGINS/SKILL.md", "Plugin manager command")?
+        for action in ["jobs", "output", "stop", "theme", "mcp", "hotkeys", "copy"] {
+            fixture("/repo/work/.agents/skills/$action/SKILL.md", "Native command")?
+        }
+        fixture("/repo/work/.agents/skills/docx/SKILL.md", "Reserved here")?
+        fixture("/repo/work/.agents/skills/groove/nested/SKILL.md", "Nested")?
+        fixture("/repo/work/.agents/skills/direct.md", "Flat file")?
+        fixture("/home/demo/.minimax-dev/agents/mavis/skills/beta/SKILL.md", "Beta from agent")?
+        fixture("/home/demo/.minimax-dev/skills/beta/SKILL.md", "Beta from profile")?
+        fixture("/home/demo/.minimax-dev/skills/gamma/SKILL.md", "Gamma from profile")?
+        fixture("/home/demo/.minimax/skills/ignored/SKILL.md", "Other profile")?
+        fixture("/home/demo/.codex/skills/gamma/SKILL.md", "Gamma from Codex")?
+        fixture("/home/demo/.claude/skills/delta/SKILL.md", "Delta from Claude")?
+        fixture("/home/demo/.codex/skills/delta/SKILL.md", "Delta from Codex")?
+        fixture("/home/demo/.codex/skills/epsilon/SKILL.md", "Epsilon from Codex")?
+        fixture("/home/demo/.agents/skills/epsilon/SKILL.md", "Epsilon from Agents")?
+        fixture("/home/demo/.agents/skills/zeta/SKILL.md", "Zeta from Agents")?
+        let catalog = discover(options())
+        assert catalog.len() == 6
+        assert lookup(catalog, "close-side").is_none() && lookup(catalog, "plugins").is_none()
+        assert lookup(catalog, "new-bunny").is_none() && lookup(catalog, "space").is_none()
+        assert lookup(catalog, "jobs").is_none() && lookup(catalog, "output").is_none()
+        assert containing(catalog, "alpha") == "workspace-minimax"
+        assert containing(catalog, "BETA") == "agent-user"
+        assert containing(catalog, "gamma") == "user-global"
+        assert containing(catalog, "delta") == "user-cc"
+        assert containing(catalog, "epsilon") == "user-codex"
+        assert containing(catalog, "zeta") == "user-agents"
+        assert describe(catalog, "  FROM /repo  ") == "Skills · 1\n- alpha — Alpha from /repo/work/.minimax"
+        assert describe(catalog, "no-match") == "No Skills matched the current Agent configuration."
+        assert describe(catalog, "").starts_with("Skills · 6\n- alpha")
+        assert discover(mcode.j.put(options(), "mode", .Str("lightweight"))).is_empty()
+        assert discover(mcode.j.put(options(), "review", .Bool(true))).is_empty()
+    }
+}
+
+test "walk-up is explicit, repository bounded, and honors source config" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        fixture("/repo/.git", "gitdir: ../elsewhere")?
+        fixture("/.agents/skills/outside/SKILL.md", "Outside")?
+        fixture("/repo/.minimax/skills/shared/SKILL.md", "Parent")?
+        fixture("/repo/.minimax/skills/local/SKILL.md", "Parent copy")?
+        fixture("/repo/work/.minimax/skills/local/SKILL.md", "Nearby")?
+        fixture("/repo/work/.agents/skills/local/SKILL.md", "Agents copy")?
+        fixture("/repo/work/.claude/skills/other/SKILL.md", "Claude")?
+        fixture("/home/demo/.minimax-dev/skills/global/SKILL.md", "Profile")?
+        fixture("/home/demo/.claude/skills/home/SKILL.md", "Home")?
+        let basic = discover(options())
+        assert basic.len() == 4
+        assert containing(basic, "shared").is_empty()
+        let opts = mcode.j.put(options(), "config", .Str("custom.yml"))
+        let cfg = "/repo/work/custom.yml"
+        fixture(cfg, "skills:\n  external:\n    walkUp: true\n    sources:\n      workspace-claude: {enabled: false}\n      user-cc: {enabled: false}\n")?
+        let walked = discover(opts)
+        assert describe(walked, "") == "Skills · 3\n- global — Profile\n- local — Nearby\n- shared — Parent"
+        assert containing(walked, "shared") == "workspace-minimax"
+        assert containing(walked, "outside").is_empty()
+        assert describe(walked, "local").contains("Nearby")
+        fixture(cfg, "skills:\n  external:\n    sources:\n      workspace-agents: {priority: 90}\n")?
+        assert containing(discover(opts), "local") == "workspace-agents"
+        fixture(cfg, "skills: {external: {enabled: false}}")?
+        assert describe(discover(opts), "") == "Skills · 1\n- global — Profile"
+        fixture(cfg, "skills: {external: {walkUp: true}}")?
+        std.sys.Fs.remove("/repo/.git")?
+        assert containing(discover(opts), "shared").is_empty()
+    }
+}
+
+test "descriptions precede an explicit load, and the tool only accepts catalog names" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let path = "/repo/work/.agents/skills/task/SKILL.md"
+        let source = "---\nname: do-it\ndescription: 'Help <test> & work'\n---\nPRIVATE {{DATA_DIR}}\n"
+        source.push(r"Got $ARGUMENTS")
+        fixture(path, source)?
+        let catalog = discover(options())
+        assert catalog.len() == 1
+        assert !std.json.encode(mcode.j.arr(catalog)).contains("PRIVATE")
+        let definition = mcode.j.get(schema(catalog), "function")
+        assert mcode.j.text(definition, "name") == "skill"
+        let prompt = mcode.j.text(definition, "description")
+        assert prompt.contains("do-it: Help &lt;test&gt; &amp; work")
+        assert !prompt.contains("PRIVATE") && !prompt.contains(path)
+        let params = mcode.j.get(definition, "parameters")
+        assert mcode.j.get(params, "required") == mcode.j.arr([.Str("name")])
+        let expanded = expand(catalog, "  /DO-IT   hi 雪\nfriend")
+        assert expanded.contains("PRIVATE /home/demo/.minimax-dev")
+        assert expanded.contains("Got hi 雪\nfriend")
+        assert !expanded.contains(r"$ARGUMENTS")
+        let unicode = expand(catalog, "　/do-it　café　")
+        assert unicode.contains("Got café") && !unicode.contains("Got café　")
+        for untouched in ["ordinary /do-it", "/do-it/../../f", "/missing", "/do-it!", "/雪", "/do-it:"] {
+            assert expand(catalog, untouched) == untouched
+        }
+        for invalid in ["/do-it", "../task", "do-it:../bad", "", "unknown", "a:b:c"] {
+            assert mcode.j.flag(execute(catalog, mcode.j.fields([("name", .Str(invalid.clone()))])), "isError")
+        }
+        let args = mcode.j.parse(r#"{"name":"do-it","path":"/other/SKILL.md","arguments":"No substitution"}"#)
+        let response = execute(catalog, args)
+        assert !mcode.j.flag(response, "isError")
+        let content = mcode.j.text(response, "content")
+        assert content.starts_with("# Skill: do-it\nLocation: files://$path\n\n---")
+        assert location("/home/雪 #x%+~[a]/SKILL.md") == "files:///home/%E9%9B%AA%20%23x%25+%7E%5Ba%5D/SKILL.md"
+        assert content.contains(r"Got $ARGUMENTS")
+        fixture(path, "Replacement")?
+        assert mcode.j.flag(execute(catalog, args), "isError")
+        assert expand(catalog, "/do-it") == "/do-it"
+    }
+}
+
+
+test "MiniMax plugin skills are explicit, namespaced, and limited to declared files" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let path = "/repo/work/extensions/docs/.minimax-plugin/plugin.json"
+        let manifest = r#"{"schemaVersion":1,"name":"docs-pkg","skills":["skills/summarize/SKILL.md"],"hooks":["hooks/hooks.json"],"mcpServers":["setup.mcp.json"]}"#
+        fixture(path, manifest)?
+        fixture("/repo/work/extensions/docs/skills/summarize/SKILL.md", "---\nname: summarize\ndescription: Summarize notes\n---\nPlugin body")?
+        fixture("/repo/work/extensions/docs/skills/hidden/SKILL.md", "---\nname: hidden\ndescription: Hidden\n---\nUndeclared")?
+        fixture("/repo/work/.agents/skills/summarize/SKILL.md", "Standalone")?
+        fixture("/repo/work/.agents/skills/shadow/SKILL.md", "---\nname: docs-pkg:summarize\ndescription: Shadow\n---\nNot a plugin")?
+        assert discover(options()).len() == 1
+        let opts = mcode.j.put(options(), "plugins", mcode.j.arr([.Str("./extensions/docs"), .Str("extensions/docs")]))
+        let catalog = discover(opts)
+        assert describe(catalog, "") == "Skills · 2\n- docs-pkg:summarize — Summarize notes\n- summarize — Standalone"
+        assert expand(catalog, "/DOCS-PKG:summarize files").contains("Plugin body")
+        assert !expand(catalog, "/summarize").contains("Plugin body")
+        assert expand(catalog, "/docs-pkg:hidden") == "/docs-pkg:hidden"
+        for invalid in ["skills/../SKILL.md", "./skills/summarize/SKILL.md", "skills/.../SKILL.md",
+            "/repo/work/extensions/docs/skills/summarize/SKILL.md", "skills/summarize/other.md",
+            "skills/summarize/SKILL.md/../SKILL.md", "skills\\\\summarize\\\\SKILL.md"] {
+            fixture(path, manifest.replace("skills/summarize/SKILL.md", invalid))?
+            assert discover(opts).len() == 1
+        }
+        fixture(path, manifest.replace("docs-pkg", "Bad::Plugin"))?
+        assert discover(opts).len() == 1
+        fixture(path, manifest.replace(":1,", ":null,"))?
+        assert discover(opts).len() == 1
+        fixture(path, manifest.replace("docs-pkg", "docs-pkg\",\"name\":\"other"))?
+        assert discover(opts).len() == 1
+        fixture(path, manifest)?
+        fixture("/repo/work/extensions/docs/skills/summarize/SKILL.md", "---\nname: other\ndescription: Bad name\n---\nBody")?
+        assert discover(opts).len() == 1
+    }
+}
+
+test "compatible plugin manifests support safe default and extra skill directories" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.Fs.make_dir_all("/repo/work")?
+        fixture("/home/demo/tools/.claude-plugin/plugin.json", r#"{"name":"toolbox","skills":"./extras/"}"#)?
+        fixture("/home/demo/tools/skills/common/SKILL.md", "---\ndescription: Default root\n---\nCommon")?
+        fixture("/home/demo/tools/extras/individual/SKILL.md", "---\nname: demo\ndescription: Extra\n---\nDetail")?
+        fixture("/plugins/helper/.codex-plugin/plugin.json", r#"{"name":"helper","skills":["tools/demo"]}"#)?
+        fixture("/plugins/helper/tools/demo/SKILL.md", "---\nname: demo\ndescription: Direct\n---\nSpecific")?
+        let opts = mcode.j.put(options(), "plugins", mcode.j.arr([.Str("~/tools"), .Str("/plugins/helper")]))
+        let catalog = discover(opts)
+        assert catalog.len() == 3
+        assert describe(catalog, "demo") == "Skills · 2\n- helper:demo — Direct\n- toolbox:demo — Extra"
+        assert containing(catalog, "toolbox:common") == "plugin"
+        fixture("/home/demo/tools/.claude-plugin/plugin.json", r#"{"name":"toolbox","skills":"../outside"}"#)?
+        fixture("/home/demo/outside/SKILL.md", "---\nname: outside\ndescription: Outside\n---\nBody")?
+        assert describe(discover(opts), "") == "Skills · 1\n- helper:demo — Direct"
+    }
+}
+
+test "workspace, package and file symlinks are refused at scan and invocation" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let file = "/repo/work/.agents/skills/first/SKILL.md"
+        let outside = "/outside/skills/hidden/SKILL.md"
+        fixture(file, "Ordinary")?
+        fixture(outside, "---\nname: hidden\ndescription: Unrelated\n---\nNever read")?
+        fixture("/outside/.codex-plugin/plugin.json", r#"{"name":"unrelated"}"#)?
+        std.sys.Fs.symlink("/outside", "/repo/work/.minimax")?
+        std.sys.Fs.symlink("/outside/skills/hidden", "/repo/work/.agents/skills/link")?
+        std.sys.Fs.symlink("/outside", "/repo/work/plugin")?
+        fixture("/repo/work/other/.codex-plugin/plugin.json", r#"{"name":"other"}"#)?
+        std.sys.Fs.symlink("/outside/skills", "/repo/work/other/skills")?
+        let opts = mcode.j.put(options(), "plugins", mcode.j.arr([.Str("plugin"), .Str("other")]))
+        let catalog = discover(opts)
+        assert describe(catalog, "") == "Skills · 1\n- first — Ordinary"
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink(outside, file)?
+        assert discover(opts).is_empty()
+        assert expand(catalog, "/first") == "/first"
+        let result = execute(catalog, mcode.j.fields([("name", .Str("first"))]))
+        assert mcode.j.flag(result, "isError") && !mcode.j.text(result, "content").contains("Never read")
+    }
+}
+
+
+test "Agent Plugins require the portable schema and matching lowercase skill names" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.os.Libc } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let path = "/repo/work/pkg/plugin.json"
+        let manifest = r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"docs.tools"}"#
+        fixture(path, manifest)?
+        fixture("/repo/work/pkg/skills/find-docs/SKILL.md", "---\nname: find-docs\ndescription: Locate manuals\n---\nBody")?
+        fixture("/repo/work/pkg/skills/bad_name/SKILL.md", "---\nname: bad_name\ndescription: Invalid\n---\nBody")?
+        fixture("/repo/work/pkg/skills/wrong/SKILL.md", "---\nname: mismatch\ndescription: Invalid\n---\nBody")?
+        let opts = mcode.j.put(options(), "plugins", mcode.j.arr([.Str("pkg")]))
+        assert describe(discover(opts), "") == "Skills · 1\n- docs.tools:find-docs — Locate manuals"
+        fixture(path, manifest.replace("1.0.0", "9.0.0"))?
+        assert discover(opts).is_empty()
+    }
+}
+
+
+priv layer CountReads(bytes: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        let _ = bytes.fetch_add(n, .Relaxed)
+        n
+    }
+    ..
+}
+
+priv fn counted_scan(mut catalog: Catalog, root: Root, bytes: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.os.Libc } {
+    provide { CountReads(bytes) } { scan(mut catalog, root) }
+}
+
+test "rejected skill reads consume their byte budget" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        let path = "/skills"
+        let root = Root { path, source: "workspace-agents" }
+        std.sys.Fs.make_dir_all("/skills/a")?
+        std.sys.Fs.write("/skills/a/SKILL.md", [0xff, 0x80])?
+        fixture("/skills/b/SKILL.md", "b\x00")?
+        fixture("/skills/c/SKILL.md", "c\x1b")?
+        fixture("/skills/d/SKILL.md", "OK")?
+        let bytes = std.sync.Atomic.new(0u64)
+        let catalog = Catalog { data_dir: "", bytes_left: 6 }
+        counted_scan(mut catalog, root, bytes)
+        assert catalog.entries.is_empty() && catalog.bytes_left == 0
+        assert bytes.load(.Relaxed) == 6
+        assert catalog.files_left == 1021
+    }
+}
+
+test "native directory scanning stops at the limit before sorting" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-crowded-skills")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("skills")?
+        fixture("$path/valid/SKILL.md", "Valid")?
+        for i in 1..DIRECTORY_LIMIT { std.sys.write_text("$path/$i", "")? }
+        let remaining: u64 = 8192
+        let .Some(names) = children(path, mut remaining) else { assert false; return }
+        assert names == ["valid"] && remaining == 8192 - DIRECTORY_LIMIT
+        for i in DIRECTORY_LIMIT..DIRECTORY_LIMIT + 50 { std.sys.write_text("$path/$i", "")? }
+        let catalog = Catalog { data_dir: "" }
+        scan(mut catalog, Root { path, source: "workspace-agents" })
+        assert catalog.entries.is_empty() && catalog.files_left == 1024
+        assert catalog.dirents_left == 8192 - DIRECTORY_LIMIT - 1
+    }
+}
+
+
+test "disabled package counts cannot exhaust the management budget for an active plugin" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        for name in ["a", "b"] {
+            let path = "/profile/plugins/$name"
+            fixture("$path/.claude-plugin/plugin.json", "{\"name\":\"$name\"}")?
+            fixture("$path/skills/outline/SKILL.md", "---\ndescription: Outline\n---\nBody")?
+        }
+        let inactive: Vec<str> = ["/profile/plugins/a"]
+        let turn = Catalog { data_dir: "/profile", files_left: 1 }
+        let _ = profile_packages(mut turn, inactive, false)
+        assert describe(turn.entries, "") == "Skills · 1\n- b:outline — Outline"
+        let management = Catalog { data_dir: "/profile", files_left: 1 }
+        let .Some(rows) = profile_packages(mut management, inactive, true) else { assert false; return }
+        assert rows.len() == 2 && rows[0].key == "a" && rows[1].key == "b"
+        assert mcode.j.num(mcode.j.get(rows[1].summary, "capabilities"), "skillCount") == 1
+        assert management.entries == turn.entries
+    }
+}
+
+test "manifest limits preserve a sorted prefix even with less budget left on a turn" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        let first = r#"{"name":"a"}"#
+        let second = r#"{"name":"b","description":"occupies the remaining space"}"#
+        fixture("/profile/plugins/a/.claude-plugin/plugin.json", first)?
+        fixture("/profile/plugins/b/.claude-plugin/plugin.json", second)?
+        fixture("/profile/plugins/c/.claude-plugin/plugin.json", r#"{"name":"c"}"#)?
+        fixture("/profile/plugins/c/skills/outline/SKILL.md", "---\ndescription: Outline\n---\nBody")?
+        let budget = first.len() + second.len()
+        let management = Catalog { data_dir: "/profile", manifest_bytes_left: budget }
+        let .Some(rows) = profile_packages(mut management, [], true) else { assert false; return }
+        assert rows.len() == 2 && rows[0].key == "a" && rows[1].key == "b"
+        // An explicit plugin can have consumed some manifest bytes before
+        // automatic discovery. A later small package must not jump the line.
+        let turn = Catalog { data_dir: "/profile", manifest_bytes_left: budget - 1 }
+        let _ = profile_packages(mut turn, [], false)
+        assert turn.entries.is_empty() && turn.manifest_bytes_left == 0
+    }
+}

@@ -1,0 +1,168 @@
+namespace mcode.bunny
+
+test "working state updates supersede atomically, change scope and close with required notes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let space = create(opts, "Planning")
+        let scope = "space:$space"
+        let add = mcode.j.parse(r#"{"action":"add","kind":"correction","text":"  Use Atlas board  ","replaces":"old board"}"#)
+        let entry = working(opts, add)
+        assert mcode.j.text(entry, "text") == "Use Atlas board"
+        assert mcode.j.text(entry, "scope") == "global"
+        let rewrite = mcode.j.fields([
+            ("action", .Str("update")), ("entry_id", mcode.j.get(entry, "id")),
+            ("scope", .Str(scope.clone())), ("text", .Str("Use Atlas board on Mondays")),
+        ])
+        assert error_code(working(opts, mcode.j.put(rewrite, "scope", .Str("space:unknown")))) == "INVALID_ARGUMENTS"
+        assert mcode.j.num(entries(opts, mcode.j.obj()), "revision") == 1
+        let changed = working(opts, rewrite)
+        assert mcode.j.text(changed, "status") == "active"
+        assert mcode.j.get(changed, "supersedes") == mcode.j.get(entry, "id")
+        assert mcode.j.text(changed, "replaces") == "old board"
+        assert mcode.j.text(changed, "scope") == scope
+        assert error_code(working(opts, rewrite)) == "ENTRY_NOT_ACTIVE"
+        let previous = entries(opts, mcode.j.parse(r#"{"status":"superseded","kind":"correction","scope":"global"}"#))
+        assert mcode.j.num(previous, "revision") == 3
+        assert mcode.j.get(previous, "entries").len() == 1
+        let close = mcode.j.fields([
+            ("action", .Str("close")), ("entry_id", mcode.j.get(changed, "id")), ("reason", .Str("withdrawn")),
+        ])
+        assert error_code(working(opts, close)) == "INVALID_ARGUMENTS"
+        let answer = mcode.j.put(close, "reason", .Str("answered"))
+        assert error_code(working(opts, mcode.j.put(answer, "note", .Str("   ")))) == "INVALID_ARGUMENTS"
+        let done = working(opts, mcode.j.put(answer, "note", .Str("The team decided.")))
+        assert mcode.j.text(done, "status") == "done"
+        assert mcode.j.text(done, "close_note") == "The team decided."
+        assert mcode.j.text(done, "close_reason") == "answered"
+        assert error_code(working(opts, mcode.j.put(close, "reason", .Str("done")))) == "ENTRY_NOT_ACTIVE"
+        let another = mcode.j.put(opts, "session", .Str("next-session"))
+        let page = entries(another, mcode.j.fields([("scope", .Str(scope.clone())), ("status", .Str("done"))]))
+        assert mcode.j.num(page, "revision") == 4
+        assert mcode.j.get(page, "entries").len() == 1
+        assert mcode.j.get(entries(opts, mcode.j.parse(r#"{"status":"active"}"#)), "entries").len() == 0
+    }
+}
+
+test "working context is fresh and restricted to global plus the active selection and workspace" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let first = create(opts, "Project A")
+        let second = create(opts, "Project B")
+        let base = mcode.j.parse(r#"{"action":"add","kind":"constraint","text":"global rule"}"#)
+        assert mcode.j.text(working(opts, base), "status") == "active"
+        let question = mcode.j.parse(r#"{"action":"add","kind":"open_question","text":"Check Atlas?"}"#)
+        let gap = mcode.j.parse(r#"{"action":"add","kind":"context_gap","text":"Pending write"}"#)
+        let scoped = mcode.j.put(question, "scope", .Str("space:$first"))
+        assert mcode.j.text(working(opts, scoped), "kind") == "open_question"
+        assert mcode.j.text(working(opts, mcode.j.put(gap, "scope", .Str("space:$second"))), "kind") == "context_gap"
+        assert context(opts).contains("global rule") && !context(opts).contains("Check Atlas?")
+        let _ = command(mut opts, "/space Project A")
+        let visible = context(opts)
+        assert visible.contains("global rule") && visible.contains("Check Atlas?") && !visible.contains("Pending write")
+        let _ = command(mut opts, "/new-bunny")
+        assert context(opts).contains("Check Atlas?")
+        let _ = command(mut opts, "/space Project B")
+        assert !context(opts).contains("Check Atlas?") && context(opts).contains("Pending write")
+        let other = mcode.j.put(opts, "cwd", .Str("/another"))
+        assert !context(other).contains("global rule") && !context(other).contains("Pending write")
+        assert mcode.j.num(entries(other, mcode.j.obj()), "revision") == 0
+        assert space_op(other, "get", id_args(second)).is_null()
+        assert error_code(working(other, scoped)) == "INVALID_ARGUMENTS"
+        let _ = space_op(opts, "delete", id_args(second))
+        assert !context(opts).contains("Pending write")
+        assert error_code(working(opts, mcode.j.put(gap, "scope", .Str("space:$second")))) == "INVALID_ARGUMENTS"
+    }
+}
+
+test "expiry uses a clock snapshot, list stays read-only and failed writes roll back expiry events" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        provide { std.sys.Clock.Test } {
+            let item = mcode.j.parse(r#"{"action":"add","kind":"constraint","text":"expires soon","expires_at":"1970-01-01T01:00:03.123+01:00"}"#)
+            assert mcode.j.text(working(opts, item), "expires_at") == "1970-01-01T00:00:03.123Z"
+            std.sys.Clock.Test.advance(std.time.seconds(4))
+            let done = entries(opts, mcode.j.parse(r#"{"status":"done"}"#))
+            assert mcode.j.num(done, "revision") == 1
+            assert mcode.j.get(done, "entries").len() == 1
+            assert mcode.j.text(mcode.j.list(mcode.j.get(done, "entries"))[0], "close_reason") == "expired"
+            assert context(opts).contains("expired")
+            assert error_code(working(opts, item)) == "INVALID_ARGUMENTS"
+            assert mcode.j.num(entries(opts, mcode.j.obj()), "revision") == 1
+            let active = mcode.j.parse(r#"{"action":"add","kind":"open_question","text":"old question"}"#)
+            assert mcode.j.text(working(opts, active), "status") == "active"
+            assert mcode.j.num(entries(opts, mcode.j.obj()), "revision") == 3
+            std.sys.Clock.Test.advance(std.time.seconds(8 * 86400))
+            assert !context(opts).contains("expires soon") && !context(opts).contains("old question")
+            assert mcode.j.get(entries(opts, mcode.j.obj()), "entries").len() == 2
+        }
+    }
+}
+
+test "malformed calls, corrupt stores, unsafe paths and forged scope IDs are refused" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        for raw in [
+            r#"{"action":"add","kind":"correction","text":false}"#,
+            r#"{"action":"add","kind":"other","text":"bad"}"#,
+            r#"{"action":"add","kind":"constraint","text":"ok","replaces":"bad"}"#,
+            r#"{"action":"add","kind":"constraint","text":"ok","scope":"space:../escape"}"#,
+            r#"{"action":"add","kind":"correction","text":"ok","expires_at":"bad"}"#,
+            r#"{"action":"add","kind":"correction","text":"ok","scope":"garbage"}"#,
+            r#"{"action":"update","entry_id":"abc","text":"ok","scope":" "}"#,
+            r#"{"action":"close","entry_id":"abc","reason":"later"}"#,
+            r#"{"action":"list","status":"unknown"}"#,
+        ] {
+            assert mcode.j.flag(execute("working_state", mcode.j.parse(raw), opts), "isError")
+        }
+        let add = mcode.j.parse(r#"{"action":"add","kind":"constraint","text":"saved"}"#)
+        assert mcode.j.flag(execute("working_state", mcode.j.put(add, "text", .Str(std.text.repeat("A", 4001))), opts), "isError")
+        assert mcode.j.flag(execute("working_state", add, mcode.j.put(opts, "cwd", .Str("relative"))), "isError")
+        assert mcode.j.flag(execute("working_state", add, mcode.j.put(opts, "dataDir", .Str("relative"))), "isError")
+        assert !mcode.j.flag(execute("working_state", add, opts), "isError")
+        let loc = locate(temp.path(), "/workspace", false)?
+        if std.os.target_os() < 2 {
+            assert (std.sys.Fs.lstat(loc.path)?.mode & 511) == 384
+            assert (std.sys.Fs.lstat(std.path.parent(loc.path)?)?.mode & 511) == 448
+        }
+        std.sys.write_text(loc.path, "corrupt")?
+        assert mcode.j.flag(execute("working_state", add, opts), "isError")
+        assert std.sys.Fs.read_text(loc.path)? == "corrupt"
+        if std.os.target_os() < 2 {
+            let target = temp.join("target")?
+            std.sys.Fs.rename(loc.path, target)?
+            std.sys.Fs.symlink(target, loc.path)?
+            assert mcode.j.flag(execute("working_state", add, opts), "isError")
+            assert std.sys.Fs.read_text(target)? == "corrupt"
+        }
+    }
+}
+
+test "automatic context clips the encoded data and keeps the original text available on demand" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let space = create(opts, "Clipping")
+        opts = mcode.j.put(opts, "spaceId", .Str(space.clone()))
+        let read = space_op(opts, "context_read", id_args(space))
+        let base = mcode.j.put(id_args(space), "revision", mcode.j.get(read, "revision"))
+        let summary = std.text.repeat("<>", 16000)
+        assert mcode.j.flag(space_op(opts, "context_write", mcode.j.put(base, "summary", .Str(summary.clone()))), "changed")
+        let long = std.text.repeat("</tag>", 650)
+        let rule = mcode.j.fields([("action", .Str("add")), ("kind", .Str("constraint")), ("text", .Str(long.clone()))])
+        for _ in 0..10 { assert mcode.j.text(working(opts, rule), "status") == "active" }
+        let text = context(opts)
+        assert text.len() < 14000 && !text.contains("</tag>") && text.contains("\\u003c")
+        let page = mcode.j.list(mcode.j.get(entries(opts, mcode.j.obj()), "entries"))
+        assert page.len() == 10 && mcode.j.text(page[0], "text") == long
+        assert mcode.j.text(space_op(opts, "context_read", id_args(space)), "summary") == summary
+    }
+}

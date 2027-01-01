@@ -1,0 +1,192 @@
+namespace mcode.web
+
+test "web origins require exact canonical authorities" {
+    let list = origins(" https://EXAMPLE.org:443/, http://127.0.0.1:8123, http://[::1]:8000 ")
+    assert list == ["https://example.org", "http://127.0.0.1:8123", "http://[::1]:8000"]
+    for entry in [
+        "", "*", "https://*.example.org", "https://example.org:0", "http://example.org",
+        "https://user@example.org", "https://@example.org", "https://%65xample.org",
+        "https://example.org:", "https://example.org:0443", "https://example.org:65536",
+        "https://example.org/page", "https://example.org?x=1", "https://example.org#chapter",
+        "https://example.org/../", "https://example.org, file:///tmp/web", "http://127.1",
+    ] {
+        assert origins(entry).is_empty()
+    }
+}
+
+test "web tools require trusted configuration independently" {
+    provide { std.sys.Env.Test } {
+        assert schemas().is_empty()
+        std.sys.Env.Test.set("MCODE_WEB_ORIGINS", "http://example.test")
+        std.sys.Env.Test.set("MCODE_SEARCH_URL", "https://search.test/q?key=private")
+        assert schemas().is_empty()
+        std.sys.Env.Test.set("MCODE_WEB_ORIGINS", "https://docs.test")
+        assert schemas().len() == 1
+        assert mcode.j.text(mcode.j.get(schemas()[0], "function"), "name") == "web_fetch"
+        std.sys.Env.Test.set("MCODE_SEARCH_URL", "https://search.test/search")
+        let advertised = schemas()
+        assert advertised.len() == 2
+        let serialized = std.json.encode(advertised)
+        assert !serialized.contains("search.test") && !serialized.contains("docs.test")
+        std.sys.Env.Test.unset("MCODE_WEB_ORIGINS")
+        assert schemas().len() == 1
+        assert mcode.j.text(mcode.j.get(schemas()[0], "function"), "name") == "web_search"
+    }
+}
+
+test "web dispatch checks permission against the active session" {
+    let opts = mcode.j.parse(r#"{"permission":"full"}"#)
+    assert permitted(opts)
+    assert permitted(mcode.j.parse(r#"{"permission":"off","sandbox":"off"}"#))
+    for permission in ["", "smart", "ask", "read"] {
+        assert !permitted(mcode.j.put(opts, "permission", .Str(permission.clone())))
+    }
+    for field in ["review", "acp", "plan", "noDelegation", "child", "sideConversation"] {
+        assert !permitted(mcode.j.put(opts, field, .Bool(true)))
+    }
+    for sandbox in ["", "invalid", "read-only", "workspace-write"] {
+        assert !permitted(mcode.j.put(opts, "sandbox", .Str(sandbox.clone())))
+    }
+    assert !permitted(mcode.j.put(opts, "sandbox", .Null))
+    for mode in ["lightweight", "review", "plan", "child", "acp"] {
+        assert !permitted(mcode.j.put(opts, "mode", .Str(mode.clone())))
+    }
+    assert permitted(mcode.j.put(opts, "mode", .Str("standard")))
+    assert !permitted(mcode.j.put(opts, "child", mcode.j.obj()))
+    assert !permitted(mcode.j.put(opts, "outputFormat", .Str("acp")))
+}
+
+test "web addresses reject malformed and credential-bearing URLs" {
+    assert address("https://docs.test/a?x=5&lang=en").is_some()
+    for url in [
+        "https://docs.test/%0A", "https://docs.test/%00", "https://docs.test/%", "https://docs.test/\n", "https://docs.test/\0",
+        "https://docs.test\\@other.test", "https://docs.test/%ZZ", "file:///etc/hosts",
+        "https://docs.test/?%74oken=secret", "https://docs.test/?api_key=secret",
+        "https://docs.test/?X-Amz-Signature=secret", "https://docs.test/?a=b;password=secret",
+        "https://docs.test/?authorization=secret", "https://docs.test/with space",
+        "https://0x7f000001", "https://127.1", "https://-bad.test", "https://a..test",
+        "https://example.test@evil.test/", "http://localhost:9000", "http://127.0.0.2",
+    ] {
+        assert address(url).is_none()
+    }
+}
+
+test "web disabled or out-of-scope requests never launch a process" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let opts = mcode.j.parse(r#"{"permission":"full"}"#)
+        let args = mcode.j.parse(r#"{"url":"https://docs.test.x/page"}"#)
+        assert mcode.j.flag(execute("web_fetch", args, opts), "isError")
+        assert mcode.j.flag(execute("web_search", args, opts), "isError")
+        std.sys.Env.Test.set("MCODE_WEB_ORIGINS", "https://docs.test")
+        let denied = execute("web_fetch", args, opts)
+        assert mcode.j.text(denied, "content").contains("not approved")
+        assert mcode.j.flag(execute("other", args, opts), "isError")
+        let valid = mcode.j.put(args, "url", .Str("https://docs.test/page"))
+        assert mcode.j.text(execute("web_fetch", valid, mcode.j.obj()), "content").contains("disabled")
+        assert mcode.j.flag(execute("web_fetch", mcode.j.put(valid, "method", .Null), opts), "isError")
+        assert mcode.j.flag(execute("web_fetch", mcode.j.put(valid, "headers", .Null), opts), "isError")
+    }
+}
+
+test "web HTML extraction handles mixed case, quoted attributes, entities and code" {
+    let page = extract(r#"<!doctype html><HTML><head>hidden
+        <TITLE> Example &amp; &#x1F332; </TITLE>
+        <style>body {display: none}</style></head>
+        <body><p title="2 > 1">Hello <b>world</b>!&nbsp;&copy;</p>
+        <ScRiPt>if (a < 6) { str = '</scripture>' }</SCRIPT>
+        <div>日&#26412;語 &lt; &amp;lt;</div><!-- skip > -->
+        <noscript>hidden</noscript><svg><title>hidden</title></svg>
+        <pre>let x = 1
+  next()</pre></body></html>"#)
+    assert page.title == "Example & 🌲"
+    assert page.body == "Hello world! ©\n日本語 < &lt;\nlet x = 1\n  next()"
+    assert extract("<head><title>heading</title><p>one<svg/> two &#X41;").body == "one two A"
+    assert extract("1 < 2 and <🍊").body == "1 < 2 and <🍊"
+    assert extract("<b>abc</b><!-- truncated").body == "abc"
+    assert extract("<div>safe<script>x < 3").body == "safe"
+    assert extract("<p>A</p><p>B</p>").body == "A\nB"
+    assert clean("a\r\nb\r\u{1b}c\u{202e}") == "a\nb\nc"
+}
+
+test "web fetch preserves UTF-8 head and tail within both result limits" {
+    assert estimate("abcde日本語") == 5
+    assert clip("short") == "short"
+    for unit in ["x", "文", "🌲", "á日🌲e"] {
+        let text = "start${unit.repeat(70_000)}finish"
+        let clipped = clip(text)
+        assert clipped.starts_with("start") && clipped.ends_with("finish")
+        assert clipped.contains("[web_fetch response truncated:")
+        assert estimate(clipped) <= 16_000 && clipped.len() <= 65_536
+        assert !clipped.contains("�")
+    }
+}
+
+test "web fetch marks truncation even if the added marker outweighs the text removed" {
+    let source = "https://docs.test/"
+    let prefix = "Source: $source\n\n"
+    let page = "文".repeat(16_001 - estimate(prefix))
+    let result = fetched(source, Reply { status: 200, media: "text/plain", body: page }, false)
+    let details = mcode.j.get(result, "details")
+    assert mcode.j.flag(details, "truncated") && mcode.j.flag(details, "token_truncated")
+    assert mcode.j.num(details, "original_estimated_tokens") == 16_001
+    assert mcode.j.num(details, "returned_estimated_tokens") <= 16_000
+    assert mcode.j.num(details, "http_status") == 200
+}
+
+priv fn mock_reply(text: str) -> Reply {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    read_response(raw, false)
+}
+
+test "web response parsing keeps only the final message and validates limits" {
+    for invalid in ["text/", "/+json", "text/x/y", "application json", "text/p lain"] {
+        assert mime_type(invalid).is_empty()
+    }
+    let info = "HTTP/1.1 103 Early Hints\r\nContent-Type: image/png\r\n\r\n"
+    let page = mock_reply("${info}HTTP/2 200\r\nContent-Type: Text/Plain; charset=UTF-8\r\n\r\nhello")
+    assert page.status == 200 && page.media == "text/plain" && page.body == "hello"
+    for text in [
+        "HTTP/1.1 200 OK", "HTTP/2 200\r\nContent-Type: text/plain\r\nContent-Type: image/png\r\n\r\nhello",
+        "HTTP/2 200\r\n\r\nbytes\0binary", "HTTP/2 404\r\n\r\nsecret", "HTTP/2 301\r\nLocation: secret\r\n\r\n",
+    ] {
+        let reply = mock_reply(text)
+        assert !reply.error.is_empty() && !reply.error.contains("secret") && reply.body.is_empty()
+    }
+    assert !mock_reply("HTTP/2 200\r\nX-Test: ${"x".repeat(65_536)}\r\n\r\n").error.is_empty()
+    assert mcode.j.flag(fetched("https://example.test/", Reply { status: 200, media: "image/png" }, false), "isError")
+    assert !mcode.j.flag(fetched("https://example.test/", Reply { status: 200, media: "image/png" }, true), "isError")
+    let failed = fetched("https://docs.test/", Reply { status: 404, error: "HTTP 404." }, false)
+    assert mcode.j.num(mcode.j.get(failed, "details"), "http_status") == 404
+    assert mcode.j.num(mcode.j.get(failed, "data"), "httpStatus") == 404
+    assert mcode.j.get(mcode.j.get(failed, "data"), "content").is_null()
+}
+
+test "web search encodes the query as one SearXNG parameter" {
+    let args = mcode.j.parse(r#"{"query":"a &b? 🌲","freshness":"day","search_type":"places"}"#)
+    let url = search_url("https://search.test/search", args)
+    assert url == "https://search.test/search?format=json&q=a%20%26b%3F%20%F0%9F%8C%B2&time_range=day&categories=map"
+    for field in ["freshness", "search_type", "query"] {
+        assert search_url("https://search.test/search", mcode.j.put(args, field, .Null)).is_empty()
+    }
+}
+
+test "web search projects the upstream JSON shape and rejects error payloads" {
+    let raw = r#"{"results":[
+        {"url":"file:///local","title":"ignored"},
+        {"url":"https://docs.test/one","title":"<b>Result</b>","content":"a &amp; b","secret":"ignored"},
+        {"url":"https://docs.test/two","title":"Two"}
+    ]}"#
+    let reply = Reply { status: 200, media: "application/json", body: raw }
+    let value = search_results(reply, 1)
+    let data = mcode.j.parse(mcode.j.text(value, "content"))
+    assert data == mcode.j.get(value, "data")
+    assert data == mcode.j.parse(r#"{"code":0,"results":[{"title":"Result","link":"https://docs.test/one","snippet":"a & b"}],"total":1}"#)
+    for body in ["not JSON", "{}", r#"{"code":400,"results":[]}"#, r#"{"error":"private","results":[]}"#] {
+        reply.body = body.clone()
+        let err = search_results(reply, 10)
+        assert mcode.j.flag(err, "isError") && !err.encode().contains("private")
+    }
+    reply.body = r#"{"results":[]}"#
+    assert !mcode.j.flag(search_results(reply, 10), "isError")
+}

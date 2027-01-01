@@ -1,0 +1,102 @@
+namespace mcode.config
+
+test "catalog efforts follow the effective variant of each model" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let opts = mcode.j.fields([("dataDir", .Str("/test"))])
+        let config = """
+defaultModel: fixture/switch
+defaultModelVariant: ''
+custom_provider:
+  fixture:
+    options: {baseURL: "http://localhost:9000"}
+    models:
+      switch:
+        thinking_config: {mode: switchable, default_value: "true"}
+        thinking: {effortOptions: [low, high]}
+      off:
+        thinking_config: {mode: forced_off}
+        thinking: {effortOptions: [high], defaultEffort: high}
+      on:
+        thinking_config: {mode: forced_on}
+        thinking: {effortOptions: [low]}
+      quiet:
+        thinking_config: {mode: switchable, default_value: "false"}
+        thinking: {effortOptions: [high]}
+"""
+        let initial = resolve_text(config, opts)?
+        assert mcode.j.text(initial, "variant") == "none-thinking"
+        let providers = mcode.j.list(mcode.j.get(snapshot(opts), "providers"))
+        let models = mcode.j.list(mcode.j.get(providers[2], "models"))
+        assert models.len() == 4
+        assert models[0].get_view("effortOptions").is_none()
+        assert models[1].get_view("effortOptions").is_none()
+        assert mcode.j.get(models[2], "effortOptions") == mcode.j.arr([.Str("low")])
+        assert models[3].get_view("effortOptions").is_none()
+        for (reference, allowed) in [
+            ("switch#none-thinking", false), ("switch#off", false), ("switch#thinking", true),
+            ("off#thinking", false), ("on#none-thinking", true),
+            ("quiet", false), ("quiet#thinking", true),
+        ] {
+            let selected = mcode.j.put(opts, "model", .Str("fixture/$reference"))
+            let rows = mcode.j.list(mcode.j.get(read_only_snapshot(selected), "providers"))
+            let entries = mcode.j.list(mcode.j.get(rows[2], "models"))
+            let current = for entry in entries {
+                if mcode.j.flag(entry, "selected") { break entry.clone() }
+            } else { .Null }
+            assert current.is_object() && current.get_view("effortOptions").is_some() == allowed
+            let effort = if reference.starts_with("on#") { "low" } else { "high" }
+            let resolved = resolve(mcode.j.put(selected, "effort", .Str(effort.clone())))
+            if allowed { assert mcode.j.text(resolved, "effort") == effort }
+            else { assert mcode.j.text(resolved, "code") == "CONFIG_SECTION_INVALID" }
+        }
+    }
+}
+
+test "MiniMax API catalog filters managed effort defaults without editing the saved catalog" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let opts = mcode.j.fields([("dataDir", .Str("/test"))])
+        let config = """
+defaultModel: minimax/MiniMax-M4
+minimaxModelSource: minimax_api_key
+minimax_api: {apiKey: fixture}
+defaultModelThinking: {effort: default}
+provider:
+  minimax:
+    models:
+      MiniMax-M4:
+        thinking_config: {mode: forced_on}
+        thinking: {effortOptions: [default, low, high, " DEFAULT "], defaultEffort: default}
+      managed:
+        thinking: {effortOptions: [default], effort: default, defaultEffort: " Default "}
+      stale:
+        thinking: {effortOptions: [low, high], defaultEffort: medium}
+      valid:
+        thinking: {effortOptions: [default, low, high], defaultEffort: high}
+"""
+        let selected = resolve_text(config, opts)?
+        assert mcode.j.text(selected, "providerId") == "minimax_api"
+        assert mcode.j.text(selected, "effort").is_empty()
+        let providers = mcode.j.list(mcode.j.get(snapshot(opts), "providers"))
+        let models = mcode.j.list(mcode.j.get(providers[1], "models"))
+        let concrete = mcode.j.arr([.Str("low"), .Str("high")])
+        assert mcode.j.get(models[0], "effortOptions") == concrete
+        assert models[1].get_view("effortOptions").is_none()
+        assert mcode.j.get(models[2], "effortOptions") == concrete
+        assert mcode.j.get(models[3], "effortOptions") == concrete
+        let invalid = resolve(mcode.j.put(opts, "effort", .Str("default")))
+        assert mcode.j.text(invalid, "code") == "CONFIG_SECTION_INVALID"
+        assert mcode.j.text(resolve(mcode.j.put(opts, "effort", .Str("low"))), "effort") == "low"
+        let valid = resolve(mcode.j.put(opts, "model", .Str("minimax_api/valid")))
+        assert mcode.j.text(valid, "effort") == "high"
+        let stale = resolve(mcode.j.put(opts, "model", .Str("minimax_api/stale")))
+        assert mcode.j.text(stale, "effort").is_empty()
+        assert load(opts)?.source == config
+        let cached = config.replace("    models:", "    catalogModels:")
+        let explicit = mcode.j.put(opts, "model", .Str("minimax_api/MiniMax-M4"))
+        assert mcode.j.text(resolve_text(cached, mcode.j.put(explicit, "effort", .Str("default")))?, "code") == "CONFIG_SECTION_INVALID"
+        assert mcode.j.text(resolve(mcode.j.put(explicit, "effort", .Str("high"))), "effort") == "high"
+        let rows = mcode.j.list(mcode.j.get(read_only_snapshot(opts), "providers"))
+        let entries = mcode.j.list(mcode.j.get(rows[1], "models"))
+        assert mcode.j.get(entries[0], "effortOptions") == concrete
+    }
+}

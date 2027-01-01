@@ -1,0 +1,85 @@
+namespace worker
+
+// Only PsychoScript compiles this constant. The body is a separate guest
+// module, so its source cannot close this function or name its local RPC.
+// Inputs, tool names, calls and replies cross the VM as data.
+priv const BOOT: str = r#"
+return await (async function () {
+    'use strict';
+    const {parse, stringify} = JSON;
+    const {freeze, getPrototypeOf, prototype} = Object;
+    const {isArray} = Array;
+    const describe = String;
+    const load = __ps_module;
+    const rpc = globalThis['%ptc.call'];
+    const input = parse(globalThis['%ptc.inputs']);
+    const names = parse(globalThis['%ptc.tools']);
+    for (const key of ['%ptc.call', '%ptc.inputs', '%ptc.tools', '__ps_module',
+                       'require', '%import', 'crypto', 'Buffer', 'atob', 'btoa',
+                       'Headers', 'TextDecoder', 'TextEncoder', 'URL', 'URLSearchParams',
+                       'structuredClone']) {
+        globalThis[key] = undefined;
+        delete globalThis[key];
+    }
+
+    const encode = value => stringify(value, (key, item) => {
+        if (key === '__proto__' || key === 'prototype' || key === 'constructor')
+            throw new TypeError('Unsafe JSON property');
+        if (item && typeof item === 'object' && !isArray(item)) {
+            const proto = getPrototypeOf(item);
+            if (proto && proto !== prototype) throw new TypeError('Expected plain JSON data');
+        }
+        return item;
+    });
+    const stack = [input];
+    while (stack.length) {
+        const node = freeze(stack.pop());
+        for (const child of Object.values(node))
+            if (child && typeof child === 'object') stack.push(child);
+    }
+    const catalog = Object.create(null);
+    for (const name of names) {
+        catalog[name] = async (args = {}) => {
+            const json = encode(args);
+            if (json === undefined) throw new TypeError('Expected JSON tool arguments');
+            return parse(rpc(name, json));
+        };
+    }
+    let logging = true;
+    const log = (...args) => {
+        if (!logging) return;
+        const line = args.map(value => {
+            if (typeof value === 'string') return value;
+            try { return stringify(value) ?? describe(value); }
+            catch { return '[unprintable]'; }
+        }).join(' ');
+        logging = parse(rpc('', line.replace(/\0/g, '\\u0000')));
+    };
+    const publish = (name, value, enumerable) => {
+        globalThis[name] = freeze(value);
+        Object.defineProperty(globalThis, name, {
+            value, enumerable, writable: false, configurable: false
+        });
+    };
+    publish('inputs', input, true);
+    publish('tools', catalog, true);
+    publish('console', {log, info: log, warn: log, error: log, debug: log}, false);
+    let body;
+    try {
+        body = load('%ptc.body');
+    } catch (error) {
+        return ['syntax', describe(error.message)];
+    }
+    try {
+        const result = await body();
+        if (result === undefined) return ['empty', ''];
+        const json = encode(result);
+        if (json === undefined) throw new TypeError('Expected a JSON return value');
+        return ['return', json];
+    } catch (error) {
+        const message = error && typeof error === 'object' && typeof error.message === 'string'
+            ? error.message : describe(error);
+        return ['error', message.replace(/\0/g, '\\u0000')];
+    }
+})();
+"#

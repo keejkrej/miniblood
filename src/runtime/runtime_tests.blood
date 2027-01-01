@@ -1,0 +1,800 @@
+namespace mcode.runtime
+
+priv layer Model.Scripted(move replies: Vec<std.json.Value>): Model {
+    let queue: std.sync.Shared<std.sync.Mutex<Vec<std.json.Value>>> = std.sync.Shared.new_mutex(move replies)
+    fn complete(config: std.json.Value, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>, delta: str -> ()) -> std.json.Value {
+        let reply = std.sync.Shared.with_mutex(queue) { mut q => q.try_remove(0) } ?? .Null
+        if reply.is_null() { return mcode.j.parse(r#"{"error":"Unexpected extra model call","code":"unexpected"}"#) }
+        if mcode.j.flag(reply, "inspect") {
+            let last = messages[messages.len() - 1]
+            return says("${mcode.j.text(last, "role")} tools=${tools.len()} timeout=${mcode.j.num(config, "timeoutMs")}")
+        }
+        let text = mcode.j.text(mcode.j.get(reply, "message"), "content")
+        if text.len() > 2 {
+            let mid = text.floor_char_boundary(text.len() / 2)
+            delta(text[0..mid].clone())
+            delta(text[mid..text.len()].clone())
+        }
+        reply
+    }
+}
+
+priv fn drive_with(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value, prompt: str,
+    approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { Model, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let jobs = mcode.jobs.Pool.inactive()
+    defer jobs.release()
+    let ledger = ReadLedger.empty()
+    drive_with_jobs(mut session, opts, config, prompt, jobs, mut ledger, false, approve)
+}
+
+priv fn drive(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value, prompt: str) -> std.json.Value
+    needs { Model, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    drive_with(mut session, opts, config, prompt) { _, _, _, _ => false }
+}
+
+priv fn fixture() -> std.json.Value {
+    mcode.j.parse(r#"{"api":"openai-completions","provider":"test","providerId":"custom_provider:test","model":"tiny","apiKey":"fixture-private-key","timeoutMs":6000}"#)
+}
+
+priv fn says(text: str) -> std.json.Value {
+    mcode.j.fields([
+        ("message", chat("assistant", .Str(text.clone()))),
+        ("usage", mcode.j.parse(r#"{"inputTokens":8,"outputTokens":4,"cacheReadTokens":3,"totalTokens":15}"#)),
+    ])
+}
+
+priv fn writes() -> std.json.Value {
+    mcode.j.parse(r#"{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"write1","type":"function","function":{"name":"write","arguments":"{\"path\":\"denied.txt\",\"content\":\"data\"}"}}]},"usage":{"inputTokens":2,"outputTokens":1}}"#)
+}
+
+priv fn fresh() -> std.json.Value {
+    mcode.j.parse(r#"{"id":"mvs_abc","cwd":"/work","messages":[]}"#)
+}
+
+test "JSONL follows the SDK lifecycle and aggregates deltas" {
+    let replies: Vec<std.json.Value> = [says("Done!")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","outputFormat":"stream-json","resumed":true}"#)
+        let result = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.text(result, "output") == "Done!"
+        assert mcode.j.text(session, "model") == "custom_provider:test/tiny"
+        assert mcode.j.num(mcode.j.get(session, "usage"), "totalTokens") == 15
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        let lines = log.trim().split("\n")
+        let types = ["exec.started", "session.resumed", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed", "exec.completed"]
+        assert lines.len() == types.len()
+        let accumulated = ""
+        for index in 0..lines.len() {
+            let event = std.json.Value.parse(lines[index])?
+            assert mcode.j.num(event, "sequence") == index + 1
+            assert mcode.j.num(event, "schemaVersion") == 1
+            assert mcode.j.text(event, "type") == types[index]
+            assert mcode.j.text(event, "sessionId") == "mvs_abc"
+            assert mcode.j.text(event, "runId") == mcode.j.text(result, "runId")
+            accumulated.push(mcode.j.text(mcode.j.get(event, "item"), "contentDelta"))
+        }
+        assert accumulated == "Done!"
+        assert !log.contains("exitCode")
+        assert !log.contains("fixture-private-key")
+        assert !session.encode().contains("fixture-private-key")
+        assert mcode.j.get(session, "messages").len() == 2
+    }
+}
+
+test "step limit bounds paid requests and completes every tool group" {
+    let replies: Vec<std.json.Value> = [writes(), says("must not be requested")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"off","plan":true,"maxSteps":1}"#)
+        let result = drive(mut session, opts, fixture(), "Inspect")
+        assert mcode.j.text(result, "status") == "limit_exceeded"
+        assert mcode.j.num(result, "exitCode") == 7
+        assert mcode.j.flag(result, "usageIncomplete")
+        assert mcode.j.num(mcode.j.get(result, "usage"), "totalTokens") == 3
+        let history = mcode.j.list(mcode.j.get(session, "messages"))
+        assert history.len() == 3
+        assert mcode.j.text(history[2], "tool_call_id") == "write1"
+        assert mcode.j.text(history[2], "content").contains("Permission denied")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+
+test "structured output validates types, nulls and required properties" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let schema = mcode.j.parse(r#"{"type":"object","properties":{"ok":{"type":"boolean"},"description":{"type":["string","null"]}},"required":["ok"],"additionalProperties":false}"#)
+        assert check_schema(schema).is_empty()
+        let opts = mcode.j.fields([("outputSchema", schema.clone())])
+        let valid = answer(r#"{"ok":true,"description":null}"#, opts)
+        assert valid.status == "succeeded"
+        assert mcode.j.flag(valid.output, "ok")
+        let wrong = answer(r#"{"ok":7}"#, opts)
+        assert wrong.exit_code == 4
+        assert mcode.j.text(wrong.error, "code") == "STRUCTURED_OUTPUT_INVALID"
+        assert mcode.j.text(wrong.error, "message") == "Structured output did not match --output-schema: data/ok must be boolean"
+        assert answer("{}", opts).status == "failed"
+        assert answer(r#"{"ok":true,"junk":null}"#, opts).status == "failed"
+        assert answer("invalid", opts).status == "failed"
+        assert answer(" ", opts).status == "failed"
+    }
+}
+
+test "schema patterns, local references and composed array rules" {
+    let schema = mcode.j.parse(r##"{
+        "type":"array","uniqueItems":true,"minItems":1,
+        "$defs":{"identifier":{"type":"string","pattern":"^[a-z]{2}$"}},
+        "items":{"anyOf":[{"$ref":"#/$defs/identifier"},{"type":"integer","minimum":2,"multipleOf":2}]}
+    }"##)
+    assert check_schema(schema).is_empty()
+    assert validate(schema, mcode.j.parse(r#"["aa",4]"#)).is_empty()
+    assert !validate(schema, mcode.j.parse(r#"["aa","aa"]"#)).is_empty()
+    assert !validate(schema, mcode.j.parse(r#"["abc",3]"#)).is_empty()
+    assert !validate(schema, mcode.j.parse("[]")).is_empty()
+    assert !check_schema(mcode.j.parse(r#"{"type":"unknown"}"#)).is_empty()
+    assert !check_schema(mcode.j.parse(r#"{"pattern":"["}"#)).is_empty()
+    assert !check_schema(mcode.j.parse(r#"{"$ref":"https://example.test/other"}"#)).is_empty()
+    assert !validate(mcode.j.parse(r##"{"$ref":"#"}"##), .Null).is_empty()
+}
+
+test "lightweight requests expose no workspace or tools" {
+    let replies: Vec<std.json.Value> = [writes()]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"off","mode":"lightweight"}"#)
+        let result = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.text(result, "output").contains("unavailable in lightweight mode")
+        assert mcode.j.get(session, "messages").len() == 2
+        let box = setup_tools("/work", opts, .Null, start(session, opts), false, false)
+        assert box.definitions.is_empty()
+        let prompt = conversation(session, opts, "Hello", box, "")
+        assert prompt.len() == 4
+        assert mcode.j.text(prompt[1], "content") == "Go"
+        assert mcode.j.text(prompt[2], "content") == mcode.j.text(result, "output")
+        assert mcode.j.text(prompt[3], "content") == "Hello"
+        assert !prompt[0].encode().contains("/work")
+    }
+}
+
+test "tool replies are recorded with IDs and usage is summed across steps" {
+    let replies: Vec<std.json.Value> = [writes(), says("Read-only.")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"read","outputFormat":"stream-json"}"#)
+        let result = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.num(result, "exitCode") == 0
+        assert mcode.j.num(mcode.j.get(result, "usage"), "totalTokens") == 18
+        let history = mcode.j.list(mcode.j.get(session, "messages"))
+        assert history.len() == 4
+        assert mcode.j.text(history[1], "role") == "assistant"
+        assert mcode.j.text(history[2], "role") == "tool"
+        assert mcode.j.text(history[2], "tool_call_id") == "write1"
+        assert mcode.j.text(history[3], "content") == "Read-only."
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        assert log.contains("not-applied")
+        assert log.contains("Permission denied")
+    }
+}
+
+test "permissions cannot widen through a review or a noninteractive ask" {
+    let review = policy(mcode.j.parse(r#"{"review":true,"permission":"off"}"#), true)
+    assert !permits(review, "write")
+    assert !permits(review, "shell")
+    assert !review.external
+    let ask = policy(mcode.j.parse(r#"{"permission":"ask"}"#), false)
+    assert !permits(ask, "write")
+    assert !permits(ask, "shell")
+    let smart = policy(mcode.j.parse(r#"{"permission":"smart"}"#), false)
+    assert permits(smart, "write")
+    assert !permits(smart, "shell")
+    let acp = policy(mcode.j.parse(r#"{"permission":"full","outputFormat":"acp"}"#), false)
+    assert !acp.external
+    assert !permits(acp, "shell")
+    assert !permits(acp, "write")
+}
+
+test "terminal approval requires explicit consent and keeps subsequent input" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Tty.Live, std.os.Libc } {
+        let budget = Budget { timer: std.time.Timer.start(), timeout: 0 }
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("no\ny\nnext")
+        let args = mcode.j.fields([("command", .Str("echo hi\n\x1b[2J"))])
+        assert !terminal_approval("bash", args, "/work", budget, false)
+        assert terminal_approval("bash", args, "/work", budget, false)
+        assert std.sys.Stdio.Capture.stdin_left() == 4
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("\x1b")
+    }
+}
+
+test "project instructions are bounded and ignored in lightweight mode" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/home/config")?
+        std.sys.write_text("/work/AGENTS.md", "Project markers")?
+        std.sys.write_text("/home/config/AGENTS.md", "Global markers")?
+        let opts = mcode.j.parse(r#"{"dataDir":"/home/config","systemPrompt":"custom identity","appendSystemPrompt":"added context"}"#)
+        let state = mcode.tools.State {}
+        let prompt = system_prompt(opts, "/work", state)
+        assert prompt.contains("custom identity")
+        assert prompt.contains("added context")
+        assert prompt.contains("Global markers")
+        assert prompt.contains("Project markers")
+        let light = system_prompt(mcode.j.put(opts, "mode", .Str("lightweight")), "/work", state)
+        assert !light.contains("markers")
+        let text = ""
+        for _ in 0..12000 { text.push("编") }
+        std.sys.write_text("/work/AGENTS.md", text)?
+        let clipped = instructions("/work", "AGENTS.md", state)
+        assert clipped.contains("truncated")
+        assert clipped.len() <= 32768
+    }
+}
+
+test "compaction never separates tools from their assistant turn" {
+    let messages: Vec<std.json.Value> = []
+    for i in 0..5 {
+        messages.push(chat("user", .Str("request $i")))
+        messages.push(mcode.j.get(writes(), "message"))
+        messages.push(mcode.j.fields([("role", .Str("tool")), ("tool_call_id", .Str("write1")), ("content", .Str("failed $i"))]))
+        messages.push(chat("assistant", .Str("answer $i")))
+    }
+    let history = compact(messages)
+    assert history.len() == 9
+    assert mcode.j.text(history[0], "content").contains("failed 1")
+    assert mcode.j.text(history[0], "content").contains("denied.txt")
+    assert mcode.j.text(history[1], "content") == "request 3"
+    assert mcode.j.text(history[8], "content") == "answer 4"
+    assert estimate(history) > 0
+}
+
+
+test "deferred JSONL projection reflects the persistence outcome once" {
+    let replies: Vec<std.json.Value> = [says("OK")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","outputFormat":"stream-json","deferTerminal":true}"#)
+        let result = drive(mut session, opts, fixture(), "Go")
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("turn.completed")
+        let current = mcode.j.num(result, "streamSequence")
+        assert current == 5
+        result = mcode.j.put(result, "status", .Str("failed"))
+        result = mcode.j.put(result, "exitCode", mcode.j.n(70))
+        assert finish_stream(result) == 70
+        let stream = std.sys.Stdio.Capture.stdout_text()?
+        let lines = stream.trim().split("\n")
+        assert lines.len() == current + 2
+        assert mcode.j.text(mcode.j.parse(lines[current]), "type") == "turn.failed"
+        assert mcode.j.num(mcode.j.parse(lines[current + 1]), "sequence") == current + 2
+        assert !stream.contains("streamSequence")
+        assert !stream.contains("exitCode")
+    }
+}
+
+
+test "ACP edit approvals are single use, have a deadline, and never permit shell" {
+    let replies: Vec<std.json.Value> = [writes(), says("Denied as requested.")]
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-approval-denied-")?
+        defer temp.close_quiet()
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"acp":true,"permission":"ask","timeoutMs":250}"#)
+        opts = mcode.j.put(opts, "cwd", .Str(temp.path().clone()))
+        let attempts: u64 = 0
+        let result = drive_with(mut session, opts, fixture(), "Go") { id, name, args, ms =>
+            if id == "write1" && name == "write" && mcode.j.text(args, "path") == "denied.txt" && ms == 250 {
+                attempts += 1
+            }
+            false
+        }
+        assert attempts == 1
+        assert mcode.j.num(result, "exitCode") == 0
+        assert mcode.j.text(mcode.j.list(mcode.j.get(session, "messages"))[2], "content").contains("denied")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        let modes = ["smart", "ask", "full", "off", "read"]
+        for mode in modes {
+            let config = mcode.j.put(opts, "permission", .Str(mode.clone()))
+            let access = policy(config, true)
+            assert !permits(access, "shell")
+            assert !access.external
+            assert permits(access, "write") == (mode == "ask")
+            assert !delegate_enabled(config)
+        }
+    }
+}
+
+test "ACP never executes a late approval" {
+    let replies: Vec<std.json.Value> = [writes()]
+    provide { std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-approval-late-")?
+        defer temp.close_quiet()
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"acp":true,"permission":"ask","timeoutMs":10}"#)
+        opts = mcode.j.put(opts, "cwd", .Str(temp.path().clone()))
+        let result = drive_with(mut session, opts, fixture(), "Go") { _, _, _, _ =>
+            std.sys.Clock.Test.advance(std.time.millis(20))
+            true
+        }
+        assert mcode.j.num(result, "exitCode") == 6
+        let reply = mcode.j.list(mcode.j.get(session, "messages"))[2]
+        assert mcode.j.flag(reply, "is_error")
+        assert mcode.j.text(reply, "content").contains("timed out while waiting for permission")
+    }
+}
+
+test "a pending first edit cannot follow a replacement parent directory" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.SystemFs, std.sys.Process.Test, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-approval-target-")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let parent = temp.join("project/sub")?
+        let saved = temp.join("original")?
+        let other = temp.join("other")?
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text(temp.join("project/sub/file.txt")?, "anchor")?
+        std.sys.write_text(temp.join("other/file.txt")?, "anchor")?
+        let opts = mcode.j.parse(r#"{"acp":true,"permission":"ask"}"#)
+        let tools = Toolbox { root: root.clone(), access: policy(opts, false) }
+        mcode.tools.configure_privacy(mut tools.state, root, opts)
+        let budget = Budget { timer: std.time.Timer.start(), timeout: 5000 }
+        let jobs = mcode.jobs.Pool.inactive()
+        defer jobs.release()
+        let args = mcode.j.parse(r#"{"file_path":"project/sub/file.txt","old_string":"anchor","new_string":"updated"}"#)
+        let asked: u64 = 0
+        let result = dispatch(mut tools, "edit1", "edit", args, opts, budget, jobs, "session") { _, _, _, _ =>
+            asked += 1
+            (try std.sys.Fs.rename(parent, saved)).is_ok() && (try std.sys.Fs.rename(other, parent)).is_ok()
+        }
+        assert mcode.j.flag(result, "isError") && mcode.j.text(result, "content").contains("destination changed")
+        assert std.sys.Fs.read_text(temp.join("project/sub/file.txt")?)? == "anchor"
+        assert std.sys.Fs.read_text(temp.join("original/file.txt")?)? == "anchor"
+        let bad = mcode.j.put(args, "file_path", .Str("../outside"))
+        let invalid = dispatch(mut tools, "edit2", "edit", bad, opts, budget, jobs, "session") { _, _, _, _ =>
+            asked += 1
+            true
+        }
+        assert mcode.j.flag(invalid, "isError") && asked == 1
+    }
+}
+
+test "interactive deltas render once and remain private to the terminal" {
+    let replies: Vec<std.json.Value> = [says("Safe \x1b[31moutput")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","interactive":true,"liveText":true}"#)
+        let result = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.flag(result, "uiStreamed")
+        assert !public_result(result).encode().contains("uiStreamed")
+        let visible = std.sys.Stdio.Capture.stdout_text()?
+        assert !visible.contains("\x1b")
+        assert visible.contains("output")
+    }
+}
+
+test "sandbox policy never broadens permission" {
+    let bounded = mcode.j.parse(r#"{"sandbox":"read-only","permission":"off"}"#)
+    let read = policy(bounded, true)
+    assert !permits(read, "write")
+    assert permits(read, "shell")
+    assert !read.external
+    assert !delegate_enabled(bounded)
+    let writable = mcode.j.put(bounded, "sandbox", .Str("workspace-write"))
+    assert permits(policy(writable, false), "write")
+    assert !delegate_enabled(writable)
+    let plan = policy(mcode.j.put(writable, "plan", .Bool(true)), true)
+    assert !permits(plan, "write")
+    assert !permits(plan, "shell")
+}
+
+test "a repeated tool batch stops without adding an orphan assistant message" {
+    let replies: Vec<std.json.Value> = [writes(), writes(), writes(), writes()]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"read","noDelegation":true}"#)
+        let result = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.text(mcode.j.get(result, "error"), "code") == "REPEATED_TOOL_CALLS"
+        assert mcode.j.num(session, "observedSteps") == 4
+        assert mcode.j.flag(result, "usageIncomplete")
+        assert mcode.j.num(result, "exitCode") == 4
+        let messages = mcode.j.list(mcode.j.get(session, "messages"))
+        assert messages.len() == 7
+        assert mcode.j.text(messages[6], "role") == "tool"
+        assert mcode.j.num(mcode.j.get(result, "usage"), "totalTokens") == 12
+    }
+}
+
+test "malformed calls are rejected before the first tool runs" {
+    let call = mcode.j.list(mcode.j.get(mcode.j.get(writes(), "message"), "tool_calls"))[0].clone()
+    let no_name = mcode.j.put(call, "function", mcode.j.obj())
+    assert valid_group([call.clone()])
+    assert !valid_group([call.clone(), call.clone()])
+    assert !valid_group([call.clone(), mcode.j.put(no_name, "id", .Str("bad"))])
+}
+
+test "advisor transcript excludes the generated prompt and unpaired tool group" {
+    let batch: Vec<std.json.Value> = [
+        chat("system", .Str("private")), chat("user", .Str("first")),
+        chat("assistant", .Str("reply")), chat("user", .Str("follow-up")),
+        mcode.j.get(writes(), "message"), chat("tool", .Str("not settled")),
+    ]
+    let context = committed_history(batch)
+    assert context.len() == 3
+    assert mcode.j.text(context[0], "content") == "first"
+    assert mcode.j.text(context[2], "content") == "follow-up"
+    assert !delegate_enabled(mcode.j.parse(r#"{"noDelegation":true}"#))
+    assert !delegate_enabled(mcode.j.parse(r#"{"review":true}"#))
+}
+
+
+test "logical model selectors survive physical provider resolution" {
+    let replies: Vec<std.json.Value> = [says("ok")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let config = mcode.j.parse(r##"{"providerId":"minimax_api","model":"tiny","variant":"high","sessionModel":"minimax/tiny#high"}"##)
+        let result = drive(mut session, mcode.j.parse(r#"{"cwd":"/work"}"#), config, "go")
+        assert mcode.j.text(result, "status") == "succeeded"
+        assert mcode.j.text(session, "model") == "minimax/tiny#high"
+    }
+}
+
+test "pre-tool hooks veto aliases and stop feedback gets just one continuation" {
+    let first = mcode.j.parse(writes().encode().replace("\"write\"", "\"write_file\""))
+    let replies: Vec<std.json.Value> = [first, says("first answer"), says("revised answer")]
+    provide { std.sys.Host, std.os.Libc, Model.Scripted(move replies) } {
+        let workspace = std.r#test.TempDir.with_prefix("mcode-runtime-hooks")?
+        defer workspace.close_quiet()
+        let opts = mcode.j.fields([("cwd", .Str(workspace.path().clone())), ("permission", .Str("smart"))])
+        let events = start(fresh(), opts)
+        let budget = Budget { timer: events.timer, timeout: 10000 }
+        let tools = Toolbox { root: workspace.path().clone(), access: policy(opts, false) }
+        let commands = mcode.j.parse(r#"{"handlers":[
+            {"event":"PreToolUse","matcher":"write","command":"echo 'No writes allowed' >&2; exit 2","timeout":2},
+            {"event":"Stop","command":"echo 'Check this again' >&2; exit 2","timeout":2}
+        ]}"#)
+        commands = mcode.j.put(commands, "workspaceIdentity", .Str(workspace_id(workspace.path())))
+        let hooks = Hooks { catalog: mcode.j.put(commands, "cwd", .Str(workspace.path().clone())) }
+        let turn = Turn { tools, budget, hooks, limit: 4 }
+        let history: Vec<std.json.Value> = [chat("system", .Str("test")), chat("user", .Str("go"))]
+        let jobs = mcode.jobs.Pool.inactive()
+        defer jobs.release()
+        let result = advance(mut history, mut events, mut turn, opts, fixture(), jobs) { _, _, _, _ => false }
+        assert result.status == "succeeded" && result.output == .Str("revised answer")
+        assert turn.steps == 3 && turn.meter.calls == 1
+        assert mcode.j.text(history[3], "content").contains("No writes allowed")
+        assert mcode.j.text(history[5], "content").contains("Check this again")
+        assert !std.sys.Fs.exists(std.path.join(workspace.path(), "denied.txt"))?
+    }
+}
+
+
+test "one-shot model overrides never change a stored identity, even after errors" {
+    let replies: Vec<std.json.Value> = [says("ok"), mcode.j.parse(r#"{"code":"timeout","error":"expired"}"#)]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = mcode.j.put(fresh(), "model", .Str("minimax/tiny"))
+        let opts = mcode.j.parse(r#"{"cwd":"/work","temporaryModel":true}"#)
+        let first = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.text(first, "status") == "succeeded"
+        assert mcode.j.text(session, "model") == "minimax/tiny"
+        let second = drive(mut session, opts, fixture(), "Again")
+        assert mcode.j.text(second, "status") == "timeout"
+        assert mcode.j.text(session, "model") == "minimax/tiny"
+    }
+}
+
+test "interrupted turns report incomplete usage and retain tool progress after compaction" {
+    let replies: Vec<std.json.Value> = [writes(), mcode.j.parse(r#"{"code":"timeout","error":"expired"}"#)]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let old: Vec<std.json.Value> = []
+        for i in 0..3 {
+            old.push(chat("user", .Str("start $i")))
+            old.push(chat("assistant", .Str("complete $i")))
+        }
+        let session = mcode.j.put(fresh(), "messages", mcode.j.arr(old))
+        let opts = mcode.j.parse(r#"{"cwd":"/work","interactive":true,"permission":"read"}"#)
+        let config = mcode.j.put(fixture(), "contextLimit", mcode.j.n(12))
+        let result = drive(mut session, opts, config, "go")
+        assert mcode.j.text(result, "status") == "timeout"
+        assert mcode.j.get(session, "messages").len() == old.len()
+        assert mcode.j.flag(result, "historyChanged") && mcode.j.flag(result, "toolProgress")
+        assert mcode.j.num(mcode.j.get(result, "usage"), "totalTokens") == 3
+        assert mcode.j.flag(result, "usageIncomplete")
+        assert public_result(result).get_view("historyChanged").is_none()
+        assert public_result(result).get_view("toolProgress").is_none()
+    }
+}
+
+test "review streams validated comments and never streams annotation markup" {
+    let xml = r#"<review-candidates version="2" verdict="needs-changes"><summary>Issue found</summary><findings>
+        <finding priority="P2"><target type="line-range" path="a.txt" side="new" start-line="1" end-line="1"/>
+        <title>Guard the value</title><content>Describe the change.</content></finding>
+        </findings></review-candidates>"#
+    let draft = xml.replace("a.txt", "absent.txt")
+    let mixed = mcode.j.put(mcode.j.get(writes(), "message"), "content", .Str(draft.clone()))
+    mixed = mcode.j.put(mixed, "reasoning_content", .Str(draft.clone()))
+    mixed = mcode.j.put(mixed, "provider_data", mcode.j.fields([("blocks", mcode.j.arr([.Str(draft.clone())]))]))
+    let replies: Vec<std.json.Value> = [mcode.j.put(writes(), "message", mixed), says(xml), says(draft)]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a.txt", "hello\n")?
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","outputFormat":"stream-json","review":true,
+            "reviewContext":{"cwd":"/work","changedFiles":[{"path":"a.txt","status":"added",
+            "ranges":[{"startLine":1,"endLine":1,"side":"new"}]}]}}"#)
+        let found = drive(mut session, opts, fixture(), "review")
+        assert mcode.j.text(found, "status") == "succeeded"
+        assert mcode.j.text(mcode.j.get(found, "output"), "verdict") == "needs_changes"
+        let failed = drive(mut session, opts, fixture(), "recheck")
+        assert mcode.j.text(failed, "status") == "failed"
+        let log = std.sys.Stdio.Capture.stdout_text()?
+        assert log.contains("[P2] Guard the value")
+        assert !log.contains("<review-candidates") && !log.contains("<finding") && !log.contains("absent.txt")
+        assert !session.encode().contains("<review-candidates")
+        let kept = mcode.j.list(mcode.j.get(session, "messages"))
+        assert mcode.j.get(kept[1], "tool_calls").len() == 1
+        assert mcode.j.get(kept[1], "content").is_null()
+        assert mcode.j.text(kept[2], "tool_call_id") == "write1"
+    }
+}
+
+
+test "schema equality ignores object key order and number spelling but preserves array order and exact digits" {
+    let literal = mcode.j.parse(r#"{"const":{"x":[1,2.50,-0.0], "y":{"a":"b","z":1.2e+3}}}"#)
+    let equivalent = mcode.j.parse(r#"{"y":{"z":1200.0,"a":"b"},"x":[1.00,25e-1,0]}"#)
+    assert validate(literal, equivalent).is_empty()
+    assert !validate(literal, mcode.j.parse(r#"{"x":[2.5,1,0],"y":{"a":"b","z":1200}}"#)).is_empty()
+    let allowed = mcode.j.parse(r#"{"enum":[null,{"a":"b","x":1e0},9007199254740993]}"#)
+    assert validate(allowed, mcode.j.parse(r#"{"x":1.000, "a":"b"}"#)).is_empty()
+    assert !validate(allowed, mcode.j.parse("9007199254740992")).is_empty()
+    let list = mcode.j.parse(r#"{"uniqueItems":true}"#)
+    assert !validate(list, mcode.j.parse("[1,1.0]")).is_empty()
+    assert !validate(list, mcode.j.parse("[0,-0.0e+3]")).is_empty()
+    assert !validate(list, mcode.j.parse(r#"[{"x":1,"y":{}},{"y":{},"x":1e0}]"#)).is_empty()
+    assert validate(list, mcode.j.parse(r#"[[1,2],[2,1],9007199254740992,9007199254740993,"1",1,true]"#)).is_empty()
+}
+
+
+test "schema failure after a complete response keeps measured usage complete" {
+    let replies: Vec<std.json.Value> = [says("broken json"), says("{}")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","outputSchema":{"type":"object","required":["name"]}}"#)
+        for text in ["first", "second"] {
+            let result = drive(mut session, opts, fixture(), text)
+            assert mcode.j.text(mcode.j.get(result, "error"), "code") == "STRUCTURED_OUTPUT_INVALID"
+            assert !mcode.j.flag(result, "usageIncomplete")
+            assert mcode.j.num(mcode.j.get(result, "usage"), "totalTokens") == 15
+        }
+    }
+}
+
+test "Bunny, nested and external catalogs cannot escape their modes" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc } {
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"smart","interactive":true,"bunny":true,"ptc":true}"#)
+        let events = start(fresh(), opts)
+        let tools = setup_tools("/work", opts, .Null, events, false, false)
+        assert !tools.ptc && !tools.access.external && tools.web_names.is_empty()
+        assert tools.bunny_names.contains("assignment_create")
+        assert tools.bunny_names.contains("working_state")
+        assert mcode.j.text(tools.bunny, "session") == "mvs_abc"
+        let guarded = setup_tools("/work", opts, .Null, events, true, false)
+        assert guarded.delegation_names.is_empty() && !guarded.ptc
+        assert !guarded.bunny_names.contains("assignment_create")
+        let readonly = mcode.j.put(opts, "permission", .Str("read"))
+        let read = setup_tools("/work", readonly, .Null, events, false, false)
+        assert read.bunny_names.contains("working_state")
+        assert !read.bunny_names.contains("bunny_task_space_create")
+        assert !read.bunny_names.contains("assignment_create")
+        for key in ["noDelegation", "child", "review", "plan", "sideConversation", "acp"] {
+            let disabled = mcode.j.put(opts, key, .Bool(true))
+            let suppressed = setup_tools("/work", disabled, .Null, events, false, false)
+            assert suppressed.bunny_names.is_empty() && suppressed.delegation_names.is_empty()
+            assert !suppressed.access.external && !suppressed.ptc
+        }
+    }
+}
+
+test "MCP hooks inspect the registered tool and decoded arguments behind mcp_invoke" {
+    provide { std.sys.Host, std.os.Libc } {
+        let catalog = mcode.j.parse(r#"{
+            "tools":[{"function":{"name":"mcp_invoke"}}],"deferred":true,
+            "inventory":[{"function":{"name":"mcp__test__save","parameters":{"type":"object"}}}],
+            "routes":{"mcp__test__save":{"index":0}}
+        }"#)
+        let commands = mcode.j.parse(r#"{"cwd":"/","handlers":[
+            {"event":"PreToolUse","matcher":"mcp__test__save","timeout":2,
+            "command":"if grep -q '\"tool_input\":{\"example\":true}' ; then echo 'guarded save' >&2; exit 2; fi"}
+        ]}"#)
+        commands = mcode.j.put(commands, "workspaceIdentity", .Str(workspace_id("/")))
+        let tools = Toolbox { root: "/", access: Policy { external: true }, external_names: ["mcp_invoke"], catalog }
+        let budget = Budget { timer: std.time.Timer.start(), timeout: 5000 }
+        let turn = Turn { tools, budget, limit: 3, hooks: Hooks { catalog: commands } }
+        let args = mcode.j.parse(r#"{"tool_name":"mcp__test__save","arguments_json":"{\"example\":true}"}"#)
+        let decision = tool_hook(turn, "PreToolUse", "test1", "mcp_invoke", args, .Null)
+        assert mcode.j.flag(decision, "blocked") && mcode.j.text(decision, "reason") == "guarded save"
+    }
+}
+
+test "public HTTP failures include provider identity without exposing transport data" {
+    let rejected = mcode.j.parse(r#"{"error":"Provider HTTP 401. Authentication failed.","code":"authentication","status":401,"retryable":false,"body":"sensitive echo"}"#)
+    let issue = provider_failure(rejected, fixture())
+    let reason = mcode.j.text(issue.error, "message")
+    assert reason.contains("custom_provider:test") && reason.contains("HTTP 401")
+    assert !issue.error.encode().contains("sensitive") && !issue.error.encode().contains("fixture-private-key")
+    assert !mcode.j.flag(issue.error, "retryable")
+}
+
+
+test "job controls require a sandbox, an active pool and authorization for shell commands" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc } {
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"full","sandbox":"workspace-write"}"#)
+        let events = start(fresh(), opts)
+        let ready = setup_tools("/work", opts, .Null, events, false, true)
+        assert ready.background && ready.job_controls.len() == 3
+        assert ready.job_controls.contains("task_output") && ready.job_controls.contains("task_stop")
+        assert ready.job_controls.contains("task_query") && !ready.job_controls.contains("task_append")
+        let guarded = setup_tools("/work", opts, .Null, events, true, true)
+        assert !guarded.background && guarded.job_controls.is_empty()
+        let plain = setup_tools("/work", opts, .Null, events, false, false)
+        assert !plain.background && plain.job_controls.is_empty()
+        for disabled in [mcode.j.put(opts, "permission", .Str("read")), mcode.j.put(opts, "permission", .Str("smart")),
+                         mcode.j.put(opts, "sandbox", .Str("off")), mcode.j.put(opts, "plan", .Bool(true))] {
+            let hidden = setup_tools("/work", disabled, .Null, events, false, true)
+            assert !hidden.background && hidden.job_controls.is_empty()
+        }
+    }
+}
+
+test "an active job pool routes session-scoped task queries" {
+    let query = mcode.j.parse(r#"{"message":{"role":"assistant","content":null,"tool_calls":[
+        {"id":"query1","type":"function","function":{"name":"task_query","arguments":"{}"}}
+    ]}}"#)
+    let replies: Vec<std.json.Value> = [query, says("Done")]
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Model.Scripted(move replies) } {
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","permission":"full","sandbox":"read-only"}"#)
+        let active = mcode.jobs.with_pool(opts) { jobs =>
+            let ledger = ReadLedger.empty()
+            let _ = drive_with_jobs(mut session, opts, fixture(), "check", jobs, mut ledger, false) { _, _, _, _ => false }
+            jobs.enabled(opts)
+        }
+        let history = mcode.j.list(mcode.j.get(session, "messages"))
+        assert history.len() == 4 && mcode.j.text(history[2], "tool_call_id") == "query1"
+        assert mcode.j.flag(history[2], "is_error") == !active
+        if active { assert mcode.j.text(history[2], "content").contains("No local background tasks") }
+    }
+}
+
+
+test "a pinned workspace cannot be silently rebound before the first model call" {
+    let replies: Vec<std.json.Value> = [says("Never requested")]
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let session = fresh()
+        let opts = mcode.j.parse(r#"{"cwd":"/work","workspaceIdentity":"different","noDelegation":true}"#)
+        let rejected = drive(mut session, opts, fixture(), "Go")
+        assert mcode.j.text(mcode.j.get(rejected, "error"), "code") == "WORKSPACE_CHANGED"
+        assert mcode.j.get(session, "messages").len() == 0
+        let actual = workspace_id("/work")
+        assert !actual.is_empty()
+        let valid = drive(mut session, mcode.j.put(opts, "workspaceIdentity", .Str(actual)), fixture(), "Go")
+        assert mcode.j.text(valid, "output") == "Never requested"
+    }
+}
+
+
+test "program errors preserve PTC framing and native failures have exactly one prefix" {
+    let error = r#"<ptc_error code="invalid_arguments">Bad input</ptc_error>"#
+    let console = "<ptc_console>\nchecking\n</ptc_console>\n$error"
+    for text in [error.clone(), console] {
+        assert tool_text("run_code", true, text) == text
+    }
+    assert tool_text("run_code", true, "denied") == "Error: denied"
+    assert tool_text("read", true, "Error: denied") == "Error: denied"
+    assert tool_text("read", true, error) == "Error: $error"
+}
+
+
+priv fn ledger_call(mut session: std.json.Value, mut ledger: ReadLedger, opts: std.json.Value, allow: bool) -> std.json.Value
+    needs { Model, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let jobs = mcode.jobs.Pool.inactive()
+    defer jobs.release()
+    let _ = drive_with_jobs(mut session, opts, fixture(), "Go", jobs, mut ledger, false) { _, _, _, _ => allow }
+    let history = mcode.j.list(mcode.j.get(session, "messages"))
+    if history.len() < 2 { return .Null }
+    history[history.len() - 2].clone()
+}
+
+priv fn reads() -> std.json.Value {
+    mcode.j.parse(r#"{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"read1","type":"function","function":{"name":"read","arguments":"{\"path\":\"denied.txt\"}"}}]}}"#)
+}
+
+test "read versions survive a turn but never a side conversation, new session or external change" {
+    let replies: Vec<std.json.Value> = [
+        reads(), says("seen"), writes(), says("side"), writes(), says("main"),
+        writes(), says("different"), reads(), says("seen"), writes(), says("new session"),
+    ]
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let t = std.r#test.TempDir.with_prefix("mcode-runtime-reads-")?
+        defer t.close_quiet()
+        let file = t.join("denied.txt")?
+        std.sys.write_text(file, "original")?
+        let opts = mcode.j.fields([("cwd", .Str(t.path().clone())), ("permission", .Str("smart"))])
+        let ledger = ReadLedger.empty()
+        let session = fresh()
+        let read = ledger_call(mut session, mut ledger, opts, false)
+        assert mcode.j.text(read, "role") == "tool" && !mcode.j.flag(read, "is_error")
+        assert mcode.j.get(ledger.reads, "entries").len() == 1
+        assert !ledger.reads.encode().contains("original") && !session.encode().contains("\"entries\"")
+        let side = session.clone()
+        let flags = mcode.j.put(opts, "sideConversation", .Bool(true))
+        assert mcode.j.flag(ledger_call(mut side, mut ledger, flags, true), "is_error")
+        assert std.sys.Fs.read_text(file)? == "original"
+        let write = ledger_call(mut session, mut ledger, opts, false)
+        assert !mcode.j.flag(write, "is_error") && std.sys.Fs.read_text(file)? == "data"
+        std.sys.write_text(file, "outside change")?
+        let refused = ledger_call(mut session, mut ledger, opts, false)
+        assert mcode.j.flag(refused, "is_error") && mcode.j.text(refused, "content").contains("changed since")
+        let _ = ledger_call(mut session, mut ledger, opts, false)
+        let other = mcode.j.put(session, "id", .Str("mvs_other"))
+        assert mcode.j.flag(ledger_call(mut other, mut ledger, opts, true), "is_error")
+        assert std.sys.Fs.read_text(file)? == "outside change"
+    }
+}
+
+test "ACP read history never acts as write approval" {
+    let replies: Vec<std.json.Value> = [
+        reads(), says("seen"), writes(), says("refused"), writes(), says("allowed"), writes(), says("fresh process"),
+    ]
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.SystemFs, std.sys.Process.Test, std.os.Libc, Model.Scripted(move replies) } {
+        let t = std.r#test.TempDir.with_prefix("mcode-runtime-acp-reads-")?
+        defer t.close_quiet()
+        let file = t.join("denied.txt")?
+        std.sys.write_text(file, "initial")?
+        let opts = mcode.j.fields([
+            ("cwd", .Str(t.path().clone())), ("permission", .Str("ask")),
+            ("acp", .Bool(true)), ("noDelegation", .Bool(true)),
+        ])
+        let ledger = ReadLedger.empty()
+        let session = fresh()
+        let _ = ledger_call(mut session, mut ledger, opts, true)
+        assert mcode.j.flag(ledger_call(mut session, mut ledger, opts, false), "is_error")
+        assert std.sys.Fs.read_text(file)? == "initial"
+        assert !mcode.j.flag(ledger_call(mut session, mut ledger, opts, true), "is_error")
+        assert std.sys.Fs.read_text(file)? == "data"
+        ledger = ReadLedger.empty()
+        assert mcode.j.flag(ledger_call(mut session, mut ledger, opts, true), "is_error")
+    }
+}
+
+test "multipleOf uses exact decimals even near zero or above binary integer precision" {
+    let billion = mcode.j.parse(r#"{"multipleOf":10000000000}"#)
+    assert !validate(billion, mcode.j.n(1)).is_empty()
+    assert validate(billion, mcode.j.parse("2.0e10")).is_empty()
+    assert validate(billion, mcode.j.parse("-0.000")).is_empty()
+    let dime = mcode.j.parse(r#"{"multipleOf":1e-1}"#)
+    assert validate(dime, mcode.j.parse("-0.3")).is_empty()
+    assert !validate(dime, mcode.j.parse("0.3000000000000000001")).is_empty()
+    assert !validate(dime, mcode.j.parse("1e-48")).is_empty()
+    assert validate(mcode.j.parse(r#"{"multipleOf":0.125}"#), mcode.j.parse("5")).is_empty()
+    assert !validate(mcode.j.parse(r#"{"multipleOf":2}"#), mcode.j.parse("9007199254740993")).is_empty()
+}
+
+test "a custom config and its hard links never become workspace or global instructions" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/profile")?
+        std.sys.write_text("/work/CLAUDE.md", "private fixture config")?
+        std.sys.write_text("/work/AGENTS.md", "normal project instructions")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/work/CLAUDE.md"), std.path.OsPath.from_str("/profile/AGENTS.md"))?
+        std.sys.Env.Test.set("HOME", "/work")
+        let opts = mcode.j.parse(r#"{"cwd":"/work","dataDir":"/profile","config":"~/CLAUDE.md"}"#)
+        let state = mcode.tools.State {}
+        mcode.tools.configure_privacy(mut state, "/work", opts)
+        let prompt = system_prompt(opts, "/work", state)
+        assert !prompt.contains("private fixture config")
+        assert prompt.contains("normal project instructions")
+        mcode.tools.configure_privacy(mut state, "/work", mcode.j.put(opts, "config", .Str("/missing-config")))
+        assert instructions("/work", "AGENTS.md", state).is_empty()
+    }
+}

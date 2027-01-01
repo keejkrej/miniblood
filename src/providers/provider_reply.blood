@@ -1,0 +1,528 @@
+namespace mcode.providers
+
+priv struct BadReply { code: str }
+
+priv struct Call {
+    slot: u64
+    id: str = ""
+    name: str = ""
+    args: str = ""
+    finalized: bool = false
+    signature: str = ""
+}
+
+priv struct Usage {
+    reported: bool = false
+    input: Option<u64> = .None
+    output: Option<u64> = .None
+    total: Option<u64> = .None
+    tool_input: u64 = 0
+    reasoning: u64 = 0
+    read: u64 = 0
+    write: u64 = 0
+}
+
+priv struct Answer {
+    text: str = ""
+    reasoning: str = ""
+    calls: Vec<Call> = []
+    replay: Vec<std.json.Value> = []
+    usage: Usage = Usage {}
+    finish: str = ""
+    ended: bool = false
+    thought: str = ""
+    signature: str = ""
+    text_deltas: bool = false
+}
+
+// Never allocate a vector up to an upstream-provided tool index. Slots can
+// be sparse and interleaved when text and function calls share a stream.
+priv fn call_slot(mut ans: Answer, slot: u64) -> u64 fails { BadReply } {
+    for i in 0..ans.calls.len() {
+        if ans.calls[i].slot == slot { return i }
+    }
+    if ans.calls.len() >= 128 { fail BadReply { code: "too_many_calls" } }
+    ans.calls.push(Call { slot })
+    ans.calls.len() - 1
+}
+
+priv fn tokens(value: std.json.Value, key: str) -> Option<u64> {
+    let count = mcode.j.get(value, key).as_u64() ?? return .None
+    if count <= 1_000_000_000_000 { .Some(count) } else { .None }
+}
+
+// Usage deltas are cumulative snapshots of individual fields. An absent or
+// malformed counter does not invalidate a previously received valid one.
+priv fn count_usage(mut u: Usage, api: str, data: std.json.Value) {
+    if data.is_null() { return }
+    u.reported = true
+    if !data.is_object() { return }
+    let input_key = if api == CHAT { "prompt_tokens" } else if api == GEMINI { "promptTokenCount" } else { "input_tokens" }
+    let output_key = if api == CHAT { "completion_tokens" } else if api == GEMINI { "candidatesTokenCount" } else { "output_tokens" }
+    let total_key = if api == GEMINI { "totalTokenCount" } else { "total_tokens" }
+    if tokens(data, input_key) is .Some(value) { u.input = .Some(value) }
+    if tokens(data, output_key) is .Some(value) { u.output = .Some(value) }
+    if tokens(data, total_key) is .Some(value) { u.total = .Some(value) }
+    if api == MESSAGES {
+        u.read = tokens(data, "cache_read_input_tokens") ?? u.read
+        u.write = tokens(data, "cache_creation_input_tokens") ?? u.write
+    } else if api == GEMINI {
+        u.tool_input = tokens(data, "toolUsePromptTokenCount") ?? u.tool_input
+        u.reasoning = tokens(data, "thoughtsTokenCount") ?? u.reasoning
+        u.read = tokens(data, "cachedContentTokenCount") ?? u.read
+    } else if api == RESPONSES {
+        u.read = tokens(mcode.j.get(data, "input_tokens_details"), "cached_tokens") ?? u.read
+        u.reasoning = tokens(mcode.j.get(data, "output_tokens_details"), "reasoning_tokens") ?? u.reasoning
+    } else {
+        let detail = mcode.j.get(data, "prompt_tokens_details")
+        u.read = tokens(detail, "cached_tokens") ?? (tokens(data, "prompt_cache_hit_tokens") ?? u.read)
+        u.write = tokens(detail, "cache_write_tokens") ?? u.write
+        u.reasoning = tokens(mcode.j.get(data, "completion_tokens_details"), "reasoning_tokens") ?? u.reasoning
+    }
+}
+
+// Runtime 0.9 includes cache buckets in the total, but excludes them from
+// input. A partial response preserves known counters without inventing zeros.
+priv fn usage_json(api: str, u: Usage) -> std.json.Value {
+    let prompt = (u.input ?? 0) + u.tool_input
+    let input = if api != MESSAGES { prompt - std.num.min(prompt, u.read + u.write) } else { prompt }
+    let output = (u.output ?? 0) + (if api == GEMINI { u.reasoning } else { 0 })
+    let out = std.json.object()
+    if u.input.is_some() { out.push("inputTokens", mcode.j.n(input)) }
+    if u.output.is_some() { out.push("outputTokens", mcode.j.n(output)) }
+    let total = input + output + u.read + u.write
+    if u.input.is_none() || u.output.is_none() { total = u.total ?? total }
+    if u.input.is_none() && u.output.is_none() && u.total.is_none() && total == 0 && u.reasoning == 0 {
+        return .Null
+    }
+    out.push("totalTokens", mcode.j.n(total))
+    if u.reasoning > 0 { out.push("reasoningTokens", mcode.j.n(u.reasoning)) }
+    if u.read > 0 { out.push("cacheReadTokens", mcode.j.n(u.read)) }
+    if u.write > 0 { out.push("cacheWriteTokens", mcode.j.n(u.write)) }
+    out.finish()
+}
+
+priv fn chat_chunk(mut ans: Answer, obj: std.json.Value) fails { BadReply } {
+    let top = mcode.j.get(obj, "usage")
+    count_usage(mut ans.usage, CHAT, top)
+    let first = mcode.j.get(obj, "choices").at(0) ?? return
+    if !top.is_object() || top.len() == 0 { count_usage(mut ans.usage, CHAT, mcode.j.get(first, "usage")) }
+    let finish = mcode.j.text(first, "finish_reason")
+    if !finish.is_empty() { ans.finish = finish; ans.ended = true }
+    let message = mcode.j.get(first, "message")
+    let delta = if message.is_object() { message } else { mcode.j.get(first, "delta") }
+    ans.text.push(raw_text(mcode.j.get(delta, "content")))
+    ans.text.push(mcode.j.text(delta, "refusal"))
+    ans.reasoning.push(mcode.j.text(delta, "reasoning_content"))
+    let calls = mcode.j.list(mcode.j.get(delta, "tool_calls"))
+    if mcode.j.get(delta, "function_call").is_object() {
+        calls.push(mcode.j.fields([("function", mcode.j.get(delta, "function_call"))]))
+    }
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        let slot = mcode.j.get(c, "index").as_u64() ?? i
+        let idx = call_slot(mut ans, slot)?
+        let id = mcode.j.text(c, "id")
+        if !id.is_empty() {
+            if !ans.calls[idx].id.is_empty() && ans.calls[idx].id != id { fail BadReply { code: "bad_call" } }
+            ans.calls[idx].id = id
+        }
+        let f = mcode.j.get(c, "function")
+        let name = mcode.j.text(f, "name")
+        if name != ans.calls[idx].name { ans.calls[idx].name.push(name) }
+        let args = mcode.j.get(f, "arguments")
+        if args.is_object() { ans.calls[idx].args = args.encode() }
+        else if args.is_str() { ans.calls[idx].args.push(mcode.j.strval(args)) }
+        else if f.get_view("arguments").is_some() { fail BadReply { code: "bad_call" } }
+    }
+}
+
+priv fn response_item(mut ans: Answer, item: std.json.Value, index: u64, final_item: bool) fails { BadReply } {
+    match mcode.j.text(item, "type") {
+        "message" => {
+            if !ans.text_deltas {
+                for part in mcode.j.list(mcode.j.get(item, "content")) {
+                    ans.text.push(mcode.j.text(part, "text"))
+                    ans.text.push(mcode.j.text(part, "refusal"))
+                }
+            }
+        }
+        "function_call" => {
+            let status = mcode.j.text(item, "status")
+            if final_item && item.get_view("status").is_some() && status != "completed" {
+                fail BadReply { code: "bad_call" }
+            }
+            let idx = call_slot(mut ans, index)?
+            if ans.calls[idx].finalized { fail BadReply { code: "after_finish" } }
+            let id = mcode.j.text(item, "call_id")
+            let name = mcode.j.text(item, "name")
+            let args = mcode.j.text(item, "arguments")
+            if (item.get_view("arguments").is_some() && !mcode.j.get(item, "arguments").is_str()) ||
+                (final_item && (args.is_empty() || name.trim().is_empty())) {
+                fail BadReply { code: "bad_call" }
+            }
+            // Only a completed item or the terminal output array can commit
+            // a call. Never fill gaps in a done item from provisional fields.
+            ans.calls[idx] = Call { slot: index, id, name, args, finalized: final_item }
+        }
+        "reasoning" => {
+            if final_item && !mcode.j.text(item, "encrypted_content").is_empty() { ans.replay.push(item.clone()) }
+        }
+        _ => ()
+    }
+}
+
+priv fn responses_result(mut ans: Answer, obj: std.json.Value, event: str) fails { BadReply } {
+    let status = mcode.j.text(obj, "status")
+    if !obj.is_object() || !mcode.j.get(obj, "error").is_null() ||
+        (obj.get_view("status").is_some() && status != "completed" && status != "incomplete") {
+        fail BadReply { code: "upstream" }
+    }
+    // A terminal snapshot may extend, but cannot retract or rewrite, text
+    // already sent to the caller. Reject a mismatch before dispatching calls.
+    let prefix = ans.text.clone()
+    if obj.get_view("output") is .Some(snapshot) {
+        // An explicit terminal output is authoritative, even when empty.
+        // Never execute provisional calls erased by the final snapshot.
+        if !snapshot.is_array() { fail BadReply { code: "bad_json" } }
+        let items = mcode.j.list(snapshot)
+        if items.is_empty() && !ans.calls.is_empty() { fail BadReply { code: "truncated_call" } }
+        ans.text = ""
+        ans.calls.clear()
+        ans.replay.clear()
+        ans.text_deltas = false
+        for i in 0..items.len() { response_item(mut ans, items[i], i, true)? }
+    }
+    if obj.get_view("output_text") is .Some(summary) {
+        let .Str(text) = summary else { fail BadReply { code: "bad_json" } }
+        if obj.get_view("output").is_some() && !ans.text.is_empty() && ans.text != text {
+            fail BadReply { code: "conflicting_snapshot" }
+        }
+        ans.text = text.clone()
+    }
+    if !ans.text.starts_with(prefix) { fail BadReply { code: "conflicting_snapshot" } }
+    if status == "completed" || event == "response.completed" { ans.finish = "completed" }
+    if status == "incomplete" || event == "response.incomplete" {
+        let reason = mcode.j.text(mcode.j.get(obj, "incomplete_details"), "reason")
+        if reason == "content_filter" { fail BadReply { code: "filtered" } }
+        ans.finish = "length"
+    }
+    count_usage(mut ans.usage, RESPONSES, mcode.j.get(obj, "usage"))
+    ans.ended = true
+}
+
+priv fn responses_chunk(mut ans: Answer, obj: std.json.Value) fails { BadReply } {
+    let index = mcode.j.num(obj, "output_index")
+    let kind = mcode.j.text(obj, "type")
+    match kind {
+        "response.output_text.delta" | "response.refusal.delta" => {
+            ans.text_deltas = true
+            ans.text.push(mcode.j.text(obj, "delta"))
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            response_item(mut ans, mcode.j.get(obj, "item"), index, kind == "response.output_item.done")?
+        }
+        "response.function_call_arguments.delta" => {
+            if !mcode.j.get(obj, "delta").is_str() { fail BadReply { code: "bad_call" } }
+            let idx = call_slot(mut ans, index)?
+            if ans.calls[idx].finalized { fail BadReply { code: "after_finish" } }
+            ans.calls[idx].args.push(mcode.j.text(obj, "delta"))
+        }
+        "response.function_call_arguments.done" => {
+            if !mcode.j.get(obj, "arguments").is_str() { fail BadReply { code: "bad_call" } }
+            let idx = call_slot(mut ans, index)?
+            if ans.calls[idx].finalized { fail BadReply { code: "after_finish" } }
+            ans.calls[idx].args = mcode.j.text(obj, "arguments")
+        }
+        "response.completed" | "response.incomplete" => responses_result(mut ans, mcode.j.get(obj, "response"), kind)?
+        "response.failed" | "response.cancelled" => fail BadReply { code: "upstream" }
+        "response.usage" => count_usage(mut ans.usage, RESPONSES, mcode.j.get(obj, "usage"))
+        "" => {
+            if obj.len() == 1 && obj.get_view("usage").is_some() {
+                count_usage(mut ans.usage, RESPONSES, mcode.j.get(obj, "usage"))
+            } else { responses_result(mut ans, obj, kind)? }
+        }
+        _ => ()
+    }
+}
+
+priv fn messages_block(mut ans: Answer, block: std.json.Value, slot: u64, partial: bool) fails { BadReply } {
+    match mcode.j.text(block, "type") {
+        "text" => ans.text.push(mcode.j.text(block, "text"))
+        "tool_use" => {
+            let idx = call_slot(mut ans, slot)?
+            ans.calls[idx].id = mcode.j.text(block, "id")
+            ans.calls[idx].name = mcode.j.text(block, "name")
+            let input = mcode.j.get(block, "input")
+            if block.get_view("input").is_some() && !input.is_object() { fail BadReply { code: "bad_call" } }
+            if input.is_object() && (!partial || input.len() > 0) { ans.calls[idx].args = input.encode() }
+        }
+        "thinking" => {
+            if partial {
+                ans.thought = mcode.j.text(block, "thinking")
+                ans.signature = mcode.j.text(block, "signature")
+            } else if !mcode.j.text(block, "signature").is_empty() { ans.replay.push(block.clone()) }
+        }
+        "redacted_thinking" => ans.replay.push(block.clone())
+        _ => ()
+    }
+}
+
+priv fn messages_chunk(mut ans: Answer, obj: std.json.Value) fails { BadReply } {
+    let slot = mcode.j.num(obj, "index")
+    let delta = mcode.j.get(obj, "delta")
+    count_usage(mut ans.usage, MESSAGES, mcode.j.get(obj, "usage"))
+    let kind = mcode.j.text(obj, "type")
+    match kind {
+        "message_start" => count_usage(mut ans.usage, MESSAGES, mcode.j.get(mcode.j.get(obj, "message"), "usage"))
+        "content_block_start" => messages_block(mut ans, mcode.j.get(obj, "content_block"), slot, true)?
+        "content_block_delta" => {
+            match mcode.j.text(delta, "type") {
+                "text_delta" => ans.text.push(mcode.j.text(delta, "text"))
+                "input_json_delta" => {
+                    if !mcode.j.get(delta, "partial_json").is_str() { fail BadReply { code: "bad_call" } }
+                    let idx = call_slot(mut ans, slot)?
+                    ans.calls[idx].args.push(mcode.j.text(delta, "partial_json"))
+                }
+                "thinking_delta" => ans.thought.push(mcode.j.text(delta, "thinking"))
+                "signature_delta" => ans.signature.push(mcode.j.text(delta, "signature"))
+                _ => ()
+            }
+        }
+        "content_block_stop" => {
+            if !ans.signature.is_empty() {
+                ans.replay.push(mcode.j.fields([
+                    ("type", .Str("thinking")), ("thinking", .Str(ans.thought.clone())),
+                    ("signature", .Str(ans.signature.clone()))
+                ]))
+            }
+            ans.thought = ""
+            ans.signature = ""
+        }
+        "message_delta" => {
+            let reason = mcode.j.text(delta, "stop_reason")
+            if !reason.is_empty() { ans.finish = reason; ans.ended = true }
+        }
+        "message_stop" => {
+            if ans.finish.is_empty() { fail BadReply { code: "interrupted" } }
+        }
+        "message" | "" => {
+            let blocks = mcode.j.list(mcode.j.get(obj, "content"))
+            for i in 0..blocks.len() { messages_block(mut ans, blocks[i], i, false)? }
+            ans.finish = mcode.j.text(obj, "stop_reason")
+            ans.ended = true
+        }
+        _ => ()
+    }
+}
+
+priv fn gemini_chunk(mut ans: Answer, obj: std.json.Value) fails { BadReply } {
+    count_usage(mut ans.usage, GEMINI, mcode.j.get(obj, "usageMetadata"))
+    if !mcode.j.text(mcode.j.get(obj, "promptFeedback"), "blockReason").is_empty() {
+        fail BadReply { code: "filtered" }
+    }
+    let candidate = mcode.j.get(obj, "candidates").at(0) ?? return
+    let reason = mcode.j.text(candidate, "finishReason")
+    if !reason.is_empty() { ans.finish = reason; ans.ended = true }
+    let parts = mcode.j.get(mcode.j.get(candidate, "content"), "parts")
+    for part in mcode.j.list(parts) {
+        if mcode.j.flag(part, "thought") { continue }
+        ans.text.push(mcode.j.text(part, "text"))
+        let call = mcode.j.get(part, "functionCall")
+        if call.is_object() {
+            let count = ans.calls.len()
+            let idx = call_slot(mut ans, count)?
+            ans.calls[idx].id = mcode.j.text(call, "id")
+            ans.calls[idx].name = mcode.j.text(call, "name")
+            let args = mcode.j.get(call, "args")
+            if call.get_view("args").is_some() && !args.is_object() { fail BadReply { code: "bad_call" } }
+            if args.is_object() { ans.calls[idx].args = args.encode() }
+            ans.calls[idx].signature = mcode.j.text(part, "thoughtSignature")
+        }
+    }
+}
+
+// After a protocol finish marker, only telemetry and framing may follow.
+// In particular a late snapshot must never replace a completed tool call.
+priv fn trailing_chunk(mut ans: Answer, api: str, data: std.json.Value) fails { BadReply } {
+    let kind = mcode.j.text(data, "type")
+    let usage = mcode.j.get(data, "usage")
+    if api == CHAT {
+        for choice in mcode.j.list(mcode.j.get(data, "choices")) {
+            let reason = mcode.j.text(choice, "finish_reason")
+            if mcode.j.get(choice, "message").len() != 0 || mcode.j.get(choice, "delta").len() != 0 ||
+                (!reason.is_empty() && reason != ans.finish) { fail BadReply { code: "after_finish" } }
+            if !usage.is_object() || usage.len() == 0 { count_usage(mut ans.usage, api, mcode.j.get(choice, "usage")) }
+        }
+    } else if api == RESPONSES {
+        if (kind != "" && kind != "response.usage") || !usage.is_object() ||
+            data.get_view("status").is_some() || data.get_view("output").is_some() ||
+            data.get_view("response").is_some() || data.get_view("output_text").is_some() {
+            fail BadReply { code: "after_finish" }
+        }
+    } else if api == MESSAGES {
+        if kind != "message_stop" && kind != "ping" &&
+            ((kind != "" && kind != "message_delta") || mcode.j.get(data, "delta").len() != 0 || data.get_view("content").is_some()) {
+            fail BadReply { code: "after_finish" }
+        }
+    } else if api == GEMINI {
+        if mcode.j.get(data, "candidates").len() != 0 || data.get_view("promptFeedback").is_some() {
+            fail BadReply { code: "after_finish" }
+        }
+        count_usage(mut ans.usage, api, mcode.j.get(data, "usageMetadata"))
+        return
+    }
+    count_usage(mut ans.usage, api, usage)
+}
+
+priv fn apply_chunk(mut ans: Answer, api: str, data: std.json.Value) fails { BadReply } {
+    if !data.is_object() { fail BadReply { code: "bad_json" } }
+    if mcode.j.text(data, "type") == "error" || !mcode.j.get(data, "error").is_null() {
+        fail BadReply { code: "upstream" }
+    }
+    let base_status = mcode.j.num(mcode.j.get(data, "base_resp"), "status_code")
+    if base_status != 0 { fail BadReply { code: "upstream" } }
+    if ans.ended { trailing_chunk(mut ans, api, data)?; return }
+    match api {
+        "openai-completions" => chat_chunk(mut ans, data)?
+        "openai-responses" => responses_chunk(mut ans, data)?
+        "anthropic-messages" => messages_chunk(mut ans, data)?
+        "google-generative-ai" => gemini_chunk(mut ans, data)?
+        _ => fail BadReply { code: "protocol" }
+    }
+}
+
+priv fn finish_reason(ans: Answer) -> str fails { BadReply } {
+    match ans.finish {
+        "content_filter" | "refusal" | "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => fail BadReply { code: "filtered" }
+        "length" | "max_tokens" | "MAX_TOKENS" | "model_context_window_exceeded" => "length"
+        "" | "stop" | "end" | "end_turn" | "tool_use" | "stop_sequence" | "completed" | "STOP" | "tool_calls" | "function_call" =>
+            if ans.calls.is_empty() { "stop" } else { "tool_calls" }
+        _ => fail BadReply { code: "upstream" }
+    }
+}
+
+priv fn answer_json(api: str, ans: Answer, sequence: u64, identity: std.json.Value) -> std.json.Value fails { BadReply } {
+    let finish = finish_reason(ans)?
+    if finish == "length" && !ans.calls.is_empty() { fail BadReply { code: "truncated_call" } }
+    if ans.calls.is_empty() && ans.text.is_empty() && finish != "length" {
+        fail BadReply { code: "empty" }
+    }
+    let message = std.json.object()
+    message.push("role", .Str("assistant"))
+    message.push("content", .Str(ans.text.clone()))
+    let calls: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let replay = ans.replay.clone()
+    let prefix = if api == GEMINI { "gcall" } else { "call" }
+    for call in ans.calls {
+        if api == RESPONSES && !call.finalized { fail BadReply { code: "truncated_call" } }
+        let id = if call.id.is_empty() { "${prefix}_${sequence}_${call.slot}" } else { call.id.clone() }
+        let args = if call.args.is_empty() { "{}" } else { call.args.clone() }
+        if seen.contains(id) || has_controls(id) || call.name.trim().is_empty() || has_controls(call.name) || !mcode.j.parse(args).is_object() {
+            fail BadReply { code: "bad_call" }
+        }
+        seen.push(id.clone())
+        let function = mcode.j.fields([("name", .Str(call.name.clone())), ("arguments", .Str(args))])
+        calls.push(mcode.j.fields([("id", .Str(id)), ("type", .Str("function")), ("function", function)]))
+        if api == GEMINI {
+            if call.signature.is_empty() { replay.push(.Null) } else { replay.push(.Str(call.signature.clone())) }
+        }
+    }
+    if !calls.is_empty() {
+        // A transport terminator such as [DONE] says nothing about whether
+        // the model completed its call. Never run one without a protocol-
+        // specific success marker, including in non-streaming snapshots.
+        let complete = match api {
+            "openai-completions" => ans.finish == "tool_calls" || ans.finish == "function_call" || ans.finish == "stop" || ans.finish == "end"
+            "openai-responses" => ans.finish == "completed"
+            "anthropic-messages" => ans.finish == "tool_use"
+            "google-generative-ai" => ans.finish == "STOP"
+            _ => false
+        }
+        if !complete { fail BadReply { code: "truncated_call" } }
+        message.push("tool_calls", mcode.j.arr(calls))
+    }
+    if !ans.reasoning.is_empty() { message.push("reasoning_content", .Str(ans.reasoning.clone())) }
+    if !replay.is_empty() || !ans.reasoning.is_empty() {
+        message.push("provider_data", mcode.j.fields([("identity", identity.clone()), ("blocks", mcode.j.arr(replay))]))
+    }
+    mcode.j.fields([
+        ("message", message.finish()), ("usage", usage_json(api, ans.usage)),
+        ("usageIncomplete", .Bool(ans.usage.input.is_none() || ans.usage.output.is_none())), ("finishReason", .Str(finish))
+    ])
+}
+
+// Buffer only an unfinished SSE record between line callbacks. Event and
+// transport boundaries are independent, including for multibyte UTF-8.
+priv struct Events {
+    identity: std.json.Value
+    implicit_zero: bool = false
+    answer: Answer = Answer {}
+    data: str = ""
+    active: bool = false
+    done: bool = false
+    emitted: bool = false
+}
+
+priv fn dispatch(mut events: Events, api: str, delta: str -> ()) fails { BadReply } {
+    if events.data.is_empty() { return }
+    let data = std.mem.take(mut events.data)
+    if data.trim() == "[DONE]" {
+        events.done = true
+        return
+    }
+    if events.done { return }
+    let at = events.answer.text.len()
+    apply_chunk(mut events.answer, api, mcode.j.parse(data))?
+    if events.answer.text.len() > at && events.answer.text.is_char_boundary(at) {
+        delta(events.answer.text[at..events.answer.text.len()].clone())
+        events.emitted = true
+    }
+}
+
+priv fn event_line(mut events: Events, api: str, raw: str, delta: str -> ()) fails { BadReply } {
+    let line = raw.trim_end()
+    if line.is_empty() || line.starts_with("event:") {
+        dispatch(mut events, api, delta)?
+        return
+    }
+    if !line.starts_with("data:") { return }
+    events.active = true
+    let field = line[5..line.len()].trim_start()
+    if !events.data.is_empty() {
+        // Some compatible gateways omit blank separators between complete
+        // records. Real multi-line data fields still receive their newline.
+        if events.data.ends_with("}") && (field.starts_with("{") || field == "[DONE]") {
+            dispatch(mut events, api, delta)?
+        } else { events.data.push("\n") }
+    }
+    events.data.push(field)
+}
+
+priv fn finish_events(mut events: Events, api: str, raw: str, sequence: u64, delta: str -> ()) -> std.json.Value fails { BadReply } {
+    if events.active {
+        dispatch(mut events, api, delta)?
+        if !events.answer.ended {
+            if !events.answer.calls.is_empty() { fail BadReply { code: "truncated_call" } }
+            fail BadReply { code: "interrupted" }
+        }
+    } else {
+        let obj = mcode.j.parse(raw)
+        if api == GEMINI && obj.is_array() {
+            for item in mcode.j.list(obj) { apply_chunk(mut events.answer, api, item)? }
+        } else { apply_chunk(mut events.answer, api, obj)? }
+    }
+    // Upstream projects an explicit zero sample for Chat configurations
+    // where streaming usage was deliberately disabled and nothing arrived.
+    if events.implicit_zero && !events.answer.usage.reported {
+        events.answer.usage.input = .Some(0)
+        events.answer.usage.output = .Some(0)
+    }
+    let reply = answer_json(api, events.answer, sequence, events.identity)?
+    if !events.emitted && !events.answer.text.is_empty() {
+        delta(events.answer.text)
+        events.emitted = true
+    }
+    reply
+}

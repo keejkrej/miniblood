@@ -1,0 +1,322 @@
+namespace mcode.mcp
+
+test "MCP requires explicit trust and well-typed settings" {
+    assert status(mcode.j.parse(r#"{"command":"ok"}"#), "stdio") == "untrusted"
+    assert status(mcode.j.parse(r#"{"command":"ok","trusted":true}"#), "stdio") == "ready"
+    assert status(mcode.j.parse(r#"{"command":"ok","trusted":"true"}"#), "stdio") == "invalid"
+    assert status(mcode.j.parse(r#"{"command":"ok","enabled":false}"#), "stdio") == "disabled"
+    assert status(mcode.j.parse(r#"{"command":"ok","args":[false]}"#), "stdio") == "invalid"
+    assert status(mcode.j.parse(r#"{"command":"ok","env":{"K":2}}"#), "stdio") == "invalid"
+    assert status(mcode.j.parse(r#"{"command":"ok","timeout":0}"#), "stdio") == "invalid"
+    assert status(mcode.j.parse(r#"{"command":"./local"}"#), "stdio") == "invalid"
+    assert status(mcode.j.obj(), "http") == "unsupported"
+}
+
+test "MCP checks runtime permission and mode" {
+    let opts = mcode.j.parse(r#"{"permission":"full","mode":"standard"}"#)
+    assert permitted(opts)
+    assert permitted(mcode.j.put(opts, "permission", .Str("off")))
+    for p in ["read", "smart", "unknown", ""] {
+        assert !permitted(mcode.j.put(opts, "permission", .Str(p.clone())))
+    }
+    for key in ["review", "plan", "acp", "noDelegation"] {
+        assert !permitted(mcode.j.put(opts, key, .Bool(true)))
+    }
+    assert !permitted(mcode.j.put(opts, "sandbox", .Str("workspace-write")))
+    assert !permitted(mcode.j.put(opts, "mode", .Str("lightweight")))
+    assert !permitted(mcode.j.put(opts, "outputFormat", .Str("acp")))
+}
+
+test "MCP reads the selected user profile" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/home/user")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/home/user/config.yaml", "mcpServers:\n  example:\n    command: echo\n    trusted: true\n")?
+        std.sys.write_text("/work/.mcp.json", r#"{"mcpServers":{"bad":{"command":"bad","trusted":true}}}"#)?
+        let opts = mcode.j.parse(r#"{"dataDir":"/home/user","cwd":"/work","config":"/work/.mcp.json"}"#)
+        let servers = servers_for(opts)?
+        assert servers.len() == 1
+        assert servers[0].name == "example"
+        assert servers[0].status == "ready"
+    }
+}
+
+test "MCP names match the upstream public projection and avoid collisions" {
+    let names = assignments(["a__b", "a.b", "a_b", "a_b_2"], "server", 48)
+    assert names.get("a_b")? == "a_b"
+    assert names.get("a_b_2")? == "a_b_2"
+    assert names.get("a.b")? == "a_b_3"
+    assert names.get("a__b")? == "a_b_4"
+    assert segment("tool:one///2", "tool", 64) == "tool_one_2"
+    assert segment("tool:one///2", "tool", 5) == "tool"
+    assert segment("---", "tool", 5) == "tool"
+    assert segment("🌲/check", "tool", 20) == "check"
+    assert !valid_tool_name("bad\nname")
+}
+
+test "MCP fails a closed transport without exposing credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/home/user")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/home/user/mcp.json", r#"{"mcpServers":{"one":{"command":"/bin/missing","trusted":true}}}"#)?
+        let opts = mcode.j.parse(r#"{"dataDir":"/home/user","cwd":"/work","permission":"full"}"#)
+        let servers = servers_for(opts)?
+        assert servers.len() == 1
+        let result = run_server(servers[0], opts, .None, budget_ms(opts, true) * 1_000_000) ?? Reply { value: .Null, binding: "" }
+        assert result.value.is_null()
+    }
+}
+
+test "MCP catalog keeps raw routing and bounds normalized names" {
+    let c = Catalog {}
+    let tools = mcode.j.parse(r#"[{"name":"a.b","description":"hi","inputSchema":{"type":"object","required":["x"]}},{"name":"a_b","inputSchema":{"type":"object"}}]"#)
+    project(mut c, "test.x", "test_x", tools, "launch")
+    let catalog = finish(c)
+    let routes = mcode.j.get(catalog, "routes")
+    assert mcode.j.text(mcode.j.get(routes, "mcp__test_x__a_b_2"), "tool") == "a.b"
+    assert mcode.j.text(mcode.j.get(routes, "mcp__test_x__a_b"), "tool") == "a_b"
+    assert parameters(catalog, "mcp__test_x__a_b_2") == mcode.j.parse(r#"{"type":"object","required":["x"]}"#)
+    assert parameters(catalog, "mcp__unknown__test").is_null()
+}
+
+test "MCP tool results keep text, error flags and structured fallback" {
+    let text = mcode.j.parse(r#"{"content":[{"type":"text","text":"first"},{"type":"resource","resource":{"text":"second"}}],"isError":true}"#)
+    assert tool_result(text) == response("first\nsecond", true)
+    assert tool_result(mcode.j.parse(r#"{"structuredContent":{"count":7}}"#)) == response(r#"{"count":7}"#, false)
+    assert mcode.j.flag(tool_result(mcode.j.obj()), "isError")
+    assert mcode.j.flag(tool_result(mcode.j.parse(r#"{"content":[{"type":"text","text":4}]}"#)), "isError")
+    assert bounded("🌲🌲🌲🌲🌲🌲", 17) == "🌲\n[truncated]"
+}
+
+test "MCP disabled runtime does not read settings or start processes" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let opts = mcode.j.parse(r#"{"permission":"smart"}"#)
+        let catalog = discover(opts)
+        assert mcode.j.get(catalog, "tools").len() == 0
+        assert mcode.j.get(catalog, "errors").len() == 0
+        assert mcode.j.flag(execute(catalog, "mcp__x__tool", mcode.j.obj(), opts), "isError")
+    }
+}
+
+test "MCP defers a large inventory without losing collisions or raw routes" {
+    let c = Catalog {}
+    let items: Vec<std.json.Value> = []
+    let server = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..70 {
+        items.push(mcode.j.fields([
+            ("name", .Str("long-shared-prefix-$i")),
+            ("inputSchema", mcode.j.parse(r#"{"type":"object"}"#)),
+        ]))
+    }
+    project(mut c, server, segment(server, "server", 48), mcode.j.arr(items), "binding")
+    assert !c.full
+    assert c.errors.is_empty()
+    assert c.tools.len() == 70
+    assert c.routes.len() == 70
+    let snapshot = finish(c)
+    assert mcode.j.flag(snapshot, "deferred")
+    assert mcode.j.get(snapshot, "tools").len() == 2
+    assert mcode.j.get(snapshot, "inventory").len() == 70
+    for i in 0..c.tools.len() {
+        let name = mcode.j.text(mcode.j.get(c.tools[i], "function"), "name")
+        assert name.len() <= 64
+        let route = route_for(snapshot, name)
+        assert mcode.j.text(route, "server") == server
+        assert mcode.j.text(route, "tool") == "long-shared-prefix-$i"
+    }
+}
+
+priv fn test_inventory(count: u64) -> std.json.Value {
+    let c = Catalog {}
+    let tools: Vec<std.json.Value> = []
+    for i in 0..count {
+        let description = if i == 64 { "Color correction" } else { "Resize photograph" }
+        tools.push(mcode.j.fields([
+            ("name", .Str("photo_$i")), ("description", .Str(description)),
+            ("inputSchema", mcode.j.parse(r#"{"type":"object","properties":{"filename":{"type":"string"}}}"#)),
+        ]))
+    }
+    project(mut c, "image.tools", "image_tools", mcode.j.arr(tools), "test-launch")
+    finish(c)
+}
+
+test "MCP inline and deferred catalogs permit only their own entry points" {
+    let inline = test_inventory(64)
+    let deferred = test_inventory(65)
+    let args = mcode.j.parse(r#"{"tool_name":"mcp__image_tools__photo_5"}"#)
+    assert !mcode.j.flag(inline, "deferred")
+    assert mcode.j.get(inline, "tools").len() == 64
+    assert unwrap(inline, "mcp_invoke", args).is_null()
+    assert unwrap(deferred, "tool_search", args).is_null()
+    assert unwrap(deferred, "mcp_invoke", args) == mcode.j.parse(r#"{"name":"mcp__image_tools__photo_5","args":{}}"#)
+    assert unwrap(mcode.j.put(deferred, "tools", mcode.j.arr([])), "mcp_invoke", args).is_null()
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let opts = mcode.j.parse(r#"{"permission":"full"}"#)
+        assert execute(deferred, "mcp__image_tools__photo_5", mcode.j.obj(), opts) == response("Unknown MCP tool.", true)
+        assert execute(inline, "mcp_invoke", args, opts) == response("Unknown MCP tool.", true)
+        assert execute(deferred, "mcp_invoke", args, mcode.j.put(opts, "plan", .Bool(true))) == response("MCP tools are disabled for this session.", true)
+    }
+}
+
+test "MCP exact searches preserve schemas and distinguish unknown names" {
+    let catalog = test_inventory(65)
+    let exact = mcode.j.parse(search(catalog, mcode.j.parse(r#"{"query":"MCP__IMAGE_TOOLS__PHOTO_64"}"#))?)
+    assert mcode.j.num(exact, "total") == 1
+    let hit = mcode.j.get(exact, "hits").at(0)?
+    assert mcode.j.text(hit, "name") == "mcp__image_tools__photo_64"
+    assert mcode.j.text(hit, "description") == "Color correction"
+    assert mcode.j.get(hit, "input_schema") == parameters(catalog, "mcp__image_tools__photo_64")
+    let mixed = mcode.j.parse(search(catalog, mcode.j.parse(r#"{"query":"select:photo_4,photo_64,photo_4,missing"}"#))?)
+    assert mcode.j.num(mixed, "total") == 2
+    assert mcode.j.get(mixed, "not_found") == mcode.j.parse(r#"["missing"]"#)
+    for name in ["mcp__missing", "mcp__image_tools__missing"] {
+        let result = mcode.j.parse(search(catalog, mcode.j.fields([("query", .Str(name.clone()))]))?)
+        assert mcode.j.get(result, "hits") == mcode.j.arr([])
+        assert mcode.j.get(result, "not_found").at(0)? == .Str(name.clone())
+    }
+    let names: Vec<str> = ["mcp__S__Foo", "mcp__S__foo", "mcp__T__Foo"]
+    assert lookup(names, "mcp__S__FOO").is_none()
+    assert lookup(names, "Foo").is_none()
+    assert lookup(names, "mcp__S__Foo").is_some()
+}
+
+test "MCP search filters and pages a bounded inventory" {
+    let catalog = test_inventory(65)
+    let by_server = mcode.j.parse(search(catalog, mcode.j.parse(r#"{"query":"mcp__image_tools"}"#))?)
+    assert mcode.j.num(by_server, "total") == 65
+    assert mcode.j.num(by_server, "returned") == 20
+    assert mcode.j.num(by_server, "next_offset") == 20
+    let keyword = mcode.j.parse(search(catalog, mcode.j.parse(r#"{"query":"correction"}"#))?)
+    assert mcode.j.num(keyword, "total") == 1
+    let page = mcode.j.parse(search(catalog, mcode.j.parse(r#"{"query":"filename","regex":"^MCP__image_tools__photo_[0-9] ","top_k":3,"offset":2}"#))?)
+    assert mcode.j.num(page, "total") == 10
+    assert mcode.j.num(page, "returned") == 3
+    assert mcode.j.num(page, "next_offset") == 5
+    assert mcode.j.num(page, "omitted") == 5
+    assert mcode.j.text(mcode.j.get(page, "hits").at(0)?, "name") == "mcp__image_tools__photo_2"
+    assert !std.json.encode(page).contains("test-launch")
+    for args in mcode.j.list(mcode.j.parse(r#"[{},{"query":" "},{"regex":"["},{"query":3},{"query":"photo","top_k":21},{"query":"photo","offset":-1},{"query":"photo","offset":false},{"query":"image","unknown":true}]"#)) {
+        assert (search(catalog, args) ?? "invalid") == "invalid"
+    }
+}
+
+test "MCP unwrap requires one registered selector and preserves JSON types" {
+    let catalog = test_inventory(65)
+    let args = mcode.j.parse(r#"{"tool_name":"mcp__image_tools__photo_5","arguments_json":"{\"x\":[1,true,null,{\"key\":3.25}]}"}"#)
+    let duplicate = mcode.j.put(args, "arguments_json", .Str(r#"{"files":[{"path":"first","path":"second"}]}"#))
+    assert unwrap(catalog, "mcp_invoke", duplicate).is_null()
+    let result = unwrap(catalog, "mcp_invoke", args)
+    assert mcode.j.get(result, "args") == mcode.j.parse(r#"{"x":[1,true,null,{"key":3.25}]}"#)
+    for name in ["read", "tool_search", "mcp_invoke", "mcp__image_tools__photo_99", "MCP__IMAGE_TOOLS__PHOTO_5", "mcp__image_tools__photo_5 "] {
+        assert unwrap(catalog, "mcp_invoke", mcode.j.put(args, "tool_name", .Str(name.clone()))).is_null()
+    }
+    for raw in mcode.j.list(mcode.j.parse(r#"[{"arguments":{},"arguments_json":"{}"},{"arguments_json":"bad"},{"arguments_json":"null"},{"arguments_json":"[]"},{"arguments_json":{}},{"tool_ref":"x"},{"arguments":[]},{"server":"test"}]"#)) {
+        let input = mcode.j.put(raw, "tool_name", .Str("mcp__image_tools__photo_5"))
+        assert unwrap(catalog, "mcp_invoke", input).is_null()
+    }
+}
+
+test "MCP defers by bytes and skips oversized schemas without malformed JSON" {
+    let c = Catalog {}
+    let large = ""
+    for i in 0..300 { large.push("0123456789".repeat(100)) }
+    let big = mcode.j.fields([("type", .Str("object")), ("description", .Str(large))])
+    let tools = mcode.j.arr([
+        mcode.j.fields([("name", .Str("large")), ("inputSchema", big)]),
+        mcode.j.parse(r#"{"name":"small","inputSchema":{"type":"object"}}"#),
+    ])
+    project(mut c, "shapes", "shapes", tools, "launch")
+    let catalog = finish(c)
+    assert mcode.j.flag(catalog, "deferred")
+    let result = search(catalog, mcode.j.parse(r#"{"query":"mcp__shapes"}"#))?
+    assert result.len() <= MAX_SEARCH_BYTES
+    let first = mcode.j.parse(result)
+    assert mcode.j.get(first, "oversized") == mcode.j.parse(r#"["mcp__shapes__large"]"#)
+    assert mcode.j.num(first, "next_offset") == 1
+    let second = mcode.j.parse(search(catalog, mcode.j.parse(r#"{"query":"mcp__shapes","offset":1}"#))?)
+    assert mcode.j.num(second, "returned") == 1
+    assert second.get_view("next_offset").is_none()
+}
+
+// Expected names and scores obtained from buildIndex(..., {maxSchemaTextLen:
+// 4096}).search({query, nameBoost: true}) at MiniMax Code 17405ed74dc7.
+test "MCP keyword scores match the reference on names descriptions and schema terms" {
+    let c = Catalog {}
+    let schema = mcode.j.parse(r#"{"type":"object","properties":{"ownerID":{"type":"integer","description":"repository owner"},"state":{"type":"string","enum":["open","closed"]}}}"#)
+    let entries: Vec<std.json.Value> = []
+    for item in [("listIssues", "List project issues"), ("findIssueV2", "Look up one issue"),
+        ("archive", "List and close stale issues"), ("summary", "查看项目统计")] {
+        entries.push(mcode.j.fields([
+            ("name", .Str(item.0.clone())), ("description", .Str(item.1.clone())), ("inputSchema", schema.clone()),
+        ]))
+    }
+    project(mut c, "test", "test", mcode.j.arr(entries), "binding")
+    let inventory = mcode.j.arr(c.tools)
+    let probes: Vec<(str, str, f64)> = [
+        ("List issues", "listIssues", 4.4989934193362195),
+        ("ownerID", "listIssues", 0.2726660813184833),
+        ("项目", "summary", 3.241775400797229),
+        ("issue", "findIssueV2", 3.8032641140622037),
+        ("findIssueV2", "findIssueV2", 113.66563016446129),
+        ("open", "listIssues", 0.11376558499716947),
+        ("archive", "archive", 103.35488503421199),
+    ]
+    for probe in probes {
+        let found = filter_tools(inventory, probe.0, "")?
+        assert !found.hits.is_empty()
+        assert found.hits[0].name == "mcp__test__${probe.1}"
+        assert (found.hits[0].score - probe.2).abs() < 0.00000001
+    }
+    let ordered = filter_tools(inventory, "issues issue", "")?
+    assert ordered.hits.len() == 3
+    assert ordered.hits[0].name == "mcp__test__findIssueV2"
+    assert ordered.hits[1].name == "mcp__test__listIssues"
+    assert ordered.hits[2].name == "mcp__test__archive"
+    assert filter_tools(inventory, "object", "")?.hits.is_empty()
+    assert filter_tools(inventory, "object", "^mcp__test__archive ")?.hits.len() == 1
+}
+
+test "MCP inventory enforces its absolute tool limit" {
+    let c = Catalog {}
+    let entries: Vec<std.json.Value> = []
+    for i in 0..256 {
+        entries.push(mcode.j.fields([("name", .Str("tool_$i")), ("inputSchema", mcode.j.parse(r#"{"type":"object"}"#))]))
+    }
+    for i in 0..5 { project(mut c, "server_$i", "server_$i", mcode.j.arr(entries), "launch") }
+    assert c.full
+    assert c.errors.len() == 1
+    assert c.tools.len() == MAX_CATALOG_TOOLS
+    let snapshot = finish(c)
+    assert parameters(snapshot, "mcp__server_3__tool_255").is_object()
+    assert parameters(snapshot, "mcp__server_4__tool_0").is_null()
+}
+
+test "MCP schema comparison ignores nested object order and rejects changes or exhausted comparisons" {
+    let a = mcode.j.parse(r#"{"type":"object","properties":{"x":{"enum":[1,2],"type":"number"},"y":{"minimum":9007199254740993}}}"#)
+    let b = mcode.j.parse(r#"{"properties":{"y":{"minimum":9007199254740993},"x":{"type":"number","enum":[1.0,2e0]}},"type":"object"}"#)
+    assert same_schema(a, b)
+    assert !same_schema(a, mcode.j.parse(b.encode().replace("1.0,2e0", "2,1")))
+    assert !same_schema(a, mcode.j.parse(b.encode().replace("9007199254740993", "9007199254740992")))
+    let large = std.json.Value.Number(std.json.Number { text: "1e${"1".repeat(129)}" })
+    let difficult = mcode.j.fields([("type", .Str("object")), ("minimum", large)])
+    assert !same_schema(difficult, difficult)
+    let duplicate = mcode.j.parse(r#"{"name":"echo","inputSchema":{"type":"object","properties":{"x":{},"x":{}}}}"#)
+    assert !unique_members(duplicate, 0)
+}
+
+test "MCP empty active settings preserve precedence and allow separate definitions" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/home/user")?
+        std.sys.Fs.make_dir_all("/work")?
+        let opts = mcode.j.parse(r#"{"dataDir":"/home/user","cwd":"/work"}"#)
+        std.sys.write_text("/home/user/config.yml", "mcpServers:\n  shadowed:\n    command: echo\n")?
+        std.sys.write_text("/home/user/mcp.json", r#"{"mcpServers":{"fixture":{"command":"echo","trusted":true}}}"#)?
+        for source in ["", " \t\r\n", "# comment", "   # old settings\n\n\t# none yet\r\n"] {
+            std.sys.write_text("/home/user/config.yaml", source)?
+            let servers = servers_for(opts)?
+            assert servers.len() == 1
+            assert servers[0].name == "fixture"
+            assert servers[0].status == "ready"
+        }
+    }
+}

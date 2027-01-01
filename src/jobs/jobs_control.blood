@@ -1,0 +1,121 @@
+namespace mcode.jobs
+
+pub fn schemas() -> Vec<std.json.Value> {
+    [
+        mcode.j.parse(r#"{"type":"function","function":{"name":"task_query",
+            "description":"List sandboxed commands in this session or inspect one by task_id.",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "task_id":{"type":"string"},
+                "status":{"type":"string","enum":["queued","running","stopping","succeeded","failed","canceled","lost"]}
+            },"required":[]}}}"#),
+        mcode.j.parse(r#"{"type":"function","function":{"name":"task_output",
+            "description":"Read up to 64 KiB of a sandboxed command's output by task_id. Omit offset for the session cursor, or pass an explicit byte offset. Use task_ids to wait for all tasks and receive metadata only. wait_ms defaults to 0 for one task or 30000 for a batch and is capped at 30000.",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "task_id":{"type":"string"},"task_ids":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1}},
+                "offset":{"type":"integer","minimum":0},"wait_ms":{"type":"integer","minimum":0}
+            },"required":[]}}}"#),
+        mcode.j.parse(r#"{"type":"function","function":{"name":"task_stop",
+            "description":"Cancel a queued or running sandboxed command owned by this session.",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "task_id":{"type":"string"},"reason":{"type":"string"}
+            },"required":["task_id"]}}}"#),
+    ]
+}
+
+priv fn valid_args(args: std.json.Value, permitted: Vec<str>) -> bool {
+    let .Object { keys, values } = args else { return false }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !permitted.contains(key) || seen.contains(key) { return false }
+        seen.push(key.clone())
+        let value = values.get(i)
+        match key {
+            "offset" | "wait_ms" => if value.as_u64().is_none() { return false }
+            "task_ids" => if !value.is_array() || value.len() == 0 || value.len() > 32 { return false }
+            _ => if !value.is_str() { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != ':' { return false }
+    }
+    true
+}
+
+priv fn missing(id: str) -> std.json.Value {
+    let facts = mcode.j.fields([("task_id", .Str(id.clone())), ("status", .Str("not_found"))])
+    answer("<task_error>Local background task not found: $id</task_error>", facts, true)
+}
+
+priv fn summary(row: Record) -> std.json.Value {
+    let result = mcode.j.fields([
+        ("task_id", .Str(row.id.clone())), ("kind", .Str("bash")), ("status", .Str(row.status.clone())),
+        ("output_bytes", mcode.j.n(row.output.len())), ("description", .Str(row.title.clone())),
+    ])
+    if row.execution.is_object() { result = mcode.j.put(result, "execution", row.execution) }
+    result
+}
+
+priv fn query(pool: Pool, owner: str, args: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    if !valid_args(args, ["task_id", "status"]) { return refused("Invalid task_query arguments.") }
+    let id = mcode.j.text(args, "task_id").trim()
+    let status = mcode.j.text(args, "status")
+    if args.get_view("task_id").is_some() && !valid_id(id) { return refused("Invalid task_id.") }
+    if args.get_view("status").is_some() && !active(status) && status != "succeeded" &&
+       status != "failed" && status != "canceled" && status != "lost" { return refused("Unknown task status.") }
+    let entries: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    pool.tasks.with { mut rows =>
+        let _ = expire(mut rows)
+        for row in rows {
+            if row.owner != owner { continue }
+            if !id.is_empty() && row.id != id { continue }
+            if id.is_empty() && !status.is_empty() && status != row.status { continue }
+            entries.push(summary(row))
+            lines.push("- ${row.id} [bash/${row.status}] ${row.title}")
+        }
+    }
+    if !id.is_empty() {
+        if entries.is_empty() { return missing(id) }
+        return answer(lines[0], mcode.j.fields([("task", entries[0].clone())]), false)
+    }
+    let text = if lines.is_empty() { "No local background tasks in this session." } else { std.text.join(lines, "\n") }
+    answer(text, mcode.j.fields([("count", mcode.j.n(entries.len())), ("tasks", mcode.j.arr(entries))]), false)
+}
+
+priv fn stop(pool: Pool, owner: str, args: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    let id = mcode.j.text(args, "task_id").trim()
+    if !valid_args(args, ["task_id", "reason"]) || !valid_id(id) { return refused("task_stop requires a task_id.") }
+    let status = pool.tasks.with { mut rows =>
+        let _ = expire(mut rows)
+        for row in mut rows {
+            if row.owner == owner && row.id == id {
+                request_stop(mut row)
+                break row.status.clone()
+            }
+        } else { "" }
+    }
+    if status.is_empty() { return missing(id) }
+    let _ = pool.changed.try_send(())
+    let facts = mcode.j.fields([("task_id", .Str(id.clone())), ("status", .Str(status.clone()))])
+    answer("<task_stop status=\"$status\">\nTask $id is $status.\n</task_stop>", facts, false)
+}
+
+pub fn control(pool: Pool, owner: str, name: str, args: std.json.Value, remaining_ms: u64) -> std.json.Value
+    needs { std.sys.Clock } {
+    if !pool.running || owner.is_empty() || pool.queue.is_closed() || std.tasks.scope_cancelled() {
+        return refused("Background task controls are unavailable.")
+    }
+    match name {
+        "task_query" => query(pool, owner, args)
+        "task_stop" => stop(pool, owner, args)
+        "task_output" => output(pool, owner, args, remaining_ms)
+        _ => refused("Unknown background task control.")
+    }
+}

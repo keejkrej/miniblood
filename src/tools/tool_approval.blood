@@ -1,0 +1,115 @@
+namespace mcode.tools
+
+priv fn changed_destination() -> Problem {
+    Problem { message: "The destination changed while waiting for approval. Review the file and request approval again." }
+}
+
+// Removing and recreating an empty directory can immediately reuse its
+// inode. Use Linux statx birth time when available. Change and modification
+// times are unsuitable because unrelated changes to sibling files update them.
+priv const STATX_BTIME: u32 = 2048
+
+priv fn approval_identity(dir: std.os.DirFd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let identity = workspace_key(std.sys.stat_meta(dir.borrow().fstat()?))
+    if std.os.target_os() != 0 { return identity }
+    let st = std.os.zero_statx()
+    dir.statx_self(STATX_BTIME, mut st) catch { std.os.Errno { .. } => return identity }
+    if (st.mask & STATX_BTIME) == 0 { return identity }
+    "$identity:${st.btime_sec}:${st.btime_nsec}"
+}
+
+// Capture the root and every existing parent by descriptor.
+// On replay, a previously missing directory must be created exclusively by
+// this operation. Opening one supplied while the prompt was open is unsafe.
+priv fn approval_dir(root: str, parent: str, identity: str, expected: Vec<std.json.Value>,
+                     mut seen: Vec<std.json.Value>, budget: Deadline) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let parts = parent.split("/")
+    let first = open_dir(root, "", .None, identity)?
+    let prefix = ""
+    loop (i: u64 = 0, dir = move first) {
+        let key = approval_identity(dir) catch {
+            std.os.Errno { code } => { dir.close_quiet(); fail std.os.Errno { code } },
+        }
+        if i < expected.len() && mcode.j.strval(expected[i]) != key {
+            dir.close_quiet()
+            fail changed_destination()
+        }
+        seen.push(.Str(key))
+        if parent.is_empty() || i == parts.len() { break move dir }
+        if !expected.is_empty() && i + 1 >= expected.len() {
+            errdefer dir.close_quiet()
+            verify_parent(dir, root, prefix, identity)?
+            within_budget(budget)?
+            dir.mkdir_at_bytes(parts[i], 493) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EEXIST { fail changed_destination() }
+                    fail std.os.Errno { code }
+                },
+            }
+        }
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            std.os.Errno { code } => {
+                if expected.is_empty() && code == std.os.ENOENT { break move dir }
+                dir.close_quiet()
+                if !expected.is_empty() { fail changed_destination() }
+                fail std.os.Errno { code }
+            },
+        }
+        dir.close_quiet()
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(parts[i])
+        continue(i + 1, move next)
+    }
+}
+
+priv fn approval_key(root: str, tool: str, args: std.json.Value) -> str {
+    fingerprint(mcode.j.arr([.Str(root.clone()), .Str(tool.clone()), args.clone()]).encode())
+}
+
+/// Read-only checkpoint for a single interactive permission prompt. This
+/// private value never enters a provider message or a persisted session.
+pub fn approval_target(state: State, root: str, name: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let tool = canonical(name)
+    if tool != "write" && tool != "edit" { return failure("Expected a file mutation.") }
+    if !root.starts_with("/") || state.sandbox == "read-only" { return failure("File changes are unavailable.") }
+    let budget = deadline(state.timeout_ms)
+    try {
+        within_budget(budget)?
+        check_fields(tool, args)?
+        let base = std.sys.Fs.resolve(root)?
+        if !state.workspace_root.is_empty() && base != state.workspace_root {
+            return failure("The workspace path changed. Start a new session before continuing.")
+        }
+        let path = file_path(state, base, tool, args)?
+        let seen: Vec<std.json.Value> = []
+        let dir = approval_dir(base, path.parent, state.workspace_identity, [], mut seen, budget)?
+        defer dir.close_quiet()
+        let depth = if path.parent.is_empty() { 1 } else { path.parent.split("/").len() + 1 }
+        let meta: Option<std.sys.Stat> = if seen.len() == depth { stat_at(dir, path.name)? } else { .None }
+        let revision = "missing"
+        if meta is .Some(stat) {
+            if config_alias(state.config_identity, stat) { return failure("Access to the active profile is denied.") }
+            if !(stat.kind is .File) { return failure("Expected a regular file. Symlinks and devices are blocked.") }
+            let body = load_text(dir, path.name, MAX_FILE_BYTES, state.config_identity)?
+            revision = version(stat, body)
+        } else if tool == "edit" { return failure("File not found: ${path.target}") }
+        let key = approval_key(base, tool, args)
+        within_budget(budget)?
+        mcode.j.fields([("operation", .Str(key)), ("parents", mcode.j.arr(seen)), ("version", .Str(revision))])
+    } catch {
+        Problem { message } => failure(message),
+        std.sys.IoError { kind, .. } => failure("Cannot check the destination: ${kind.message()}"),
+        std.os.Errno { .. } => failure("Cannot check the destination. Check the path and permissions. Symlinks are not followed."),
+    }
+}
+
+pub fn execute_approved(mut state: State, root: str, name: str, args: std.json.Value,
+                        permission: str, binding: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    if policy(name) != "write" || !binding.is_object() || mcode.j.flag(binding, "isError") {
+        return failure("A valid file approval is required.")
+    }
+    dispatch_tool(mut state, root, name, args, permission, binding)
+}

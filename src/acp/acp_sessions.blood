@@ -1,0 +1,290 @@
+namespace mcode.acp
+
+priv struct Server {
+    opts: std.json.Value
+    root: str
+    initialized: bool = false
+    current: str = ""
+    extensions: bool = false
+    attached: Map<str, Active>
+}
+
+priv struct Active {
+    opts: std.json.Value
+    session: std.json.Value
+    // Each new attachment starts empty, including loads, resumes and forks.
+    // File versions and permission decisions never come from the transcript.
+    ledger: mcode.runtime.ReadLedger = mcode.runtime.ReadLedger.empty()
+}
+
+priv fn may_ask(opts: std.json.Value) -> bool {
+    mcode.j.text(opts, "permission") == "ask" && mcode.j.text(opts, "sandbox") != "read-only" &&
+        !mcode.j.flag(opts, "review")
+}
+
+// Pin the directory selected at attachment. The tool layer also validates
+// this identity against its opened descriptor before touching a file.
+priv fn workspace_identity(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || (std.path.resolve(path) ?? "") != path { return "" }
+    let st = std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .Dir) { return "" }
+    "${st.dev}:${st.inode}:${st.inode_hi}"
+}
+
+priv fn workspace_current(opts: std.json.Value) -> bool needs { std.sys.Fs } {
+    let identity = mcode.j.text(opts, "workspaceIdentity")
+    !identity.is_empty() && workspace_identity(mcode.j.text(opts, "cwd")) == identity
+}
+
+// Never merge client-supplied settings into the CLI options. Only workspace,
+// known catalog selections and the plan flag may change on this connection.
+priv fn server_new(launch: std.json.Value) -> Server needs { std.sys.Fs } {
+    let root = std.path.resolve(mcode.j.text(launch, "cwd")) ?? ""
+    let opts = mcode.j.put(launch, "cwd", .Str(root.clone()))
+    opts = mcode.j.put(opts, "workspaceIdentity", .Str(workspace_identity(root)))
+    opts = mcode.j.put(opts, "interactive", .Bool(false))
+    opts = mcode.j.put(opts, "outputFormat", .Str("acp"))
+    opts = mcode.j.put(opts, "acp", .Bool(true))
+    opts = mcode.j.put(opts, "noDelegation", .Bool(true))
+    let permission = if may_ask(launch) { "ask" } else { "read" }
+    opts = mcode.j.put(opts, "permission", .Str(permission))
+    opts = mcode.j.put(opts, "continued", .Bool(false))
+    opts = mcode.j.put(opts, "resumed", .Bool(false))
+    opts = mcode.j.put(opts, "session", .Str(""))
+    Server { opts, root, attached: Map.new() }
+}
+
+priv fn initialize(opts: std.json.Value, params: std.json.Value) -> std.json.Value needs { std.sys.Env } fails { Fault } {
+    if params.get_view("protocolVersion").is_some() && mcode.j.num(params, "protocolVersion") == 0 {
+        fail invalid("protocolVersion must be a positive integer.")
+    }
+    if params.get_view("clientCapabilities").is_some() && !mcode.j.get(params, "clientCapabilities").is_object() {
+        fail invalid("clientCapabilities must be an object.")
+    }
+    let capabilities = mcode.j.parse(r#"{
+        "loadSession":true,
+        "mcpCapabilities":{"http":false,"sse":false},
+        "promptCapabilities":{"image":true,"audio":false,"embeddedContext":false},
+        "sessionCapabilities":{"list":{},"fork":{},"resume":{},"close":{}}
+    }"#)
+    let info = mcode.j.fields([
+        ("name", .Str("minimax-code")), ("title", .Str("MiniMax Code")), ("version", .Str(mcode.cli.VERSION)),
+    ])
+    let profile = mcode.j.text(opts, "profile")
+    if profile.is_empty() { profile = std.sys.Env.var("MINIMAX_PROFILE") ?? "" }
+    let meta = mcode.j.fields([
+        ("minimax-code/profile", .Str(if profile.is_empty() { "default" } else { profile })),
+        ("minimax-code/extensions", extensions()),
+        ("sideQuestion", mcode.j.fields([("supported", .Bool(true))])),
+    ])
+    mcode.j.fields([
+        ("protocolVersion", mcode.j.n(1)), ("agentCapabilities", capabilities),
+        ("agentInfo", info), ("_meta", meta),
+    ])
+}
+
+priv fn workspace(root: str, requested: str) -> str needs { std.sys.Fs } fails { Fault } {
+    if root.is_empty() || !std.path.is_abs(requested) || requested.contains("\x00") {
+        fail invalid("cwd must be an absolute workspace directory.")
+    }
+    let resolved = std.path.resolve(requested) ?? fail invalid("Cannot resolve cwd.")
+    if resolved != root && !std.path.is_under_in(std.path.host_flavor(), resolved, root) {
+        fail invalid("cwd must be inside the directory where the agent was launched.")
+    }
+    let info = std.sys.Fs.stat(resolved) ?? fail invalid("Cannot open cwd.")
+    if !(info.kind is .Dir) { fail invalid("cwd must be a directory.") }
+    resolved
+}
+
+priv fn validate_attachment(params: std.json.Value) fails { Fault } {
+    for name in ["mcpServers", "additionalDirectories"] {
+        if params.get_view(name).is_none() { continue }
+        let items = mcode.j.get(params, name)
+        if !items.is_array() || items.len() != 0 {
+            fail invalid("Client-supplied $name are not supported.")
+        }
+    }
+}
+
+priv fn session_id(params: std.json.Value) -> str fails { Fault } {
+    let id = mcode.j.text(params, "sessionId")
+    if id.trim().is_empty() || id.len() > 100 { fail invalid("Expected a sessionId.") }
+    id
+}
+
+priv fn checked_record(session: std.json.Value) fails { Fault } {
+    if mcode.j.text(session, "id").is_empty() {
+        match mcode.j.text(session, "code") {
+            "SESSION_NOT_FOUND" | "SESSION_ARCHIVED" => fail missing()
+            "INVALID_SESSION" => fail invalid("Invalid session or workspace.")
+            _ => fail internal("Cannot open the session store.")
+        }
+    }
+}
+
+priv fn commit(mut active: Active) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    if active.opts.get_view("effort").is_some() {
+        active.session = mcode.j.put(active.session, "effort", mcode.j.get(active.opts, "effort"))
+    }
+    let revision = mcode.j.num(active.session, "revision")
+    let message = mcode.sessions.checkpoint(mut active.session, active.opts)
+    if !message.is_empty() {
+        // A directory sync can fail after publication. Keep the revision the
+        // next checkpoint will see and report the durability warning off-wire.
+        if mcode.j.num(active.session, "revision") <= revision { fail internal(message) }
+        std.sys.Stdio.eprintln("mcode acp: $message")
+    }
+    active.opts = mcode.j.put(active.opts, "resumed", .Bool(true))
+}
+
+priv fn active_record(opts: std.json.Value, record: std.json.Value) -> Active needs { std.sys.Fs, std.sys.Env } {
+    let local = mcode.j.put(opts, "session", mcode.j.get(record, "id"))
+    local = mcode.j.put(local, "resumed", .Bool(mcode.j.flag(record, "resumed")))
+    if mcode.j.get(record, "plan").is_bool() {
+        local = mcode.j.put(local, "plan", mcode.j.get(record, "plan"))
+    }
+    if !mcode.j.text(record, "model").is_empty() {
+        local = mcode.j.put(local, "model", mcode.j.get(record, "model"))
+    }
+    let active = Active { opts: local, session: record.clone() }
+    let saved = mcode.j.text(record, "effort")
+    // Profiles can change independently of the session. A removed thinking
+    // level must not turn a restored session into an invalid model request.
+    if !saved.is_empty() && (try choose_effort(mut active, saved)).is_err() {
+        active.opts = mcode.j.put(active.opts, "effort", .Str(""))
+    }
+    active
+}
+
+priv fn attach(mut server: Server, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { Fault, std.sys.IoError } {
+    validate_attachment(params)?
+    let cwd = workspace(server.root, mcode.j.text(params, "cwd"))?
+    let opts = mcode.j.put(server.opts, "cwd", .Str(cwd.clone()))
+    let identity = workspace_identity(cwd)
+    if identity.is_empty() { fail invalid("Cannot identify the workspace directory.") }
+    opts = mcode.j.put(opts, "workspaceIdentity", .Str(identity))
+    let record = if method == "session/new" {
+        // Reserve only an id. Closing an unused session leaves no disk entry.
+        mcode.sessions.open(opts)
+    } else {
+        let id = session_id(params)?
+        if server.attached.get_view(id) is .Some(previous) {
+            if mcode.j.text(previous.session, "cwd") != cwd || !workspace_current(previous.opts) {
+                fail invalid("cwd does not match the session workspace.")
+            }
+            if mcode.j.num(previous.session, "revision") == 0 {
+                let pending = previous.to_owned()
+                commit(mut pending)?
+                server.attached.insert(id.clone(), move pending)
+            }
+        }
+        let resume = mcode.j.put(opts, "session", .Str(id.clone()))
+        let saved = mcode.sessions.open(resume)
+        checked_record(saved)?
+        if mcode.j.text(saved, "id") != id || mcode.j.text(saved, "cwd") != cwd {
+            fail invalid("Session does not match the requested workspace.")
+        }
+        if method == "session/fork" { mcode.sessions.branch(saved, "") } else { saved }
+    }
+    checked_record(record)?
+    let active = active_record(opts, record)
+    if method == "session/fork" { commit(mut active)? }
+    let sid = mcode.j.text(record, "id")
+    let result = controls(active)
+    if method == "session/load" { replay(sid, record)? }
+    server.attached.insert(sid.clone(), move active)
+    if method == "session/new" || method == "session/fork" {
+        mcode.j.put(result, "sessionId", .Str(sid))
+    } else { result }
+}
+
+priv fn session_info(item: std.json.Value) -> std.json.Value {
+    let info = std.json.object()
+    info.push("sessionId", mcode.j.get(item, "id"))
+    info.push("cwd", mcode.j.get(item, "cwd"))
+    let title = mcode.j.text(item, "title")
+    if !title.is_empty() { info.push("title", .Str(title)) }
+    let ms = mcode.j.num(item, "updatedAt")
+    if ms > 0 && ms <= 9_223_372_036_854 {
+        let time = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+        info.push("updatedAt", .Str(std.time.format_rfc3339(time)))
+    }
+    info.finish()
+}
+
+priv fn list_sessions(server: Server, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs } fails { Fault } {
+    let requested = params.get("cwd") ?? .Null
+    let cwd = workspace(server.root, if requested.is_null() { server.root.clone() } else { mcode.j.strval(requested) })?
+    let cursor = mcode.j.get(params, "cursor")
+    let offset: u64 = if cursor.is_null() { 0 } else {
+        std.num.parse_u64(mcode.j.strval(cursor)) ?? fail invalid("Invalid session cursor.")
+    }
+    let items = mcode.sessions.list(mcode.j.put(server.opts, "cwd", .Str(cwd.clone())))
+    if offset > items.len() { fail invalid("Invalid session cursor.") }
+    let end = offset + std.num.min(items.len() - offset, 100)
+    let page: Vec<std.json.Value> = []
+    for i in offset..end {
+        if mcode.j.text(items[i], "cwd") == cwd { page.push(session_info(items[i])) }
+    }
+    let result = mcode.j.fields([("sessions", mcode.j.arr(page))])
+    if end < items.len() { return mcode.j.put(result, "nextCursor", .Str("$end")) }
+    result
+}
+
+priv fn dispatch(mut server: Server, inbox: Inbox, sequence: u64, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks }
+    fails { Fault, std.sys.IoError } {
+    if method == "initialize" {
+        let result = initialize(server.opts, params)?
+        server.initialized = true
+        server.extensions = wants_extensions(params)
+        return result
+    }
+    if !server.initialized { fail Fault { code: -32002, message: "Call initialize first." } }
+    if method != "session/close" && method != "session/cancel" && !workspace_current(server.opts) {
+        fail invalid("The launch workspace changed.")
+    }
+    match method {
+        "session/new" | "session/load" | "session/resume" | "session/fork" => return attach(mut server, method, params)?
+        "session/list" => return list_sessions(server, params)?
+        "session/close" => {
+            let sid = session_id(params)?
+            let removed = server.attached.remove(sid)
+            if removed.is_none() { fail missing() }
+            if server.current == sid { activate(mut server, "")? }
+            return mcode.j.obj()
+        }
+        "session/activate" | "mcode/session/activate" => {
+            let sid = session_id(params)?
+            if server.attached.get_view(sid).is_none() { fail missing() }
+            activate(mut server, sid)?
+            return mcode.j.fields([("sessionId", .Str(sid))])
+        }
+        "mcode/session/btw" | "_session/side_question" |
+        "session/prompt" | "session/set_model" | "session/set_config_option" | "session/set_mode" | "session/cancel" => {}
+        "authenticate" => fail invalid("Use the configured provider credentials for this process.")
+        _ => fail Fault { code: -32601, message: "Method not found" }
+    }
+    let sid = session_id(params)?
+    let active = server.attached.get(sid) ?? fail missing()
+    if method == "session/cancel" { return mcode.j.obj() }
+    if !workspace_current(active.opts) { fail invalid("Session workspace changed.") }
+    if is_aside(method) {
+        let question = mcode.j.get(params, "question")
+        let text = if question.is_str() { mcode.j.strval(question) } else { mcode.j.text(params, "text") }
+        let .Some(answer) = aside(active, inbox, sequence, text)? else {
+            fail Fault { code: -32800, message: "The side question was cancelled." }
+        }
+        return mcode.j.fields([("answer", .Str(answer))])
+    }
+    let result = if method == "session/prompt" {
+        prompt(mut active, inbox, sequence, sid, params)?
+    } else {
+        change_control(mut active, method, sid, params)?
+    }
+    server.attached.insert(sid, move active)
+    result
+}

@@ -1,0 +1,103 @@
+namespace mcode.config
+
+test "profile reads make public files private and preserve every owner permission" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let temp = std.r#test.TempDir.with_prefix("mcode-profile")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(temp.path(), "config.yaml")
+        let opts = mcode.j.fields([("dataDir", .Str(temp.path()))])
+        std.sys.write_text(path, "minimax_api: {apiKey: sample-value}")?
+        for mode in [0o644u32, 0o440u32, 0o400u32, 0o600u32] {
+            let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, mode)?
+            let loaded = load(opts)?
+            assert mcode.j.text(mcode.j.get(loaded.root, "minimax_api"), "apiKey") == "sample-value"
+            assert (std.sys.Fs.stat(path)?.mode.to_u32() & 0o777) == (mode & 0o700)
+        }
+    }
+}
+
+test "active profile rejects group and world writes before reading or changing the mode" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let temp = std.r#test.TempDir.with_prefix("mcode-profile-permissions-")?
+        defer temp.close_quiet()
+        let path = std.path.join(temp.path(), "config.yaml")
+        let opts = mcode.j.fields([("dataDir", .Str(temp.path()))])
+        let source = "mcpServers: {fixture: {trusted: true, command: fixture}}\n"
+        std.sys.write_text(path, source)?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for mode in [0o664u32, 0o646u32, 0o666u32] {
+            std.sys.set_file_mode(fd, mode)?
+            let .Err(issue) = try load(opts) else { assert false; return }
+            assert issue.code == "CONFIG_READ_FAILED"
+            assert issue.message.contains("writable") && issue.message.contains("chmod 600")
+            assert mcode.j.text(read_only_snapshot(opts), "code") == "CONFIG_READ_FAILED"
+            assert (try load(mcode.j.put(opts, "config", .Str("  ")))).is_err()
+            assert (std.sys.Fs.stat(path)?.mode.to_u32() & 0o777) == mode
+            assert std.sys.Fs.read_text(path)? == source
+        }
+    }
+}
+
+test "explicit config read does not chmod an unrelated shared settings file" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let temp = std.r#test.TempDir.with_prefix("mcode-shared")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(temp.path(), "shared.yml")
+        let opts = mcode.j.fields([("config", .Str(path.clone()))])
+        std.sys.write_text(path, "defaultModel: minimax_api/MiniMax-M3")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for mode in [0o644u32, 0o664u32, 0o646u32, 0o666u32] {
+            std.sys.set_file_mode(fd, mode)?
+            assert mcode.j.text(load(opts)?.root, "defaultModel") == "minimax_api/MiniMax-M3"
+            assert mcode.j.get(read_only_snapshot(opts), "providers").is_array()
+            assert (std.sys.Fs.stat(path)?.mode.to_u32() & 0o777) == mode
+        }
+    }
+}
+
+test "read only catalog keeps public profile mode and omits credentials endpoints and error paths" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let temp = std.r#test.TempDir.with_prefix("mcode-catalog-")?
+        defer temp.close_quiet()
+        let path = std.path.join(temp.path(), "config.yaml")
+        let opts = mcode.j.fields([("dataDir", .Str(temp.path()))])
+        let _ = read_only_snapshot(opts)
+        assert !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, """
+defaultModel: fixture/tiny
+custom_provider:
+  fixture:
+    options:
+      apiKeys: [one-private-key, another-private-key]
+      headers: {Authorization: "private-token"}
+      baseURL: https://example.invalid/private-url
+    models:
+      tiny:
+        compat: {supportsUsageInStreaming: false}
+""")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644)?
+        let visible = std.json.encode(read_only_snapshot(opts))
+        assert visible.contains("custom_provider:fixture") && visible.contains("tiny")
+        assert !visible.contains("private") && !visible.contains("apiKeys") && !visible.contains("maskedApiKey")
+        assert !visible.contains("hasApiKey")
+        assert !visible.contains("baseUrl") && !visible.contains("Authorization")
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o644
+        let alias = std.path.join(temp.path(), "alias")
+        std.sys.Fs.symlink(path, alias)?
+        let invalid = read_only_snapshot(mcode.j.put(opts, "config", .Str(alias)))
+        assert mcode.j.text(invalid, "code") == "CONFIG_READ_FAILED"
+        assert !std.json.encode(invalid).contains(temp.path())
+        let config = resolve(opts)
+        assert mcode.j.get(mcode.j.get(config, "compat"), "supportsUsageInStreaming") == .Bool(false)
+    }
+}

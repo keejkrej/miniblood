@@ -1,0 +1,165 @@
+namespace mcode.config
+
+test "public catalog includes selected models but no provider credentials or private headers" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        std.sys.Fs.make_dir_all("/settings")?
+        let contents = """
+defaultModel: custom_provider:fixture/fixture-model
+custom_provider:
+  fixture:
+    name: Fixture
+    kind: custom
+    enabled: true
+    api: openai-completions
+    options:
+      apiKey: fixture-only-key
+      headers:
+        Authorization: Bearer private-token
+      baseURL: http://127.0.0.1:8080/v1
+    models:
+      fixture-model:
+        limit:
+          context: 131072
+          output: 2048
+      secondary:
+        enabled: false
+"""
+        std.sys.write_text("/settings/config.yaml", contents)?
+        let snap = snapshot(mcode.j.obj())
+        assert mcode.j.text(snap, "minimaxModelSource") == "token_plan"
+        let providers = mcode.j.list(mcode.j.get(snap, "providers"))
+        assert providers.len() == 3
+        assert mcode.j.text(providers[0], "providerId") == "minimax_oauth"
+        assert mcode.j.text(providers[1], "providerId") == "minimax_api"
+        let custom = providers[2]
+        assert mcode.j.text(custom, "providerId") == "custom_provider:fixture"
+        assert mcode.j.flag(custom, "active")
+        assert mcode.j.flag(custom, "hasApiKey")
+        assert !mcode.j.flag(custom, "readOnly")
+        let models = mcode.j.list(mcode.j.get(custom, "models"))
+        assert models.len() == 1
+        assert mcode.j.text(models[0], "modelId") == "fixture-model"
+        assert mcode.j.flag(models[0], "selected")
+        assert mcode.j.num(models[0], "contextLimit") == 131072
+        assert mcode.j.num(models[0], "maxOutputTokens") == 2048
+        let serialized = std.json.encode(snap)
+        assert !serialized.contains("fixture-only-key")
+        assert !serialized.contains("private-token")
+        assert !serialized.contains("Authorization")
+    }
+}
+
+test "MiniMax context selection requires advertised model options and matches discovery" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let opts = mcode.j.fields([("dataDir", .Str("/test"))])
+        let base = """
+defaultModel: minimax/MiniMax-M4
+minimaxModelSource: minimax_api_key
+minimax_api:
+  apiKey: fixture
+  modelContextLimits: {MiniMax-M4: 1000000}
+"""
+        let cached = """
+provider:
+  minimax:
+    models:
+      MiniMax-M4:
+        limit: {context: 65536, output: 1024}
+"""
+        for (extra, expected) in [
+            ("", 1000000u64),
+            (cached.clone(), 65536u64),
+            ("$cached\n        contextWindowOptions: [65536, 131072]", 65536u64),
+            ("$cached\n        contextWindowOptions: [65536, '1000000']", 65536u64),
+            ("$cached\n        contextWindowOptions: [65536, 1000000]", 1000000u64),
+        ] {
+            let config = "$base\n$extra"
+            let runtime = resolve_text(config, opts)?
+            assert mcode.j.num(runtime, "contextLimit") == expected
+            let providers = mcode.j.list(mcode.j.get(read_only_snapshot(opts), "providers"))
+            let models = mcode.j.list(mcode.j.get(providers[1], "models"))
+            assert mcode.j.text(models[0], "modelId") == "MiniMax-M4"
+            assert mcode.j.num(models[0], "contextLimit") == expected
+            assert mcode.j.num(models[0], "maxOutputTokens") == mcode.j.num(runtime, "maxTokens")
+            assert load(opts)?.source == config
+        }
+        let allowed = "${base.replace("1000000", "131072")}\n$cached\n        contextWindowOptions: [65536, 131072]"
+        assert mcode.j.num(resolve_text(allowed, opts)?, "contextLimit") == 131072
+    }
+}
+
+test "provider key metadata retains disabled entries and stable identities without changing transport keys" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let opts = mcode.j.fields([("dataDir", .Str("/test"))])
+        let config = """
+defaultModel: fixture/m
+custom_provider:
+  fixture:
+    api: openai-completions
+    options:
+      baseURL: "https://example.invalid"
+      apiKey: should-not-be-used
+      apiKeys:
+        - {id: 'stale', name: ' Spent ', key: disabled-test-key-1234567, enabled: false}
+        - {key: disabled-test-key-1234567, enabled: true}
+        - {name: Primary, key: enabled-test-key-998877}
+        - {key: ''}
+    models:
+      m: {}
+"""
+        let runtime = resolve_text(config, opts)?
+        assert mcode.j.get(runtime, "apiKeys") == mcode.j.arr([.Str("enabled-test-key-998877")])
+        let view = snapshot(opts)
+        let result = provider_listing(view, load(opts)?.root, "")
+        let rows = mcode.j.list(mcode.j.get(result, "providers"))
+        let custom = rows[2]
+        assert mcode.j.flag(custom, "hasApiKey")
+        assert mcode.j.text(custom, "maskedApiKey") == "enab****8877"
+        let entries = mcode.j.list(mcode.j.get(custom, "apiKeys"))
+        assert entries.len() == 2
+        assert mcode.j.text(entries[0], "id") == "k_11d9ef92d9"
+        assert mcode.j.text(entries[0], "name") == "Spent"
+        assert mcode.j.text(entries[0], "masked") == "disa****4567"
+        assert mcode.j.get(entries[0], "enabled") == .Bool(false)
+        assert mcode.j.text(entries[1], "id") == "k_db041c90c5"
+        assert mcode.j.text(entries[1], "name") == "Primary"
+        assert mcode.j.text(entries[1], "masked") == "enab****8877"
+        assert mcode.j.flag(entries[1], "enabled")
+        assert list_text(view).contains("2 API keys")
+        assert !std.json.encode(view).contains("enab****8877")
+        assert !std.json.encode(read_only_snapshot(opts)).contains("apiKeys")
+        let text = std.json.encode(result)
+        assert !text.contains("test-key") && !text.contains("should-not-be-used")
+        let all_disabled = config.replace("key: enabled-test-key-998877", "key: enabled-test-key-998877, enabled: false")
+        assert mcode.j.text(resolve_text(all_disabled, opts)?, "code") == "API_KEY_MISSING"
+        let blocked = provider_listing(snapshot(opts), load(opts)?.root, "")
+        let provider = mcode.j.list(mcode.j.get(blocked, "providers"))[2]
+        assert !mcode.j.flag(provider, "hasApiKey") && provider.get_view("maskedApiKey").is_none()
+        assert mcode.j.list(mcode.j.get(provider, "apiKeys")).len() == 2
+    }
+}
+
+test "public catalog omits nested effort payloads and disabled provider activity" {
+    provide { std.sys.Env.Test } {
+        let root = document("""
+defaultModel: fixture/m
+custom_provider:
+  fixture:
+    enabled: false
+    models:
+      m: {}
+  active:
+    models:
+      m:
+        thinking:
+          effortOptions: [high, "", null, {key: private-option}, 42, high]
+""")
+        let result = catalog(root, mcode.j.obj())?
+        let listed = mcode.j.list(mcode.j.get(result, "providers"))
+        assert !mcode.j.flag(listed[2], "active")
+        assert !std.json.encode(result).contains("private-option")
+        let models = mcode.j.list(mcode.j.get(listed[3], "models"))
+        assert mcode.j.get(models[0], "effortOptions") == mcode.j.arr([.Str("high")])
+    }
+}

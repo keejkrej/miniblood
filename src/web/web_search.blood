@@ -1,0 +1,73 @@
+namespace mcode.web
+
+// Only these keys are appended to the configured endpoint. The query is
+// always encoded as a single value. SearXNG returns a page, so count is local.
+priv fn search_url(endpoint: str, args: std.json.Value) -> str {
+    let query = mcode.j.text(args, "query").trim().clone()
+    if query.is_empty() || query.len() > 2048 { return "" }
+    for c in query.chars() { if !printable(c) { return "" } }
+    let url = "$endpoint?format=json&q="
+    std.url.encode_component(mut url, query)
+    let freshness = optional(args, "freshness", "noLimit")
+    match freshness {
+        "noLimit" => {}
+        "day" | "week" | "month" | "year" => url.push("&time_range=$freshness")
+        _ => return ""
+    }
+    let kind = optional(args, "search_type", "search")
+    match kind {
+        "search" => {}
+        "places" => url.push("&categories=map")
+        "videos" | "news" | "shopping" => url.push("&categories=$kind")
+        _ => return ""
+    }
+    url
+}
+
+priv fn search_results(reply: Reply, count: u64) -> std.json.Value {
+    if !reply.error.is_empty() { return failure("web_search: ${reply.error}") }
+    if !json_media(reply.media) { return failure("web_search expected a JSON response.") }
+    let response = mcode.j.parse(reply.body)
+    let rows = mcode.j.get(response, "results")
+    let code = mcode.j.get(response, "code").as_f64() ?? 0.0
+    if !rows.is_array() || !mcode.j.get(response, "error").is_null() ||
+        (code >= 400.0 && rows.len() == 0) {
+        return failure("web_search received an invalid or failed search response.")
+    }
+    let results: Vec<std.json.Value> = []
+    let truncated = false
+    let size: u64 = 0
+    for i in 0..std.num.min<u64>(rows.len(), 256) {
+        if results.len() == count { break }
+        let row = rows.at(i) ?? continue
+        let .Some(link) = address(mcode.j.text(row, "url")) else { continue }
+        if link.text.len() > 2048 { continue }
+        let title = extract(mcode.j.text(row, "title")).body
+        let snippet = extract(mcode.j.text(row, "content")).body
+        let item = mcode.j.fields([
+            ("title", .Str(shorten(title, 512))), ("link", .Str(link.text.clone())), ("snippet", .Str(shorten(snippet, 1600))),
+        ])
+        size += item.encode().len()
+        if size > 60_000 { truncated = true; break }
+        if title.len() > 512 || snippet.len() > 1600 { truncated = true }
+        results.push(item)
+    }
+    if results.is_empty() && rows.len() > 0 { return failure("web_search returned no usable result links.") }
+    let data = mcode.j.fields([
+        ("code", mcode.j.n(0)), ("results", mcode.j.arr(results)), ("total", mcode.j.n(results.len())),
+    ])
+    let details = mcode.j.fields([("ok", .Bool(true)), ("truncated", .Bool(truncated)), ("provider", .Str("searxng"))])
+    success(std.json.encode_pretty(data), data, details)
+}
+
+priv fn search(args: std.json.Value, opts: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let endpoint = search_endpoint()
+    if endpoint.is_empty() { return failure("web_search is not configured.") }
+    if !known_fields(args, ["query", "count", "freshness", "search_type"]) { return failure("Invalid web_search arguments.") }
+    let count: u64 = if args.get_view("count").is_some() { mcode.j.num(args, "count") } else { 10 }
+    if count < 1 || count > 20 { return failure("web_search count must be an integer from 1 to 20.") }
+    let url = search_url(endpoint, args)
+    if url.is_empty() { return failure("Invalid web_search query, freshness or search_type.") }
+    search_results(request(url, false, opts), count)
+}

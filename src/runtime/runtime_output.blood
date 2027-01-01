@@ -1,0 +1,70 @@
+namespace mcode.runtime
+
+// A stopped turn has one grace period for the partially written event and all
+// terminal events together. Successful runs keep draining a slow reader.
+@derive(Copy)
+priv struct Drain {
+    code: u64 = 0
+    deadline: u64 = 0
+}
+
+priv fn stop_output(mut drain: Drain, code: u64) needs { std.sys.Clock } {
+    if drain.code != 0 { return }
+    drain.code = code
+    drain.deadline = plus(std.sys.Clock.now(), 2_000_000_000)
+}
+
+// stderr may refer to exactly the same full pipe as stdout. A diagnostic
+// cannot hold a stopped run open after the event writer has relinquished it.
+pub fn stderr_line(text: str, stopped: bool) needs { std.os.Libc, std.sys.Clock } {
+    let budget = Budget { timer: std.time.Timer.start(), timeout: 0 }
+    let drain = if stopped { Drain { code: 70, deadline: std.sys.Clock.now() } } else { Drain {} }
+    let _ = write_sink(2, "$text\n", budget, true, mut drain)
+}
+
+// Restore the inherited descriptor flags before any further provider/tool call.
+priv fn write_sink(fd: i32, bytes: [u8], budget: Budget, terminal: bool, mut drain: Drain) -> u64
+    needs { std.os.Libc, std.sys.Clock } {
+    let saved = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? return 70
+    let blocking = (saved & std.os.O_NONBLOCK) == 0
+    if blocking {
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, saved | std.os.O_NONBLOCK) ?? return 70
+    }
+    let code = write_pending(fd, bytes, budget, terminal, mut drain)
+    if blocking {
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, saved) ?? return 70
+    }
+    code
+}
+
+priv fn write_pending(fd: i32, bytes: [u8], budget: Budget, terminal: bool, mut drain: Drain) -> u64
+    needs { std.os.Libc, std.sys.Clock } {
+    let offset: u64 = 0
+    let progress = std.time.Timer.start()
+    while offset < bytes.len() {
+        let n = std.os.Libc.write(fd, bytes[offset..bytes.len()]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EPIPE { return 141 }
+                if code != std.os.EINTR && code != std.os.EAGAIN { return 70 }
+                0i64
+            }
+        }
+        if n > 0 {
+            offset += n.to_u64()
+            progress = std.time.Timer.start()
+        }
+        if offset == bytes.len() { return 0 }
+        if std.tasks.scope_cancelled() { stop_output(mut drain, 130) }
+        if !terminal && expired(budget) { stop_output(mut drain, 6) }
+        if drain.code != 0 && std.sys.Clock.now() >= drain.deadline { return drain.code }
+        if drain.code == 0 && (terminal || budget.timeout == 0) && progress.elapsed_ms() >= 30000 { return 70 }
+        let fds = std.os.poll_batch(fd, std.os.POLLOUT)
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 20) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return 70
+            }
+        }
+    }
+    0
+}

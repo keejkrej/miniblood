@@ -1,0 +1,48 @@
+namespace mcode.config
+
+test "profile names and environment respect MiniMax precedence" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let opts = mcode.j.obj()
+        assert data_dir(opts) == "/home/demo/.minimax"
+        std.sys.Env.Test.set("MINIMAX_PROFILE", "from-env")
+        assert data_dir(opts) == "/home/demo/.minimax-from-env"
+        let selected = mcode.j.put(opts, "profile", .Str("Name.2_test-1"))
+        assert data_dir(selected) == "/home/demo/.minimax-Name.2_test-1"
+        assert data_dir(mcode.j.put(opts, "profile", .Str("default"))) == "/home/demo/.minimax"
+        std.sys.Env.Test.set("MAVIS_DATA_DIR", "/mavis")
+        assert data_dir(selected) == "/mavis"
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/minimax")
+        assert data_dir(selected) == "/minimax"
+        for name in [".", "a..b", "abc.", "x/y", "COM9", "Aux.txt", "-name", "a b", "résumé", " tmp"] {
+            assert data_dir(mcode.j.put(opts, "profile", .Str(name.clone()))) == ""
+        }
+    }
+}
+
+test "explicit config path resolves against cwd and missing files fail" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let opts = mcode.j.fields([("config", .Str("dev.yml")), ("cwd", .Str("/workspace"))])
+        assert config_path(opts)? == "/workspace/dev.yml"
+        assert config_path(mcode.j.put(opts, "config", .Str("~/config.yaml")))? == "/home/user/config.yaml"
+        assert (try load(opts)).is_err()
+        std.sys.Fs.make_dir_all("/workspace")?
+        std.sys.write_text("/workspace/dev.yml", "defaultModel: local/m\n")?
+        let profile = load(opts)?
+        assert mcode.j.text(profile.root, "defaultModel") == "local/m"
+    }
+}
+
+test "skill discovery only receives skill settings and fails closed on bad config" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        let opts = mcode.j.obj()
+        assert skill_settings(opts) == .Null
+        std.sys.Fs.make_dir_all("/settings")?
+        std.sys.write_text("/settings/config.yaml", "skills: {freezeCatalog: false}\nminimax_api: {apiKey: token}")?
+        assert skill_settings(opts) == mcode.j.fields([("freezeCatalog", .Bool(false))])
+        std.sys.write_text("/settings/config.yaml", "skills: [")?
+        assert mcode.j.get(mcode.j.get(skill_settings(opts), "external"), "enabled") == .Bool(false)
+    }
+}

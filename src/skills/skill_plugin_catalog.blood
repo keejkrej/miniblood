@@ -1,0 +1,112 @@
+namespace mcode.skills
+
+priv struct Installed {
+    key: str,
+    dir: str,
+    summary: std.json.Value,
+}
+
+priv fn package_summary(pkg: Package, count: u64) -> Installed {
+    let details = pkg.manifest
+    let name = pkg.name
+    let display = summary(mcode.j.text(details, "displayName"))
+    let row = std.json.object()
+    row.push("pluginId", .Str("$name@local"))
+    row.push("name", .Str(name.clone()))
+    row.push("displayName", .Str(if display.is_empty() || pkg.format is .Agent { name.clone() } else { display }))
+    row.push("marketplaceName", .Str("local"))
+    for field in ["version", "description", "author"] {
+        let value = mcode.j.get(details, field)
+        let raw = if field == "author" && value.is_object() { mcode.j.text(value, "name") } else { mcode.j.strval(value) }
+        let text = summary(raw)
+        if !text.is_empty() { row.push(field, .Str(text)) }
+    }
+    row.push("installed", .Bool(true))
+    row.push("enabled", .Bool(pkg.enabled))
+    row.push("capabilities", mcode.j.fields([
+        ("appCount", mcode.j.n(0)), ("mcpServerCount", mcode.j.n(0)), ("skillCount", mcode.j.n(count)),
+    ]))
+    Installed { key: std.text.ascii_lower_str(name), dir: pkg.dir.clone(), summary: row.finish() }
+}
+
+priv fn inspect_package(mut catalog: Catalog, pkg: Package) -> Installed
+    needs { std.sys.Fs, std.os.Libc } {
+    let before = catalog.entries.len()
+    collect_skills(mut catalog, pkg)
+    package_summary(pkg, catalog.entries.len() - before)
+}
+
+// Turn discovery and management keep the same sorted prefix at the package
+// limit. A failed root scan returns None before publishing any entries.
+priv fn profile_packages(mut catalog: Catalog, disabled: Vec<str>, inspect: bool) -> Option<Vec<Installed>>
+    needs { std.sys.Fs, std.os.Libc } {
+    let base = catalog.data_dir.clone()
+    if base.is_empty() { return .Some([]) }
+    let root = std.path.join(base, "plugins")
+    match try std.sys.Fs.lstat(root) {
+        .Err(e) => return if e.kind is .NotFound { .Some([]) } else { .None },
+        .Ok(st) => { if !(st.kind is .Dir) { return .None } },
+    }
+    if !trusted_entry(base, root, true) { return .None }
+    let .Some(dirs) = children(root, mut catalog.dirents_left) else { return .None }
+    let rows: Vec<Installed> = []
+    let inactive: Vec<Package> = []
+    for folder in dirs {
+        // A directory like name@vendor belongs to an added marketplace.
+        if folder.contains("@") || folder.starts_with(".") { continue }
+        if catalog.packages_left == 0 || catalog.manifest_bytes_left == 0 { break }
+        if !inspect && full(catalog) { break }
+        let path = std.path.join(root, folder)
+        let .Some(pkg) = package_at(mut catalog, path, true) else { continue }
+        pkg.enabled = !disabled.contains(path)
+        if !inspect {
+            if pkg.enabled { collect_skills(mut catalog, pkg) }
+        } else if pkg.enabled {
+            rows.push(inspect_package(mut catalog, pkg))
+        } else {
+            inactive.push(pkg)
+        }
+    }
+    // Counting disabled skills must never spend the budget of an active
+    // package. Always keep its management row, even after skill reads stop.
+    for pkg in inactive { rows.push(inspect_package(mut catalog, pkg)) }
+    rows.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    .Some(rows)
+}
+
+priv fn plugin_error(text: str) -> std.json.Value {
+    mcode.j.fields([("error", .Str(text.clone()))])
+}
+
+/// Select only a previously discovered package. The CLI never receives a
+/// filesystem path from a model, and no path or raw manifest leaves this API.
+pub fn local_plugins(opts: std.json.Value, selector: str, enabled: Option<bool>) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let data = profile_path(opts)
+    if data.is_empty() { return plugin_error("Invalid plugin profile.") }
+    let .Some(disabled) = disabled_roots(data) else {
+        return plugin_error("Cannot trust the local plugin directory or read private plugin state.")
+    }
+    let catalog = Catalog { data_dir: data.clone() }
+    let .Some(rows) = profile_packages(mut catalog, disabled, true) else {
+        return plugin_error("Cannot read the local plugin directory within the scan limits.")
+    }
+    if enabled is .Some(wanted) {
+        let name = selector.strip_suffix("@local") ?? selector.clone()
+        if !token(name) { return plugin_error("Invalid local Plugin selector.") }
+        let key = std.text.ascii_lower_str(name)
+        for row in rows {
+            if row.key != key { continue }
+            let saved: Option<bool> = try save_toggle(data, row.dir, wanted)
+            let .Some(synced) = saved else {
+                return plugin_error("Cannot save private plugin state. Check permissions and concurrent updates.")
+            }
+            if !synced { return plugin_error("Plugin setting saved. Could not sync the profile directory.") }
+            return mcode.j.put(row.summary, "enabled", .Bool(wanted))
+        }
+        return plugin_error("Plugin not found: $selector")
+    }
+    let items: Vec<std.json.Value> = []
+    for row in rows { items.push(row.summary.clone()) }
+    mcode.j.fields([("installed", mcode.j.arr(items)), ("available", mcode.j.arr([]))])
+}

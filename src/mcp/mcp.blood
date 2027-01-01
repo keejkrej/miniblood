@@ -1,0 +1,88 @@
+namespace mcode.mcp
+
+/// Model-visible definitions and private routing by raw server/tool identity.
+/// This value never holds launch parameters. Each server fails independently.
+pub fn discover(opts: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let catalog = Catalog {}
+    if !permitted(opts) { return finish(catalog) }
+    let deadline = std.sys.Clock.now() + budget_ms(opts, true) * 1_000_000
+    let servers = servers_for(opts) catch {
+        Problem { message } => {
+            catalog.errors.push(.Str(message))
+            return finish(catalog)
+        },
+    }
+    let names: Vec<str> = []
+    for server in servers {
+        if server.status == "ready" { names.push(server.name.clone()) }
+    }
+    let prefixes = assignments(names, "server", 48)
+    for server in servers {
+        if catalog.full { break }
+        if !mcode.j.flag(server.config, "trusted") || server.status == "disabled" { continue }
+        if server.status != "ready" {
+            catalog.errors.push(.Str("MCP ${server.name} is ${server.status}."))
+            continue
+        }
+        let prefix = prefixes.get(server.name) ?? continue
+        if std.sys.Clock.now() >= deadline {
+            catalog.errors.push(.Str("MCP discovery timed out."))
+            break
+        }
+        let reply = run_server(server, opts, .None, deadline) catch {
+            Problem { message } => {
+                catalog.errors.push(.Str("${server.name}: $message"))
+                continue
+            },
+        }
+        project(mut catalog, server.name, prefix, reply.value, reply.binding)
+    }
+    finish(catalog)
+}
+
+/// Check the requested entry point before resolving a target. Tool search only
+/// reads the snapshot. Indirect calls go through exactly the same launch path
+/// as directly advertised tools.
+pub fn execute(catalog: std.json.Value, name: str, args: std.json.Value, opts: std.json.Value)
+    -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !permitted(opts) { return response("MCP tools are disabled for this session.", true) }
+    if mcode.j.flag(catalog, "deferred") {
+        if name == "tool_search" && advertised(catalog, name) {
+            let text = search(catalog, args) catch { Problem { message } => return response(message, true) }
+            return response(text, false)
+        }
+        let decoded = invocation(catalog, name, args) catch {
+            Problem { message } => return response(message, true),
+        }
+        return invoke(catalog, mcode.j.text(decoded, "name"), mcode.j.get(decoded, "args"), opts)
+    }
+    check_arguments(args) catch { Problem { message } => return response(message, true) }
+    invoke(catalog, name, args, opts)
+}
+
+// Reload the profile so revoking trust between discovery and the next call
+// takes effect. Never use a caller-provided command or split a projected name.
+priv fn invoke(catalog: std.json.Value, name: str, args: std.json.Value, opts: std.json.Value)
+    -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let route = route_for(catalog, name)
+    let binding = mcode.j.text(route, "binding")
+    let target = mcode.j.text(route, "server")
+    let raw = mcode.j.text(route, "tool")
+    let schema = parameters(catalog, name)
+    if binding.is_empty() || !name.starts_with("mcp__") || !valid_server_name(target) || !valid_tool_name(raw) || !schema.is_object() {
+        return response("Unknown MCP tool.", true)
+    }
+    let deadline = std.sys.Clock.now() + budget_ms(opts, false) * 1_000_000
+    let servers = servers_for(opts) catch { Problem { message } => return response(message, true) }
+    for server in servers {
+        if server.name == target && server.status == "ready" {
+            let call = Call { name: raw.clone(), arguments: args.clone(), schema: schema.clone(), binding }
+            let result = run_server(server, opts, .Some(call), deadline) catch {
+                Problem { message } => return response(message, true),
+            }
+            return tool_result(result.value)
+        }
+    }
+    response("MCP server is no longer enabled and trusted.", true)
+}

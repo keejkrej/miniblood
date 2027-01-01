@@ -1,0 +1,27 @@
+namespace mcode.config
+
+test "YAML reads provider data, quoted scalars and aliases" {
+    let contents = "provider:\n  local: &local\n    apiKey: 'true'\n    enabled: false\n    url: http://localhost:7788/v1\n    models: [a, b]\n    temperature: 0.3\n    limit: 32768\nalias: *local\n"
+    let doc = document(contents)
+    let local = mcode.j.get(mcode.j.get(doc, "provider"), "local")
+    assert mcode.j.text(local, "apiKey") == "true"
+    assert mcode.j.get(local, "enabled") == .Bool(false)
+    assert mcode.j.text(local, "url") == "http://localhost:7788/v1"
+    assert mcode.j.get(local, "models") == mcode.j.arr([.Str("a"), .Str("b")])
+    assert std.json.encode(mcode.j.get(local, "temperature")) == "0.3"
+    assert mcode.j.num(local, "limit") == 32768
+    assert mcode.j.get(doc, "alias") == local
+}
+
+test "YAML rejects duplicate keys, cyclic aliases and invalid input" {
+    assert document("a: foo\na: bar\n") == .Null
+    assert document("a: &a [*a]\n") == .Null
+    assert document("a: [\n") == .Null
+    assert document("a: *unbound") == .Null
+    assert document("---\nfoo: bar\n---\nx: true") == .Null
+}
+
+test "JSON settings are read verbatim as YAML" {
+    let src = r#"{"x":{"a":true,"b":"2","c":null,"d":["x",23],"e":-2},"t":"雪"}"#
+    assert document(src) == mcode.j.parse(src)
+}

@@ -1,0 +1,410 @@
+namespace mcode.providers
+
+priv fn example_config(api: str) -> std.json.Value {
+    let conf = mcode.j.parse(r#"{"model":"test-model","maxTokens":128,"outputSchema":{"type":"object"},"temperature":0.0}"#)
+    mcode.j.put(conf, "api", .Str(api.clone()))
+}
+
+priv fn example_history() -> Vec<std.json.Value> {
+    mcode.j.list(mcode.j.parse(r#"[
+        {"role":"system","content":"one"},
+        {"role":"system","content":"two"},
+        {"role":"user","content":"look up both"},
+        {"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"read","arguments":"{\"path\":\"file.txt\"}"}},
+            {"id":"b","type":"function","function":{"name":"glob","arguments":"{}"}}
+        ]},
+        {"role":"tool","tool_call_id":"a","content":"hello"},
+        {"role":"tool","tool_call_id":"b","content":"denied","is_error":true}
+    ]"#))
+}
+
+priv fn example_request(api: str) -> std.json.Value fails { InvalidRequest } {
+    let tools: Vec<std.json.Value> = [mcode.j.parse(r#"{"type":"function","function":{"name":"read","description":"Read it","parameters":{"type":"object"}}}"#)]
+    mcode.j.parse(request_body(example_config(api), example_history(), tools, true)?)
+}
+
+priv fn example_stream(api: str, raw: str) -> std.json.Value fails { BadReply } {
+    let events = Events { identity: replay_id(example_config(api)) }
+    let visible = ""
+    for line in raw.lines() {
+        event_line(mut events, api, line) { s => visible.push(s) }?
+    }
+    let result = finish_events(mut events, api, raw, 3) { s => visible.push(s) }?
+    if visible != mcode.j.text(mcode.j.get(result, "message"), "content") {
+        fail BadReply { code: "mismatched_deltas" }
+    }
+    result
+}
+
+test "provider URL normalization preserves protocol paths and rejects non-HTTP targets" {
+    assert endpoint(CHAT, "https://gw.example/v1/responses/", "m", true) == "https://gw.example/v1/chat/completions"
+    assert endpoint(RESPONSES, "https://gw.example/chat/completions", "m", true) == "https://gw.example/responses"
+    assert endpoint(MESSAGES, "https://api.minimax.io/anthropic/v1/messages", "m", true) == "https://api.minimax.io/anthropic/v1/messages"
+    assert endpoint(MESSAGES, "http://localhost:9000/v1/", "m", true) == "http://localhost:9000/v1/messages"
+    assert endpoint(GEMINI, "https://g.example", "m", true) == "https://g.example/v1beta/models/m:streamGenerateContent?alt=sse"
+    assert endpoint(GEMINI, "https://g.example/v1/models/old:generateContent", "tunedModels/a", false) == "https://g.example/v1/tunedModels/a:generateContent"
+    assert endpoint(CHAT, "file:///tmp/no", "m", true).is_empty()
+    assert endpoint(CHAT, "https://user@host.example/v1", "m", true).is_empty()
+    assert endpoint(CHAT, "https://host.example/#fragment", "m", true).is_empty()
+}
+
+test "provider headers override case-insensitively and curl config cannot gain options" {
+    let extra = mcode.j.parse(r#"{"Authorization":"Bearer relay","X-Label":"a\"b\\"}"#)
+    let headers = request_headers(CHAT, "secret", extra) ?? Map.new()
+    assert (headers.get("authorization") ?? "") == "Bearer relay"
+    let raw = curl_input("https://g.example", headers, r#"{"p":"\nurl = \"http://ignored\""}"#)
+    assert raw.lines().len() == headers.len() + 2
+    assert raw.contains(r#"x-label: a\"b\\"#)
+    assert !raw.contains("secret")
+    assert request_headers(CHAT, "a\nb", .Null).is_none()
+    assert request_headers(CHAT, "", mcode.j.parse(r#"{"X-Label":"a\r\nb"}"#)).is_none()
+    assert request_headers(CHAT, "", mcode.j.parse(r#"{"X-Label: bad":"b"}"#)).is_none()
+    let google = request_headers(GEMINI, "key", .Null) ?? Map.new()
+    assert google.contains("x-goog-api-key") && !google.contains("authorization")
+}
+
+test "provider retry delay and keys are bounded and deduplicated" {
+    assert backoff("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1.5", 0).wait_ms == .Some(1500)
+    assert backoff("retry-after-ms: 15", 0).wait_ms == .Some(15)
+    assert backoff("retry-after: -1", 0).wait_ms.is_none()
+    let hints = backoff("Retry-After: 50\r\nRetry-After-Ms: 0\r\nX-Should-Retry: FALSE", 0)
+    assert hints.denied && hints.wait_ms == .Some(0)
+    let keys = provider_keys(mcode.j.parse(r#"{"apiKey":"one","apiKeys":["two","one","two",""]}"#))
+    assert keys.len() == 2 && keys[0] == "one" && keys[1] == "two"
+}
+
+test "provider request adapters translate tool declarations and replay parallel results" {
+    let chat = example_request(CHAT)?
+    assert mcode.j.get(chat, "messages").len() == 6
+    let format = mcode.j.get(mcode.j.get(chat, "response_format"), "json_schema")
+    assert mcode.j.text(format, "name") == "mcode_output" && mcode.j.flag(format, "strict")
+    let responses = example_request(RESPONSES)?
+    assert mcode.j.text(responses, "instructions") == "one\n\ntwo"
+    let input = mcode.j.list(mcode.j.get(responses, "input"))
+    assert input.len() == 5
+    assert mcode.j.text(input[1], "type") == "function_call"
+    assert mcode.j.text(input[3], "type") == "function_call_output"
+    assert mcode.j.text(input[3], "call_id") == "a"
+    let messages = example_request(MESSAGES)?
+    assert mcode.j.text(messages, "system") == "one\n\ntwo"
+    let history = mcode.j.list(mcode.j.get(messages, "messages"))
+    assert history.len() == 3
+    let calls = mcode.j.list(mcode.j.get(history[1], "content"))
+    assert mcode.j.text(mcode.j.get(calls[0], "input"), "path") == "file.txt"
+    let results = mcode.j.list(mcode.j.get(history[2], "content"))
+    assert mcode.j.text(results[0], "tool_use_id") == "a"
+    assert mcode.j.flag(results[1], "is_error")
+    let google = example_request(GEMINI)?
+    let contents = mcode.j.list(mcode.j.get(google, "contents"))
+    assert contents.len() == 3 && mcode.j.text(contents[1], "role") == "model"
+    let parts = mcode.j.list(mcode.j.get(contents[2], "parts"))
+    assert mcode.j.text(mcode.j.get(parts[1], "functionResponse"), "name") == "glob"
+    assert google.encode().contains("functionDeclarations")
+}
+
+test "provider request sends no empty tool list for tool-free history and preserves schema effort" {
+    let config = mcode.j.put(example_config(MESSAGES), "effort", .Str("high"))
+    let req = mcode.j.parse(request_body(config, example_history(), [], false)?)
+    assert req.get_view("tools").is_none()
+    let out = mcode.j.get(req, "output_config")
+    assert mcode.j.text(out, "effort") == "high"
+    assert mcode.j.text(mcode.j.get(out, "format"), "type") == "json_schema"
+}
+
+test "provider multimodal blocks preserve data and MIME types" {
+    let image = mcode.j.parse(r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}"#)
+    let pdf = mcode.j.parse(r#"{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,AAAA"}}"#)
+    let parts = mcode.j.arr([image, pdf])
+    let messages = content_parts(parts, MESSAGES, false)?
+    assert mcode.j.text(messages[0], "type") == "image"
+    assert mcode.j.text(mcode.j.get(messages[0], "source"), "data") == "QUJD"
+    assert mcode.j.text(messages[1], "type") == "document"
+    let google = content_parts(parts, GEMINI, false)?
+    assert mcode.j.text(mcode.j.get(google[1], "inlineData"), "mimeType") == "application/pdf"
+    let responses = content_parts(parts, RESPONSES, false)?
+    assert mcode.j.text(responses[0], "type") == "input_image"
+    assert mcode.j.text(responses[1], "filename") == "a.pdf"
+}
+
+test "provider chat streams assemble fragmented interleaved calls and usage-only chunks" {
+    let answer = example_stream(CHAT, r#": heartbeat
+data: {"choices":[{"delta":{"content":[{"type":"text","text":"Hi 🌍"}],"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\":"}},{"index":1,"id":"b","function":{"name":"glob","arguments":"{"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"}"}},{"index":0,"function":{"arguments":"\"file\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":3}}}
+
+data: [DONE]"#)?
+    let msg = mcode.j.get(answer, "message")
+    assert mcode.j.text(msg, "content") == "Hi 🌍"
+    let calls = mcode.j.list(mcode.j.get(msg, "tool_calls"))
+    assert calls.len() == 2
+    assert mcode.j.text(mcode.j.get(calls[0], "function"), "arguments") == r#"{"path":"file"}"#
+    assert mcode.j.text(mcode.j.get(calls[1], "function"), "arguments") == "{}"
+    let usage = mcode.j.get(answer, "usage")
+    assert mcode.j.num(usage, "inputTokens") == 8 && mcode.j.num(usage, "totalTokens") == 15
+}
+
+test "provider messages stream retains signed thoughts for replay and never forwards them as visible text" {
+    let reply = example_stream(MESSAGES, r#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":9}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"a","name":"read","input":{}}}
+
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}
+
+data: {"type":"message_stop"}"#)?
+    let msg = mcode.j.get(reply, "message")
+    assert mcode.j.text(msg, "content").is_empty()
+    assert mcode.j.get(msg, "tool_calls").len() == 1
+    assert mcode.j.num(mcode.j.get(reply, "usage"), "totalTokens") == 23
+    assert block_history(MESSAGES, [msg.clone()], replay_id(example_config(MESSAGES)))?.encode().contains("sig")
+    assert !chat_history([msg], .Null, replay_id(example_config(CHAT))).encode().contains("private")
+}
+
+test "provider Responses terminal snapshots do not duplicate streamed text or calls" {
+    let reply = example_stream(RESPONSES, r#"data: {"type":"response.output_text.delta","delta":"Hi"}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c","name":"read","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Hi"}]},{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}]}}"#)?
+    let msg = mcode.j.get(reply, "message")
+    assert mcode.j.text(msg, "content") == "Hi"
+    assert mcode.j.get(msg, "tool_calls").len() == 1
+}
+
+test "provider Gemini calls carry signed parts through the next request" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"functionCall":{"name":"read","args":{"path":"x"}},"thoughtSignature":"proof"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3,"thoughtsTokenCount":2}}"#
+    let answer = example_stream(GEMINI, raw)?
+    let msg = mcode.j.get(answer, "message")
+    let wire = block_history(GEMINI, [msg], replay_id(example_config(GEMINI)))?.encode()
+    assert wire.contains("proof") && !wire.contains("hidden") && !wire.contains("gcall_")
+    assert mcode.j.num(mcode.j.get(answer, "usage"), "outputTokens") == 5
+}
+
+test "provider never executes broken or truncated calls and rejects interrupted streams" {
+    let malformed = r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"write","arguments":"bad"}}]}}]}"#
+    assert (try example_stream(CHAT, malformed)) is .Err(BadReply { code: "bad_call" })
+    let partial = r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#
+    assert (try example_stream(CHAT, partial)) is .Err(BadReply { code: "interrupted" })
+    let truncated = r#"{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"function":{"name":"write","arguments":"{}"}}]}}]}"#
+    assert (try example_stream(CHAT, truncated)) is .Err(BadReply { code: "truncated_call" })
+}
+
+test "provider model discovery normalizes Google and OpenAI model identifiers" {
+    let google = mcode.j.parse(r#"{"models":[{"name":"models/gemini","displayName":"Gemini"}]}"#)
+    let openai = mcode.j.parse(r#"{"data":[{"id":"gemini","name":"Gemini"},{"id":"gemini"}]}"#)
+    let seen: Set<str> = Set.new()
+    let models: Vec<std.json.Value> = []
+    assert collect_models(GEMINI, google, mut models, mut seen)
+    assert collect_models(CHAT, openai, mut models, mut seen)
+    assert models.len() == 1 && mcode.j.text(models[0], "id") == "gemini"
+}
+
+test "provider tool calls need successful termination from the requested protocol" {
+    let chat = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+
+data: [DONE]"#
+    assert (try example_stream(CHAT, chat)) is .Err(BadReply { code: "truncated_call" })
+    let cancelled = r#"{"status":"cancelled","output":[{"type":"function_call","name":"read","arguments":"{}"}]}"#
+    assert (try example_stream(RESPONSES, cancelled)) is .Err(BadReply { code: "upstream" })
+    let malformed = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]},"finishReason":"MALFORMED_RESPONSE"}]}"#
+    assert (try example_stream(GEMINI, malformed)) is .Err(BadReply { code: "upstream" })
+    let incomplete = r#"{"type":"message","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]}"#
+    assert (try example_stream(MESSAGES, incomplete)) is .Err(BadReply { code: "truncated_call" })
+}
+
+test "provider choice usage fallback keeps separate cache reads and writes" {
+    let chat = r#"data: {"choices":[{"delta":{"content":"OK"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":50,"cache_write_tokens":30}}}]}"#
+    let usage = mcode.j.get(example_stream(CHAT, chat)?, "usage")
+    assert mcode.j.num(usage, "inputTokens") == 20
+    assert mcode.j.num(usage, "outputTokens") == 5
+    assert mcode.j.num(usage, "cacheReadTokens") == 50
+    assert mcode.j.num(usage, "cacheWriteTokens") == 30
+    assert mcode.j.num(usage, "totalTokens") == 105
+}
+
+test "provider signed replay is private to the original provider model and endpoint" {
+    let raw = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"proof"}]},"finishReason":"STOP"}]}"#
+    let msg = mcode.j.get(example_stream(GEMINI, raw)?, "message")
+    let config = example_config(GEMINI)
+    assert request_body(config, [msg.clone()], [], true)?.contains("proof")
+    for field in ["providerId", "baseURL", "model"] {
+        let switched = mcode.j.put(config, field, .Str("different"))
+        let req = request_body(switched, [msg.clone()], [], true)?
+        assert !req.contains("proof") && req.contains("functionCall")
+    }
+    let responses = r#"{"status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#
+    let r = mcode.j.get(example_stream(RESPONSES, responses)?, "message")
+    let orig = example_config(RESPONSES)
+    assert request_body(orig, [r.clone()], [], false)?.contains("opaque")
+    let other = mcode.j.put(orig, "model", .Str("other"))
+    assert !request_body(other, [r], [], false)?.contains("opaque")
+}
+
+test "provider call arguments cannot silently change type or arrive after termination" {
+    let chat = r#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"function":{"name":"read","arguments":[]}}]}}]}"#
+    assert (try example_stream(CHAT, chat)) is .Err(BadReply { code: "bad_call" })
+    let responses = r#"{"status":"completed","output":[{"type":"function_call","name":"read","arguments":42}]}"#
+    assert (try example_stream(RESPONSES, responses)) is .Err(BadReply { code: "bad_call" })
+    let messages = r#"{"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","name":"read","input":null}]}"#
+    assert (try example_stream(MESSAGES, messages)) is .Err(BadReply { code: "bad_call" })
+    let gemini = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":"{}"}}]},"finishReason":"STOP"}]}"#
+    assert (try example_stream(GEMINI, gemini)) is .Err(BadReply { code: "bad_call" })
+    let late = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{}"}}]}}]}
+
+data: [DONE]"#
+    assert (try example_stream(CHAT, late)) is .Err(BadReply { code: "after_finish" })
+}
+
+test "provider terminal snapshots clear provisional calls and lock the answer" {
+    let erased = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#
+    assert (try example_stream(RESPONSES, erased)) is .Err(BadReply { code: "truncated_call" })
+    let late = r#"data: {"type":"response.completed","response":{"status":"completed","output_text":"done"}}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"read","arguments":"{}"}]}}"#
+    assert (try example_stream(RESPONSES, late)) is .Err(BadReply { code: "after_finish" })
+    let altered = r#"data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}
+
+data: {"choices":[{"delta":{"content":"never append"}}]}"#
+    assert (try example_stream(CHAT, altered)) is .Err(BadReply { code: "after_finish" })
+}
+
+test "provider incomplete and malformed usage retain only known counters" {
+    let total = example_stream(CHAT, r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":19}}"#)?
+    assert mcode.j.flag(total, "usageIncomplete")
+    assert mcode.j.get(total, "usage") == mcode.j.parse(r#"{"totalTokens":19}"#)
+    let invalid = example_stream(CHAT, r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":"9","completion_tokens":-1}}"#)?
+    assert mcode.j.flag(invalid, "usageIncomplete") && mcode.j.get(invalid, "usage").is_null()
+    let partial = example_stream(MESSAGES, r#"{"type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":0,"output_tokens":1.5}}"#)?
+    assert mcode.j.flag(partial, "usageIncomplete")
+    assert mcode.j.get(partial, "usage") == mcode.j.parse(r#"{"inputTokens":0,"totalTokens":0}"#)
+    let zero = example_stream(RESPONSES, r#"{"status":"completed","output_text":"ok","usage":{"input_tokens":0,"output_tokens":0}}"#)?
+    assert !mcode.j.flag(zero, "usageIncomplete")
+}
+
+test "provider sparse usage updates preserve input output cache and reasoning" {
+    let chat = example_stream(CHAT, r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":2}}}
+
+data: {"choices":[],"usage":{"prompt_tokens":-1,"completion_tokens":3}}
+
+data: {"choices":[],"usage":{"total_tokens":15}}"#)?
+    assert !mcode.j.flag(chat, "usageIncomplete")
+    let counts = mcode.j.get(chat, "usage")
+    assert mcode.j.num(counts, "inputTokens") == 10 && mcode.j.num(counts, "outputTokens") == 3
+    assert mcode.j.num(counts, "cacheReadTokens") == 2 && mcode.j.num(counts, "totalTokens") == 15
+    let gemini = example_stream(GEMINI, r#"data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"thoughtsTokenCount":2}}
+
+data: {"usageMetadata":{"candidatesTokenCount":3}}"#)?
+    assert !mcode.j.flag(gemini, "usageIncomplete")
+    let usage = mcode.j.get(gemini, "usage")
+    assert mcode.j.num(usage, "outputTokens") == 5 && mcode.j.num(usage, "totalTokens") == 14
+}
+
+test "provider IMF-fixdate retry hints validate date and weekday and stay bounded" {
+    let now = std.time.parse_rfc3339("1994-11-06T08:49:35.500Z")?.ns
+    let good = "Retry-After: Sun, 06 Nov 1994 08:49:37 GMT"
+    assert backoff(good, now).wait_ms == .Some(1500)
+    assert backoff(good, now + 2_000_000_000).wait_ms == .Some(0)
+    assert backoff(good, 0).wait_ms == .Some(MAX_TIMEOUT_MS)
+    assert backoff(good.replace("Sun", "Thu"), now).wait_ms.is_none()
+    assert backoff(good.replace("06 Nov", "31 Feb"), now).wait_ms.is_none()
+    assert backoff(good.replace("GMT", "PST"), now).wait_ms.is_none()
+    assert backoff("$good\r\nretry-after-ms: 3", now).wait_ms == .Some(3)
+}
+
+test "provider Responses terminal text cannot commit a provisional call" {
+    let provisional = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
+
+data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}
+
+data: {"type":"response.completed","response":{"status":"completed","output_text":"done"}}"#
+    assert (try example_stream(RESPONSES, provisional)) is .Err(BadReply { code: "truncated_call" })
+    let committed = provisional.replace("response.output_item.added", "response.output_item.done")
+    assert (try example_stream(RESPONSES, committed)) is .Err(BadReply { code: "after_finish" })
+    let complete = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}
+
+data: {"type":"response.completed","response":{"status":"completed"}}"#
+    let msg = mcode.j.get(example_stream(RESPONSES, complete)?, "message")
+    assert mcode.j.get(msg, "tool_calls").len() == 1
+}
+
+test "provider discovery filters non-text outputs and incompatible protocol declarations" {
+    let source = mcode.j.parse(r#"{"data":[
+        {"id":"unknown-model","type":"custom","api":{"rate_limit":{"rpm":60}}},
+        {"id":"explicit","api":{" Chat-Completions ":{"supported":true}}},
+        {"id":"other","api":{"messages":true}},
+        {"id":"off","api":{"chat-completions":{"supported":false}}},
+        {"id":"non-chat","type":" Image "},
+        {"id":"media","modalities":{"output":["video/mp4"]}},
+        {"id":"images","architecture":{"output_modalities":["image/png"]}},
+        {"id":"audio","output_modalities":["audio"]},
+        {"id":"text","output_modalities":["text/plain; charset=utf-8","audio"]},
+        {"id":"unknown-output","output_modalities":[null,""]},
+        {"id":"future","api":{"future":{"base_url":"https://unused.invalid"}}},
+        {"id":"   "},{"name":"missing-id"},"raw",42
+    ]}"#)
+    let models: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    assert collect_models(CHAT, source, mut models, mut seen)
+    assert models.len() == 4
+    for name in ["unknown-model", "explicit", "text", "unknown-output"] { assert seen.contains(name) }
+    assert supports_api(mcode.j.parse(r#"{"api":{"responses":true}}"#), RESPONSES)
+    assert !supports_api(mcode.j.parse(r#"{"api":{"responses":null}}"#), RESPONSES)
+    assert supports_api(mcode.j.parse(r#"{"api":{"messages":{}}}"#), MESSAGES)
+    assert supports_api(mcode.j.parse(r#"{"api":{"generate-content":true}}"#), GEMINI)
+}
+
+test "provider Gemini discovery checks generation methods before deduplication" {
+    let source = mcode.j.parse(r#"{"models":[
+        {"name":"models/non-chat","supportedGenerationMethods":["embedContent"]},
+        {"name":"models/empty","supportedGenerationMethods":[]},
+        {"name":"models/one","supportedGenerationMethods":["embedContent"]},
+        {"name":"models/one","supportedGenerationMethods":["generateContent"],"displayName":"Chat model"},
+        {"name":"models/two","supportedGenerationMethods":null},
+        {"id":"requires-a-name"}
+    ]}"#)
+    let models: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    assert collect_models(GEMINI, source, mut models, mut seen)
+    assert models.len() == 2 && seen.contains("one") && seen.contains("two")
+    assert mcode.j.text(models[0], "name") == "Chat model"
+    assert collect_models(GEMINI, mcode.j.obj(), mut models, mut seen)
+    assert !collect_models(MESSAGES, source, mut models, mut seen)
+    assert collect_models(GEMINI, mcode.j.parse(r#"{"data":[{"id":"fallback"}]}"#), mut models, mut seen)
+    assert seen.contains("fallback")
+}
+
+test "provider Responses terminal text must extend the emitted prefix" {
+    let events = r#"data: {"type":"response.output_text.delta","delta":"draft"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"FINAL"}]}]}}"#
+    let summary = r#"data: {"type":"response.output_text.delta","delta":"draft"}
+
+data: {"type":"response.completed","response":{"status":"completed","output_text":"FINAL"}}"#
+    for stream in [events, summary] {
+        for text in ["", "dra", "other", "a different answer"] {
+            let result = try example_stream(RESPONSES, stream.replace("FINAL", text))
+            assert result is .Err(BadReply { code: "conflicting_snapshot" })
+        }
+        let answer = example_stream(RESPONSES, stream.replace("FINAL", "draft 🌍"))?
+        assert mcode.j.text(mcode.j.get(answer, "message"), "content") == "draft 🌍"
+    }
+}

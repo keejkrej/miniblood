@@ -1,0 +1,278 @@
+namespace mcode.tools
+
+// Per-session state, held by the agent loop. Only explicit reads and our own
+// successful writes count toward the overwrite check. A search is not a read.
+pub struct State {
+    pub workspace_root: str = ""
+    pub workspace_identity: str = ""
+    pub sandbox: str = "off"
+    pub data_dir: str = ""
+    pub config_path: str = ""
+    pub config_identity: str = ""
+    pub observed: Map<str, str> = Map.new()
+    pub read_order: Vec<str> = []
+    pub private_paths: Vec<str> = []
+    pub changed_files: Vec<str> = []
+    pub todos: std.json.Value = .Null
+    pub timeout_ms: u64 = 0
+}
+
+pub fn canonical(name: str) -> str {
+    match name {
+        "read" | "read_file" => "read",
+        "write" | "write_file" => "write",
+        "edit" | "edit_file" => "edit",
+        "grep" | "search_files" => "grep",
+        "glob" | "find_files" => "glob",
+        "ls" | "list_directory" => "ls",
+        "bash" | "shell" | "run_command" => "bash",
+        "todowrite" | "todo_write" => "todowrite",
+        _ => "",
+    }
+}
+
+pub fn policy(name: str) -> str {
+    match canonical(name) {
+        "read" | "grep" | "glob" | "ls" | "todowrite" => "read",
+        "write" | "edit" => "write",
+        "bash" => "shell",
+        _ => "unknown",
+    }
+}
+
+priv fn allows(action: str, permission: str) -> bool {
+    match permission {
+        "read" => action == "read",
+        "write" => action == "read" || action == "write",
+        "full" => action != "unknown",
+        _ => false,
+    }
+}
+
+priv fn schema(name: str, description: str, properties: str, required: Vec<str>) -> std.json.Value {
+    let params = mcode.j.fields([
+        ("type", .Str("object")), ("properties", mcode.j.parse(properties)),
+        ("required", mcode.j.parse(std.json.encode(required))), ("additionalProperties", .Bool(false)),
+    ])
+    let tool = mcode.j.fields([
+        ("name", .Str(name.clone())), ("description", .Str(description.clone())), ("parameters", params),
+    ])
+    mcode.j.fields([("type", .Str("function")), ("function", tool)])
+}
+
+pub fn schemas() -> Vec<std.json.Value> { schemas_with_background(false) }
+
+pub fn schemas_with_background(background: bool) -> Vec<std.json.Value> {
+    let instructions = if background {
+        "Run Bash in the selected workspace sandbox. By default wait for completion. Set run_in_background=true to queue a command and receive a task_id. Use task_output to collect its output before completing the turn. Use task_stop to cancel. Timeout includes queue time."
+    } else {
+        "Run one foreground Bash command from the workspace. Requires shell approval. Use dedicated tools for files. Default timeout 120000 ms."
+    }
+    let background_flag = if background { r#"{"type":"boolean"}"# } else { r#"{"type":"boolean","enum":[false]}"# }
+    let properties = r#"{
+        "command":{"type":"string"},
+        "description":{"type":"string"},
+        "run_in_background":BACKGROUND_FLAG,
+        "timeout_ms":{"type":"integer","minimum":1,"maximum":300000}
+    }"#.replace("BACKGROUND_FLAG", background_flag)
+    [
+        schema("read", "Read numbered UTF-8 lines from a workspace file. Use a 1-based offset and the returned next_offset to page. Files are limited to 8 MiB.",
+            r#"{
+                "path":{"type":"string"},
+                "offset":{"type":"integer","minimum":1},
+                "limit":{"type":"integer","minimum":1,"maximum":2000}
+            }"#, ["path"]),
+        schema("write", "Create a workspace file and missing directories or replace its complete content. Read an existing file first. A changed file must be re-read.",
+            r#"{"path":{"type":"string"},"content":{"type":"string"}}"#, ["path", "content"]),
+        schema("edit", "Replace exact text in a workspace file. Include enough context to match just once, or set replace_all. Do not copy line numbers.",
+            r#"{
+                "file_path":{"type":"string"},
+                "old_string":{"type":"string","minLength":1},
+                "new_string":{"type":"string"},
+                "replace_all":{"type":"boolean"}
+            }"#, ["file_path", "old_string", "new_string"]),
+        schema("glob", "Find files by glob relative to path or the workspace. Project ignores, dependencies and build outputs are skipped by default. Page with a zero-based offset. Default limit 200.",
+            r#"{
+                "pattern":{"type":"string","description":"Example: src/**/*.ts"},
+                "path":{"type":"string"},
+                "include_ignored":{"type":"boolean","description":"Requires a narrow path, prefix or exact filename."},
+                "limit":{"type":"integer","minimum":1},
+                "offset":{"type":"integer","minimum":0},
+                "sort":{"type":"string","enum":["none","modified"]}
+            }"#, ["pattern"]),
+        schema("grep", "Search files for a regular expression or literal. Returns matching filenames by default, numbered lines for content or occurrence counts for count. Default limit 100. Page with a zero-based offset.",
+            r#"{
+                "pattern":{"type":"string"},
+                "path":{"type":"string"},
+                "glob":{"type":"string"},
+                "output_mode":{"type":"string","enum":["files_with_matches","content","count"]},
+                "ignoreCase":{"type":"boolean"},
+                "literal":{"type":"boolean"},
+                "context":{"type":"integer","minimum":0,"maximum":50},
+                "limit":{"type":"integer","minimum":1},
+                "offset":{"type":"integer","minimum":0}
+            }"#, ["pattern"]),
+        schema("ls", "List one workspace directory. Directories end with a slash.",
+            r#"{"path":{"type":"string"},"limit":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}"#, []),
+        schema("bash", instructions, properties, ["command"]),
+        schema("todowrite", "Replace the complete session task list. Use at most one in_progress item. An empty list clears it.",
+            r#"{"todos":{"type":"array","items":{"type":"object","properties":{
+                "content":{"type":"string"},
+                "status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]},
+                "priority":{"type":"string","enum":["high","medium","low"]}
+            },"required":["content","status","priority"],"additionalProperties":false}}}"#, ["todos"]),
+    ]
+}
+
+priv fn result(content: str, is_error: bool) -> std.json.Value {
+    mcode.j.fields([("content", .Str(content.clone())), ("isError", .Bool(is_error))])
+}
+
+priv fn success(content: str) -> std.json.Value { result(content, false) }
+
+priv fn failure(message: str) -> std.json.Value { result("Error: $message", true) }
+
+priv fn string_arg(args: std.json.Value, key: str) -> str fails { Problem } {
+    let .Str(text) = mcode.j.get(args, key) else { fail Problem { message: "Expected string argument '$key'." } }
+    text
+}
+
+priv fn optional_text(args: std.json.Value, key: str, fallback: str) -> str fails { Problem } {
+    if args.get_view(key).is_none() { return fallback.clone() }
+    string_arg(args, key)?
+}
+
+priv fn number_arg(args: std.json.Value, key: str, fallback: u64) -> u64 fails { Problem } {
+    if args.get_view(key).is_none() { return fallback }
+    let .Some(n) = mcode.j.get(args, key).as_u64() else {
+        fail Problem { message: "Expected a non-negative integer for '$key'." }
+    }
+    n
+}
+
+priv fn flag_arg(args: std.json.Value, key: str) -> bool fails { Problem } {
+    if args.get_view(key).is_none() { return false }
+    let .Bool(b) = mcode.j.get(args, key) else { fail Problem { message: "Expected a boolean for '$key'." } }
+    b
+}
+
+@derive(Copy)
+priv struct Deadline {
+    timer: std.time.Timer
+    timeout_ms: u64
+}
+
+priv fn deadline(timeout_ms: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { timer: std.time.Timer.start(), timeout_ms }
+}
+
+priv fn within_budget(limit: Deadline) needs { std.sys.Clock } fails { Problem } {
+    active()?
+    if limit.timeout_ms > 0 && limit.timer.elapsed_ms() >= limit.timeout_ms {
+        fail Problem { message: "The operation timed out before it could be committed." }
+    }
+}
+
+priv fn active() fails { Problem } {
+    if std.tasks.scope_cancelled() { fail Problem { message: "Operation cancelled." } }
+}
+
+// Check the advertised keys before a tool can change the filesystem. Only
+// read/write retain file_path as a compatibility alias for path.
+priv fn known_fields(args: std.json.Value, fields: std.json.Value, alias: bool) fails { Problem } {
+    let .Object { keys, .. } = args else { fail Problem { message: "Expected an object." } }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if seen.contains(key) || (fields.get_view(key).is_none() && !(alias && key == "file_path")) {
+            fail Problem { message: "Unexpected or repeated argument. Use only the fields listed in the tool schema." }
+        }
+        seen.push(key.clone())
+    }
+}
+
+priv fn check_fields(tool: str, args: std.json.Value) fails { Problem } {
+    for schema in schemas() {
+        let def = mcode.j.get(schema, "function")
+        if mcode.j.text(def, "name") != tool { continue }
+        let fields = mcode.j.get(mcode.j.get(def, "parameters"), "properties")
+        known_fields(args, fields, tool == "read" || tool == "write")?
+        if tool == "todowrite" {
+            let item = mcode.j.get(mcode.j.get(fields, "todos"), "items")
+            for todo in mcode.j.list(mcode.j.get(args, "todos")) {
+                known_fields(todo, mcode.j.get(item, "properties"), false)?
+            }
+        }
+        return
+    }
+    fail Problem { message: "Unknown tool." }
+}
+
+priv fn update_todos(mut state: State, args: std.json.Value, budget: Deadline) -> std.json.Value needs { std.sys.Clock } fails { Problem } {
+    let todos = mcode.j.get(args, "todos")
+    if !todos.is_array() || todos.len() > 200 { fail Problem { message: "Expected an array of at most 200 todos." } }
+    let in_progress = false
+    for todo in mcode.j.list(todos) {
+        let task = string_arg(todo, "content")?
+        let status = string_arg(todo, "status")?
+        let priority = string_arg(todo, "priority")?
+        if task.trim().is_empty() || task.len() > 2048 { fail Problem { message: "Give each task a concise description." } }
+        if priority != "high" && priority != "medium" && priority != "low" {
+            fail Problem { message: "Unknown todo priority '$priority'." }
+        }
+        if status == "in_progress" {
+            if in_progress { fail Problem { message: "Only one todo may be in progress." } }
+            in_progress = true
+        } else if status != "pending" && status != "completed" && status != "cancelled" {
+            fail Problem { message: "Unknown todo status '$status'." }
+        }
+    }
+    within_budget(budget)?
+    state.todos = todos
+    mcode.j.put(success("success"), "todos", state.todos)
+}
+
+pub fn execute_with(mut state: State, root: str, name: str, args: std.json.Value, permission: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    dispatch_tool(mut state, root, name, args, permission, .Null)
+}
+
+priv fn dispatch_tool(mut state: State, root: str, name: str, args: std.json.Value,
+                      permission: str, binding: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    if std.tasks.scope_cancelled() { return failure("Operation cancelled.") }
+    let budget = deadline(state.timeout_ms)
+    let action = policy(name)
+    if action == "unknown" { return failure("Unknown tool '$name'.") }
+    if !allows(action, permission) { return failure("Permission denied for '$name' in '$permission' mode.") }
+    if state.sandbox == "read-only" && action == "write" { return failure("The active sandbox is read-only.") }
+    if !args.is_object() { return failure("Expected a JSON object for '$name' arguments.") }
+    let tool = canonical(name)
+    try {
+        check_fields(tool, args)?
+        within_budget(budget)?
+        if tool == "todowrite" { return update_todos(mut state, args, budget)? }
+        if !root.starts_with("/") { return failure("Expected an absolute workspace directory.") }
+        let base = std.sys.Fs.resolve(root)?
+        if !state.workspace_root.is_empty() && state.workspace_root != base {
+            return failure("The workspace path changed. Start a new session before continuing.")
+        }
+        let current = workspace_key(std.sys.Fs.stat(base)?)
+        if state.workspace_identity.is_empty() {
+            state.workspace_identity = current.clone()
+            state.workspace_root = base.clone()
+        } else if current != state.workspace_identity {
+            return failure("The workspace directory changed. Start a new session before continuing.")
+        }
+        if tool == "bash" { return shell(base, args, state, false, || false, |_| {})? }
+        if tool == "read" || tool == "write" || tool == "edit" {
+            file_tool(mut state, base, tool, args, budget, binding)?
+        } else {
+            search(base, tool, args, state)?
+        }
+    } catch {
+        Problem { message } => failure(message),
+        std.sys.IoError { kind, path } => failure("$tool $path: ${kind.message()}"),
+        std.os.Errno { code } => failure("$tool: ${std.sys.io_of(code, "").kind.message()}. Check the path and permissions. Symlinks are not followed."),
+    }
+}

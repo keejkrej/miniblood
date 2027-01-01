@@ -1,0 +1,99 @@
+namespace mcode.plugin
+
+priv const HELP: str = "Usage: mcode plugin list [-m, --marketplace local] [--available] [--json]\n       mcode plugin enable NAME[@local] [--json]\n       mcode plugin disable NAME[@local] [--json]\n\nLists and switches local profile skills. No installation, network access or plugin code execution."
+
+priv struct Request {
+    selector: str = "",
+    enabled: Option<bool> = .None,
+    json: bool = false,
+}
+
+priv struct Invalid { message: str }
+
+priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
+    let words: Vec<str> = []
+    let available = false
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--json" { json = true; continue }
+        if arg == "--available" { available = true; continue }
+        if arg == "--marketplace" || arg == "-m" || arg.starts_with("--marketplace=") {
+            let value = ""
+            if arg.starts_with("--marketplace=") {
+                value = arg.strip_prefix("--marketplace=") ?? ""
+            } else {
+                value = args.get(i) ?? ""
+                i += 1
+            }
+            if std.text.ascii_lower_str(value.trim()) != "local" {
+                fail Invalid { message: "Only the local Plugin marketplace is supported." }
+            }
+            continue
+        }
+        if arg.starts_with("-") { fail Invalid { message: HELP } }
+        words.push(arg.clone())
+    }
+    let action = words.get(0) ?? "list"
+    if action == "list" && words.len() <= 1 { return Request { json } }
+    if (action != "enable" && action != "disable") || words.len() != 2 || available {
+        fail Invalid { message: HELP }
+    }
+    let name = words[1].trim()
+    let parts = name.split("@")
+    if name.is_empty() || parts.len() > 2 || parts[0].is_empty() ||
+        (parts.len() == 2 && std.text.ascii_lower_str(parts[1]) != "local") {
+        fail Invalid { message: "Invalid Plugin selector. Use NAME or NAME@local." }
+    }
+    let selector = if parts.len() == 2 { "${parts[0]}@local" } else { name }
+    Request { selector, enabled: .Some(action == "enable"), json }
+}
+
+priv fn row(item: std.json.Value) -> str {
+    let id = mcode.j.text(item, "pluginId")
+    if mcode.j.flag(item, "enabled") { "[*] $id\tenabled" } else { "[-] $id\tdisabled" }
+}
+
+priv fn listing(value: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    for item in mcode.j.list(mcode.j.get(value, "installed")) { lines.push(row(item)) }
+    std.text.join(lines, "\n")
+}
+
+/// Text for the interactive /plugins command. Empty CLI output is meaningful
+/// to scripts, while the terminal should tell a user that no packages exist.
+pub fn describe(opts: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let value = mcode.skills.local_plugins(opts, "", .None)
+    let error = mcode.j.text(value, "error")
+    if !error.is_empty() { return error }
+    let text = listing(value)
+    if text.is_empty() { "No local Plugins installed." } else { text }
+}
+
+priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
+    if !text.is_empty() { std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 } }
+    0
+}
+
+/// The list and switch commands only touch trusted local profile packages.
+pub fn command(opts: std.json.Value, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if args.contains("--help") || args.contains("-h") || (args.get(0) ?? "") == "help" {
+        return print_line(HELP)
+    }
+    let request = parse(args) catch {
+        Invalid { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2
+        },
+    }
+    let value = mcode.skills.local_plugins(opts, request.selector, request.enabled)
+    let error = mcode.j.text(value, "error")
+    if !error.is_empty() { std.sys.Stdio.eprintln(error); return 1 }
+    if request.json || mcode.j.text(opts, "outputFormat") == "json" {
+        return print_line(std.json.encode_pretty(value))
+    }
+    print_line(if request.enabled.is_some() { row(value) } else { listing(value) })
+}

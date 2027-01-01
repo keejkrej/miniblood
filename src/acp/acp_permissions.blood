@@ -1,0 +1,118 @@
+namespace mcode.acp
+
+// Only one turn executes at a time. Store its outstanding request separately
+// from the FIFO so that a reply never waits behind the prompt that needs it.
+priv struct Permission {
+    id: str = ""
+    answer: Option<bool> = .None
+}
+
+priv struct Change {
+    tool_id: str
+    name: str
+    args: std.json.Value
+}
+
+priv fn unique_fields(value: std.json.Value) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    if keys.len() > 64 { return false }
+    let names: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !names.insert(keys.get(i).clone()) { return false }
+    }
+    true
+}
+
+priv fn allow_once(reply: std.json.Value) -> bool {
+    if !unique_fields(reply) || mcode.j.text(reply, "jsonrpc") != "2.0" ||
+        reply.get_view("error").is_some() || reply.get_view("method").is_some() { return false }
+    let result = mcode.j.get(reply, "result")
+    let decision = mcode.j.get(result, "outcome")
+    unique_fields(result) && unique_fields(decision) &&
+        mcode.j.text(decision, "outcome") == "selected" && mcode.j.text(decision, "optionId") == "allow-once"
+}
+
+priv fn receive_permission(inbox: Inbox, reply: std.json.Value) {
+    let id = mcode.j.text(reply, "id")
+    if id.is_empty() { return }
+    let matched = inbox.permission.with { mut pending =>
+        if pending.id == id && pending.answer.is_none() {
+            pending.answer = .Some(allow_once(reply))
+            true
+        } else { false }
+    }
+    if matched { let _ = inbox.answered.try_send(()) }
+}
+
+priv fn clear_permission(inbox: Inbox) {
+    inbox.permission.with { mut pending => pending = Permission {} }
+}
+
+// Reject ambiguous input before showing a preview. The tool layer still
+// enforces protected paths, no-follow traversal and file change checks.
+priv fn target_path(cwd: str, change: Change) -> str {
+    if change.tool_id.is_empty() || !unique_fields(change.args) { return "" }
+    let edit = change.name == "edit"
+    let path = if edit {
+        if change.args.get_view("path").is_some() || mcode.j.text(change.args, "old_string").is_empty() ||
+            !mcode.j.get(change.args, "new_string").is_str() { return "" }
+        mcode.j.text(change.args, "file_path")
+    } else {
+        if change.name != "write" { return "" }
+        if !mcode.j.get(change.args, "content").is_str() { return "" }
+        if change.args.get_view("path").is_some() {
+            if change.args.get_view("file_path").is_some() { return "" }
+            mcode.j.text(change.args, "path")
+        } else { mcode.j.text(change.args, "file_path") }
+    }
+    if path.trim().is_empty() || path.len() > 4096 || path.ends_with("/") || path.split("/").contains("..") { return "" }
+    for c in path.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return "" }
+    }
+    let target = std.path.normalize(if std.path.is_abs(path) { path } else { std.path.join(cwd, path) })
+    if !std.path.is_under_in(std.path.host_flavor(), target, cwd) { return "" }
+    target
+}
+
+priv fn permission_request(id: str, sid: str, path: str, change: Change) -> std.json.Value {
+    let location = mcode.j.fields([("path", .Str(path.clone()))])
+    let tool = mcode.j.fields([
+        ("toolCallId", .Str(change.tool_id.clone())), ("kind", .Str("edit")),
+        ("title", .Str("${change.name} $path")), ("name", .Str(change.name.clone())),
+        ("status", .Str("pending")), ("locations", mcode.j.arr([location])), ("rawInput", change.args.clone()),
+    ])
+    let options = mcode.j.parse(r#"[
+        {"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
+        {"optionId":"deny","name":"Deny","kind":"reject_once"}
+    ]"#)
+    let params = mcode.j.fields([("sessionId", .Str(sid.clone())), ("toolCall", tool), ("options", options)])
+    mcode.j.fields([
+        ("jsonrpc", .Str("2.0")), ("id", .Str(id.clone())), ("method", .Str("session/request_permission")), ("params", params),
+    ])
+}
+
+priv fn request_permission(inbox: Inbox, sequence: u64, opts: std.json.Value, change: Change, budget: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    if !mcode.j.flag(opts, "acp") || !may_ask(opts) || mcode.j.flag(opts, "plan") || !workspace_current(opts) { return false }
+    if inbox.answered.is_closed() || ticket_status(inbox, sequence) != .Some(false) || std.tasks.scope_cancelled() { return false }
+    let path = target_path(mcode.j.text(opts, "cwd"), change)
+    let sid = mcode.j.text(opts, "session")
+    if path.is_empty() || sid.is_empty() { return false }
+    let uuid = std.Uuid.v4() ?? return false
+    let id = "permission-${uuid.text()}"
+    let timeout = if budget == 0 { 60_000 } else { std.num.min(budget, 60_000) }
+    let timer = std.time.Timer.start()
+    inbox.permission.with { mut pending => pending = Permission { id: id.clone() } }
+    defer clear_permission(inbox)
+    write(permission_request(id, sid, path, change)) catch { std.sys.IoError { .. } => return false }
+    loop {
+        let spent = timer.elapsed_ms()
+        if spent >= timeout || inbox.answered.is_closed() || std.tasks.scope_cancelled() ||
+            ticket_status(inbox, sequence) != .Some(false) { return false }
+        // A stale wakeup carries no decision. Only the matching request's
+        // first response, while this prompt is still active, can grant access.
+        let decision = inbox.permission.with { mut pending => pending.answer }
+        if decision is .Some(allowed) { return allowed && workspace_current(opts) }
+        if inbox.answered.recv_timeout((timeout - spent) * 1_000_000).is_err() { return false }
+    }
+}

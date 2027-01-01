@@ -1,0 +1,197 @@
+namespace mcode.ptc
+
+priv const FRAME_BYTES: u64 = 1_048_576
+priv const TOTAL_BYTES: u64 = 16_777_216
+priv const CONSOLE_BYTES: u64 = 16_384
+priv const OUTPUT_BYTES: u64 = 65_536
+
+priv struct Budget {
+    timer: std.time.Timer
+    ms: u64 = 0
+    tool_ns: u64 = 0
+    bytes: u64 = 0
+    calls: u64 = 0
+    logs: u64 = 0
+    console: str = ""
+    clipped: bool = false
+}
+
+priv fn malformed() -> Problem {
+    Problem { code: "ptc_protocol_error", message: "Invalid or incomplete PsychoScript worker reply." }
+}
+
+priv fn timed_out() -> Problem {
+    Problem { code: "wall_clock_exceeded", message: "run_code timed out." }
+}
+
+// Independent host watchdog. Even if a worker fails to interrupt guest code,
+// startup, computation and protocol overhead together have at most 5 seconds.
+// Only time inside the native tool dispatcher extends that allowance.
+priv fn remaining_ns(budget: Budget) -> u64 needs { std.sys.Clock } fails { Problem } {
+    if std.tasks.scope_cancelled() { fail Problem { code: "cancelled", message: "run_code cancelled." } }
+    let elapsed = budget.timer.elapsed_ns()
+    let limit = std.num.min(budget.ms * 1_000_000, budget.tool_ns + 5_000_000_000)
+    if elapsed >= limit { fail timed_out() }
+    limit - elapsed
+}
+
+priv fn charge(mut budget: Budget, frame_bytes: u64) fails { Problem } {
+    if frame_bytes > FRAME_BYTES || frame_bytes > TOTAL_BYTES - budget.bytes {
+        fail Problem { code: "ptc_bridge_limit", message: "PsychoScript bridge byte limit exceeded." }
+    }
+    budget.bytes += frame_bytes
+}
+
+// Use nonblocking writes. A wedged adapter must not hold the agent in a
+// blocking write or accumulate unbounded pipe output while writing stdin.
+priv fn send(mut child: std.sys.IoChild, mut budget: Budget, line: [u8])
+    needs { std.sys.Clock } fails { Problem, std.sys.IoError } {
+    charge(mut budget, line.len())?
+    let at: u64 = 0
+    while at < line.len() {
+        let _ = remaining_ns(budget)?
+        let n = child.write_some(line[at..line.len()]) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+        }
+        if n == 0 { fail malformed() }
+        at += n
+    }
+}
+
+priv fn read_chunk(mut child: std.sys.IoChild, budget: Budget, mut bytes: std.bytes.Bytes) -> u64
+    needs { std.sys.Clock } fails { Problem, std.sys.IoError } {
+    loop {
+        let timeout = std.num.min(remaining_ns(budget)?, 50_000_000)
+        let n = child.read_stdout_within(mut bytes, timeout) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut { continue }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        break n
+    }
+}
+
+// One newline-terminated object per request. A second frame before the
+// acknowledgement is a protocol violation, even if both are valid JSON.
+priv fn receive(mut child: std.sys.IoChild, mut budget: Budget) -> std.json.Value
+    needs { std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let from = bytes.len()
+        let n = read_chunk(mut child, budget, mut bytes)?
+        if n == 0 { fail malformed() }
+        charge(mut budget, n)?
+        if bytes.len() > FRAME_BYTES {
+            fail Problem { code: "ptc_bridge_limit", message: "PsychoScript worker reply exceeds 1 MiB." }
+        }
+        let end = std.bytes.find_byte(bytes.view_of(), from, bytes.len(), '\n')
+        if end == bytes.len() { continue }
+        if end + 1 != bytes.len() { fail malformed() }
+        let frame = std.json.decode_value_bytes(bytes.view_of(), 4) ?? .Null
+        if !frame.is_object() { fail malformed() }
+        break frame
+    }
+}
+
+priv fn log_line(mut budget: Budget, frame: std.json.Value) -> str fails { Problem } {
+    if frame.len() != 2 || budget.clipped { fail malformed() }
+    let .Str(line) = mcode.j.get(frame, "line") else { fail malformed() }
+    budget.logs += 1
+    let left = CONSOLE_BYTES - budget.console.len()
+    if line.len() + 1 > left || budget.logs > 256 {
+        if budget.logs <= 256 { budget.console.push(line[0..line.floor_char_boundary(left)]) }
+        budget.clipped = true
+        return "false"
+    }
+    budget.console.push(line)
+    budget.console.push("\n")
+    "true"
+}
+
+priv fn render(budget: Budget, body: str, error_code: str) -> str {
+    let text = ""
+    if !budget.console.is_empty() || budget.clipped {
+        text.push("<ptc_console>\n")
+        text.push(budget.console)
+        if budget.clipped { text.push("\n[console output truncated]\n") }
+        text.push("</ptc_console>\n")
+    }
+    // Clip only the guest text. Reserve space for the host's closing tag
+    // even after a full console and a multibyte error message.
+    let tail = if error_code.is_empty() { "" } else { "</ptc_error>" }
+    if !error_code.is_empty() { text.push("<ptc_error code=\"$error_code\">") }
+    let room = OUTPUT_BYTES - text.len() - tail.len()
+    if body.len() <= room {
+        text.push(body)
+    } else {
+        let suffix = if error_code.is_empty() {
+            "\n[run_code output truncated to 64 KiB. Return a smaller value.]"
+        } else { "\n[error message truncated to fit 64 KiB.]" }
+        let end = body.floor_char_boundary(room - suffix.len())
+        text.push(body[0..end])
+        text.push(suffix)
+    }
+    text.push(tail)
+    text
+}
+
+priv fn final_value(frame: std.json.Value) -> str fails { Problem } {
+    let kind = mcode.j.text(frame, "kind")
+    if kind == "empty" && frame.len() == 1 { return "No return value." }
+    if kind == "limit" && frame.len() == 1 {
+        fail Problem { code: "ptc_bridge_limit", message: "PsychoScript bridge byte limit exceeded." }
+    }
+    if kind == "timeout" && frame.len() == 1 {
+        fail Problem { code: "compute_budget_exceeded", message: "run_code exceeded its JavaScript compute budget." }
+    }
+    if kind == "error" && frame.len() == 2 && mcode.j.get(frame, "message").is_str() {
+        fail Problem { code: "guest_error", message: mcode.j.text(frame, "message") }
+    }
+    if kind != "return" || frame.len() != 2 { fail malformed() }
+    let raw = mcode.j.text(frame, "json")
+    let _ = std.json.decode_value_bytes(raw, 100) catch { std.json.Bad { .. } => fail malformed() }
+    raw
+}
+
+priv fn run(mut state: mcode.tools.State, mut budget: Budget, adapter: Engine, root: str, permission: str, body: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let _ = remaining_ns(budget)?
+    let worker = pin(adapter, root)?
+    defer std.os.close_quiet(move worker)
+    let cmd = sandbox(worker)
+    cmd.timeout_ns = budget.ms * 1_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    defer child.abort()
+    send(mut child, mut budget, "$body\n")?
+    loop {
+        let frame = receive(mut child, mut budget)?
+        let kind = mcode.j.text(frame, "kind")
+        if kind == "console" {
+            let ack = log_line(mut budget, frame)?
+            send(mut child, mut budget, "$ack\n")?
+        } else if kind == "call" {
+            if budget.calls >= 128 { fail Problem { code: "ptc_bridge_limit", message: "Too many refused calls." } }
+            let reply = dispatch(mut state, mut budget, root, permission, frame)?.encode()
+            if reply.len() + 1 > FRAME_BYTES {
+                reply = refused(budget.calls, "PTC_RESULT_TOO_LARGE", "Child result exceeds 1 MiB. Narrow the request.").encode()
+            }
+            send(mut child, mut budget, "$reply\n")?
+        } else {
+            child.close_stdin()
+            let extra = std.bytes.Bytes.new()
+            if read_chunk(mut child, budget, mut extra)? != 0 { fail malformed() }
+            let exit = child.wait_within(remaining_ns(budget)?)?
+            let _ = remaining_ns(budget)?
+            let .Some(status) = exit else { fail timed_out() }
+            if !(status is .Code(0)) { fail malformed() }
+            break final_value(frame)?
+        }
+    }
+}

@@ -1,0 +1,142 @@
+namespace mcode.bridge
+
+priv fn ppt(action: str, fields: std.json.Value) -> std.json.Value {
+    let v = mcode.j.put(fields, "action", .Str(action.clone()))
+    mcode.j.put(v, "schema", .Str("minimax.ppt-preview.${action}.v1"))
+}
+
+priv fn invalid_ppt(request: std.json.Value) -> str {
+    validate_request(request) catch { Issue { message } => return message.clone() }
+    ""
+}
+
+test "PPT read-only actions require a versioned schema and forbid host identity" {
+    for action in ["capabilities", "list", "events", "status"] {
+        let v = ppt(action, mcode.j.obj())
+        assert invalid_ppt(v).is_empty()
+        assert invalid_ppt(mcode.j.put(v, "schema", .Str("other"))) == "Unsupported PPT preview schema"
+        assert invalid_ppt(mcode.j.put(v, "sessionId", .Str("fake"))) == "Unknown request field"
+    }
+    assert invalid_ppt(.Null) == "Expected an object"
+    assert invalid_ppt(ppt("unknown", mcode.j.obj())) == "Unknown preview action"
+    let duplicate = mcode.j.parse(r#"{"schema":"minimax.ppt-preview.status.v1","action":"list","action":"status"}"#)
+    assert invalid_ppt(duplicate) == "Duplicate JSON field"
+}
+
+test "PPT write identity, creation, revision and adoption requirements are distinct" {
+    for action in ["start", "publish", "progress", "complete", "cancel"] {
+        let v = ppt(action, mcode.j.obj())
+        assert invalid_ppt(v) == "Write requests require requestId"
+        if action != "start" {
+            let partial = mcode.j.put(v, "requestId", .Str("r"))
+            assert invalid_ppt(partial) == "artifactId and generationId are required"
+        }
+    }
+    for fields in [
+        r#"{"requestId":"r","artifactKey":"key","expectedPages":200,"aspectRatio":1.8}"#,
+        r#"{"requestId":"r","artifactId":"id","previousGenerationId":"old"}"#,
+        r#"{"requestId":"r","adoptArtifactId":"id","expectedGenerationId":"g","expectedRevision":0}"#,
+    ] { assert invalid_ppt(ppt("start", mcode.j.parse(fields))).is_empty() }
+    for fields in [
+        r#"{"requestId":"r","artifactKey":"key","artifactId":"id"}"#,
+        r#"{"requestId":"r","artifactId":"id"}"#,
+        r#"{"requestId":"r","adoptArtifactId":"id","expectedGenerationId":"g"}"#,
+        r#"{"requestId":"r","artifactKey":"key","aspectRatio":0.1}"#,
+        r#"{"requestId":"r","artifactKey":"key","expectedPages":201}"#,
+    ] { assert !invalid_ppt(ppt("start", mcode.j.parse(fields))).is_empty() }
+    let identity = mcode.j.parse(r#"{"requestId":"r","artifactId":"a","generationId":"g"}"#)
+    for action in ["progress", "cancel"] { assert invalid_ppt(ppt(action, identity)).is_empty() }
+    let v = ppt("complete", identity)
+    assert invalid_ppt(v) == "complete requires snapshotId and expectedRevision"
+    let complete = mcode.j.put(mcode.j.put(v, "snapshotId", .Str("snap")), "expectedRevision", mcode.j.n(2))
+    assert invalid_ppt(complete).is_empty()
+}
+
+test "PPT publication validates the bounded manifest and unique identities" {
+    let base = ppt("publish", mcode.j.parse(r#"{"requestId":"r","artifactId":"a","generationId":"g","pptx":"out.pptx","baseRevision":0}"#))
+    let page1 = mcode.j.parse(r#"{"pageId":"one","sourceSlide":1,"contentState":"draft"}"#)
+    let page2 = mcode.j.parse(r#"{"pageId":"two","sourceSlide":2,"contentState":"ready","title":""}"#)
+    assert invalid_ppt(mcode.j.put(base, "pages", mcode.j.arr([page1.clone(), page2.clone()]))).is_empty()
+    for bad in [mcode.j.put(page2, "pageId", .Str("one")), mcode.j.put(page2, "sourceSlide", mcode.j.n(1))] {
+        let request = mcode.j.put(base, "pages", mcode.j.arr([page1.clone(), bad.clone()]))
+        assert invalid_ppt(request) == "Duplicate page identity or source slide"
+    }
+    for bad in [mcode.j.put(page1, "sourceSlide", mcode.j.n(0)), mcode.j.put(page1, "contentState", .Str("unknown")),
+        mcode.j.put(page1, "title", .Null), mcode.j.put(page1, "owner", .Str("client"))] {
+        assert !invalid_ppt(mcode.j.put(base, "pages", mcode.j.arr([bad.clone()]))).is_empty()
+    }
+    let pages: Vec<std.json.Value> = []
+    for i in 1..=201 {
+        pages.push(mcode.j.put(mcode.j.put(page1, "pageId", .Str("$i")), "sourceSlide", mcode.j.n(i)))
+        if i == 200 { assert invalid_ppt(mcode.j.put(base, "pages", mcode.j.arr(pages))).is_empty() }
+    }
+    assert invalid_ppt(mcode.j.put(base, "pages", mcode.j.arr(pages))) == "Expected a bounded complete page manifest"
+}
+
+test "PPT numeric and UTF-16 limits are independent of input spelling" {
+    for input in ["1", "1.0", "1e0"] { assert integer(mcode.j.parse(input)) == 1 }
+    for input in ["-1", "0.5", "9007199254740992", "true", "null", "1e400"] {
+        assert integer(mcode.j.parse(input)) == std.u64.MAX
+    }
+    assert integer(mcode.j.parse("9007199254740991")) == 9007199254740991
+    assert bounded(.Str("a🦊"), 3, false)
+    assert !bounded(.Str("a🦊"), 2, false)
+    assert !bounded(.Str("　 "), 5, false)
+    assert !bounded(.Str("  \n"), 10, false)
+}
+
+test "DesktopService validates the v2 window and canonical wire payload before dispatch" {
+    let base = mcode.j.parse(r#"{"type":"request","id":"r","method":"GET","url":"/mavis/health","headers":{}}"#)
+    let valid: Vec<u64> = [1, 16, 256]
+    for size in valid { assert frame_error(mcode.j.put(base, "streamWindow", mcode.j.n(size))).is_empty() }
+    let invalid_sizes: Vec<u64> = [0, 257]
+    for size in invalid_sizes { assert frame_error(mcode.j.put(base, "streamWindow", mcode.j.n(size))) == REQUEST_ERROR }
+    for invalid in ["YQ", "YQ== ", "YR==", "a?", "====", "_w=="] {
+        let raw = mcode.j.fields([("encoding", .Str("base64")), ("data", .Str(invalid.clone()))])
+        assert frame_error(mcode.j.put(base, "body", raw)) == BASE64_ERROR
+    }
+    let encoded = mcode.j.parse(r#"{"encoding":"base64","data":"YQ=="}"#)
+    let request = mcode.j.put(base, "body", encoded)
+    assert frame_error(request).is_empty()
+    assert request_error(request, "GET") == "Request with GET/HEAD method cannot have body."
+    assert frame_error(mcode.j.put(base, "headers", mcode.j.parse(r#"{"test":42}"#))) == REQUEST_ERROR
+}
+
+test "DesktopService routes match decoded local paths but never resolve files or external addresses" {
+    for url in ["/mavis/api/version", "/archon/api/v1/version", "http://local-runtime.transport/mavis/api/%76ersion"] {
+        let .Some(t) = target(url) else { assert false; return }
+        assert t.path == "/mavis/api/version"
+    }
+    for path in ["/health", "file:///mavis/health", "/mavis/%2e%2e/etc", "/mavis/bad%00name", "/mavis/%ZZ"] {
+        assert target(path).is_none()
+    }
+}
+
+test "Session cursor pages break ties without duplicating rows and group branches" {
+    let rows: Vec<std.json.Value> = []
+    for id in ["c", "a", "b"] {
+        rows.push(mcode.j.fields([("id", .Str(id.clone())), ("createdAt", mcode.j.n(3)), ("updatedAt", mcode.j.n(4))]))
+    }
+    rows.push(mcode.j.put(mcode.j.put(rows[1], "id", .Str("fork")), "parentId", .Str("a")))
+    rows.sort_by { a, b => recency(a, b) }
+    let first = page(rows, Target { path: "", query: "limit=1" }, "mavis", true, false)
+    assert first.sessions.len() == 1 && first.more && !first.next.is_empty()
+    assert mcode.j.text(mcode.j.get(first.sessions[0], "session"), "session_id") == "a"
+    assert mcode.j.get(first.sessions[0], "child_sessions").len() == 1
+    let second = page(rows, Target { path: "", query: "limit=2&cursor=${first.next}" }, "mavis", true, false)
+    assert second.sessions.len() == 2 && !second.more
+    assert mcode.j.text(mcode.j.get(second.sessions[0], "session"), "session_id") == "b"
+    assert mcode.j.text(mcode.j.get(second.sessions[1], "session"), "session_id") == "c"
+}
+
+test "Session model keys split only the first slash and final variant suffix" {
+    let saved = model_reference("custom_provider:demo/team/v1#part#thinking")
+    assert saved.provider == "custom_provider:demo"
+    assert saved.model == "team/v1#part"
+    assert saved.variant == "thinking"
+    let plain = model_reference("minimax/MiniMax-M3")
+    assert plain.provider == "minimax" && plain.model == "MiniMax-M3" && plain.variant.is_empty()
+    for raw in ["", "host", "/model", "host/", "host/model#", "host/#variant", "host/model\n"] {
+        assert model_reference(raw).provider.is_empty()
+    }
+}

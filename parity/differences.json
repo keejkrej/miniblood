@@ -1,0 +1,661 @@
+{
+  "version": {
+    "category": "identity",
+    "reason": "The native executable identifies the Blood port and release.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stdout"
+        ],
+        "from": "0.9.4\n",
+        "to": "0.9.4-blood.1\n"
+      }
+    ]
+  },
+  "help.root": {
+    "category": "capability_gap",
+    "reason": "Root help lacks managed login and logout, self-update and --computer-use. It adds the session import command and native execution controls.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stdout",
+          "commands"
+        ],
+        "from": [
+          "acp",
+          "app",
+          "app-server",
+          "exec",
+          "init",
+          "login",
+          "logout",
+          "mcp",
+          "plugin",
+          "ppt",
+          "provider",
+          "update"
+        ],
+        "to": [
+          "acp",
+          "app",
+          "app-server",
+          "exec",
+          "init",
+          "mcp",
+          "plugin",
+          "ppt",
+          "provider",
+          "session"
+        ]
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          "options"
+        ],
+        "from": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--bunny",
+          "--computer-use",
+          "--continue",
+          "--help",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--profile",
+          "--ptc",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--tui-mode",
+          "--version"
+        ],
+        "to": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--bunny",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--effort",
+          "--file",
+          "--help",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--permission",
+          "--plan",
+          "--plugin",
+          "--profile",
+          "--ptc",
+          "--sandbox",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--tui-mode",
+          "--version"
+        ]
+      }
+    ]
+  },
+  "help.exec": {
+    "category": "native_extension",
+    "reason": "Exec help advertises -c for --continue and the native --plan, --plugin and --sandbox controls.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stdout",
+          "aliases"
+        ],
+        "from": [
+          "-h",
+          "-o"
+        ],
+        "to": [
+          "-c",
+          "-h",
+          "-o"
+        ]
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          "options"
+        ],
+        "from": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--diagnostics-dir",
+          "--effort",
+          "--file",
+          "--help",
+          "--input",
+          "--input-format",
+          "--max-steps",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--output-format",
+          "--output-last-message",
+          "--output-schema",
+          "--permission",
+          "--profile",
+          "--prompt-mode",
+          "--ptc",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--timeout"
+        ],
+        "to": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--diagnostics-dir",
+          "--effort",
+          "--file",
+          "--help",
+          "--input",
+          "--input-format",
+          "--max-steps",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--output-format",
+          "--output-last-message",
+          "--output-schema",
+          "--permission",
+          "--plan",
+          "--plugin",
+          "--profile",
+          "--prompt-mode",
+          "--ptc",
+          "--sandbox",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--timeout"
+        ]
+      }
+    ]
+  },
+  "invalid.unknown-option": {
+    "category": "native_extension",
+    "reason": "Exec help advertises -c for --continue and the native --plan, --plugin and --sandbox controls. The diagnostic and exit code must match upstream.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stderr",
+          "help",
+          "aliases"
+        ],
+        "from": [
+          "-h",
+          "-o"
+        ],
+        "to": [
+          "-c",
+          "-h",
+          "-o"
+        ]
+      },
+      {
+        "path": [
+          0,
+          "stderr",
+          "help",
+          "options"
+        ],
+        "from": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--diagnostics-dir",
+          "--effort",
+          "--file",
+          "--help",
+          "--input",
+          "--input-format",
+          "--max-steps",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--output-format",
+          "--output-last-message",
+          "--output-schema",
+          "--permission",
+          "--profile",
+          "--prompt-mode",
+          "--ptc",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--timeout"
+        ],
+        "to": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--diagnostics-dir",
+          "--effort",
+          "--file",
+          "--help",
+          "--input",
+          "--input-format",
+          "--max-steps",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--output-format",
+          "--output-last-message",
+          "--output-schema",
+          "--permission",
+          "--plan",
+          "--plugin",
+          "--profile",
+          "--prompt-mode",
+          "--ptc",
+          "--sandbox",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--timeout"
+        ]
+      }
+    ]
+  },
+  "invalid.mode": {
+    "category": "native_extension",
+    "reason": "Exec help advertises -c for --continue and the native --plan, --plugin and --sandbox controls. The diagnostic and exit code must match upstream.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stderr",
+          "help",
+          "aliases"
+        ],
+        "from": [
+          "-h",
+          "-o"
+        ],
+        "to": [
+          "-c",
+          "-h",
+          "-o"
+        ]
+      },
+      {
+        "path": [
+          0,
+          "stderr",
+          "help",
+          "options"
+        ],
+        "from": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--diagnostics-dir",
+          "--effort",
+          "--file",
+          "--help",
+          "--input",
+          "--input-format",
+          "--max-steps",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--output-format",
+          "--output-last-message",
+          "--output-schema",
+          "--permission",
+          "--profile",
+          "--prompt-mode",
+          "--ptc",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--timeout"
+        ],
+        "to": [
+          "--advisor",
+          "--append-system-prompt",
+          "--append-system-prompt-file",
+          "--config",
+          "--continue",
+          "--cwd",
+          "--diagnostics-dir",
+          "--effort",
+          "--file",
+          "--help",
+          "--input",
+          "--input-format",
+          "--max-steps",
+          "--mode",
+          "--model",
+          "--no-ptc",
+          "--output-format",
+          "--output-last-message",
+          "--output-schema",
+          "--permission",
+          "--plan",
+          "--plugin",
+          "--profile",
+          "--prompt-mode",
+          "--ptc",
+          "--sandbox",
+          "--session",
+          "--system-prompt",
+          "--system-prompt-file",
+          "--timeout"
+        ]
+      }
+    ]
+  },
+  "session.no-latest": {
+    "category": "policy_change",
+    "reason": "With no previous session, the CLI explains how to start a new one. Waiting for network recovery cannot create local history.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stderr"
+        ],
+        "from": "mcode exec failed: The run failed: No active Session exists for workspace <scratch>/workspace.. Retry after the connection recovers.\n",
+        "to": "mcode exec failed: The run failed: No active Session exists for workspace <scratch>/workspace. Omit --continue to start a new one.\n"
+      }
+    ]
+  },
+  "session.unknown": {
+    "category": "policy_change",
+    "reason": "For an unknown session, the CLI points to the session ID, working directory and profile that determine the local lookup.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stderr"
+        ],
+        "from": "mcode exec failed: The run failed: Session not found: missing. Retry after the connection recovers.\n",
+        "to": "mcode exec failed: The run failed: Session not found: missing. Check --session, --cwd and --profile.\n"
+      }
+    ]
+  },
+  "exec.json": {
+    "category": "capability_gap",
+    "reason": "The default noninteractive policy withholds shell and external tools. Job controls and skills require setup absent from this fixture. The port also exposes ls.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "calls",
+          0,
+          "catalog"
+        ],
+        "from": [
+          "bash",
+          "edit",
+          "glob",
+          "grep",
+          "mcp_invoke",
+          "read",
+          "skill",
+          "task",
+          "task_append",
+          "task_output",
+          "task_query",
+          "task_stop",
+          "todowrite",
+          "tool_search",
+          "web_fetch",
+          "web_search",
+          "write"
+        ],
+        "to": [
+          "edit",
+          "glob",
+          "grep",
+          "ls",
+          "read",
+          "task",
+          "task_append",
+          "todowrite",
+          "write"
+        ]
+      }
+    ]
+  },
+  "exec.standard": {
+    "category": "capability_gap",
+    "reason": "The default noninteractive policy withholds shell and external tools. Job controls and skills require setup absent from this fixture. The port also exposes ls.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "calls",
+          0,
+          "offered"
+        ],
+        "from": [
+          "bash",
+          "edit",
+          "glob",
+          "grep",
+          "mcp_invoke",
+          "read",
+          "skill",
+          "task",
+          "task_append",
+          "task_output",
+          "task_query",
+          "task_stop",
+          "todowrite",
+          "tool_search",
+          "web_fetch",
+          "web_search",
+          "write"
+        ],
+        "to": [
+          "edit",
+          "glob",
+          "grep",
+          "ls",
+          "read",
+          "task",
+          "task_append",
+          "todowrite",
+          "write"
+        ]
+      }
+    ]
+  },
+  "exec.unauthorized": {
+    "category": "policy_change",
+    "reason": "The port withholds the upstream error body, identifies the provider and HTTP status, and treats rejected credentials as a nonretryable authentication failure.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "stderr"
+        ],
+        "from": "mcode exec failed: The run failed: BYOK provider custom_provider:fixture upstream error: 401 Fixture rejection. Retry after the connection recovers.\n",
+        "to": "mcode exec failed: Provider \"custom_provider:fixture\" returned HTTP 401. The provider rejected the API credentials.\n"
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          "error",
+          "code"
+        ],
+        "from": {
+          "$absent": true
+        },
+        "to": "authentication"
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          "error",
+          "message"
+        ],
+        "from": "BYOK provider custom_provider:fixture upstream error: 401 Fixture rejection",
+        "to": "Provider \"custom_provider:fixture\" returned HTTP 401. The provider rejected the API credentials."
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          "error",
+          "retryable"
+        ],
+        "from": true,
+        "to": false
+      }
+    ]
+  },
+  "tool.limit": {
+    "category": "policy_change",
+    "reason": "The port stops before the second billable request. Upstream discards its reply after emitting one delta. Only that request, delta, event numbering and corresponding usage differ.",
+    "changes": [
+      {
+        "path": [
+          0,
+          "calls",
+          1
+        ],
+        "from": {
+          "route": "POST /v1/chat/completions",
+          "auth": "fixture-bearer",
+          "model": "fixture-model",
+          "stream": true,
+          "store": false,
+          "stream_options": {
+            "include_usage": true
+          },
+          "messages": [
+            {
+              "role": "user",
+              "text": "Read the file"
+            },
+            {
+              "role": "assistant",
+              "text": "",
+              "toolCalls": [
+                {
+                  "id": "call_read",
+                  "type": "function",
+                  "name": "read",
+                  "arguments": {
+                    "path": "<scratch>/workspace/demo.txt"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "tool",
+              "text": "     1→LOCAL_READ_MARKER\n",
+              "toolCallId": "call_read"
+            }
+          ],
+          "context": [],
+          "maxTokens": 2048,
+          "offered": true,
+          "required": [
+            "path"
+          ]
+        },
+        "remove": true
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          9
+        ],
+        "from": {
+          "schemaVersion": 1,
+          "sequence": 10,
+          "timestampMs": "<timestamp>",
+          "runId": "<runId-1>",
+          "sessionId": "<sessionId-1>",
+          "turnId": "<turnId-1>",
+          "type": "item.started",
+          "item": {
+            "id": "<item-1>",
+            "type": "agent_message",
+            "contentDelta": "Parity reply ✓"
+          }
+        },
+        "remove": true
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          9,
+          "sequence"
+        ],
+        "from": 11,
+        "to": 10
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          10,
+          "sequence"
+        ],
+        "from": 12,
+        "to": 11
+      },
+      {
+        "path": [
+          0,
+          "stdout",
+          10,
+          "result",
+          "usage"
+        ],
+        "from": {
+          "inputTokens": 16,
+          "outputTokens": 8,
+          "cacheReadTokens": 6,
+          "totalTokens": 30
+        },
+        "to": {
+          "inputTokens": 8,
+          "outputTokens": 4,
+          "cacheReadTokens": 3,
+          "totalTokens": 15
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,422 @@
+namespace mcode.providers
+
+// History uses Chat Completions messages. Only translate at the provider
+// boundary, so an existing session can switch models without losing tools.
+priv const CHAT: str = "openai-completions"
+priv const RESPONSES: str = "openai-responses"
+priv const MESSAGES: str = "anthropic-messages"
+priv const GEMINI: str = "google-generative-ai"
+
+priv struct InvalidRequest { why: str }
+
+priv fn raw_text(content: std.json.Value) -> str {
+    if content is .Str(text) { return text.clone() }
+    let text = ""
+    for part in mcode.j.list(content) { text.push(mcode.j.text(part, "text")) }
+    text
+}
+
+priv fn system_prompt(history: Vec<std.json.Value>) -> str {
+    let prompts: Vec<str> = []
+    for msg in history {
+        let role = mcode.j.text(msg, "role")
+        if role == "system" || role == "developer" { prompts.push(raw_text(mcode.j.get(msg, "content"))) }
+    }
+    std.text.join(prompts, "\n\n")
+}
+
+priv fn image_or_file(part: std.json.Value, api: str) -> std.json.Value fails { InvalidRequest } {
+    let kind = mcode.j.text(part, "type")
+    let info = mcode.j.get(part, kind)
+    let url = mcode.j.text(info, "url")
+    if kind == "file" { url = mcode.j.text(info, "file_data") }
+    if kind == "input_audio" {
+        let format = mcode.j.text(info, "format")
+        url = "data:audio/$format;base64,${mcode.j.text(info, "data")}"
+    }
+    if api == RESPONSES {
+        if kind == "image_url" {
+            return mcode.j.fields([("type", .Str("input_image")), ("image_url", .Str(url)), ("detail", .Str("auto"))])
+        }
+        if kind == "file" {
+            return mcode.j.fields([("type", .Str("input_file")), ("filename", mcode.j.get(info, "filename")), ("file_data", .Str(url))])
+        }
+        fail InvalidRequest { why: "Responses input requires an image or a file." }
+    }
+    let .Ok(split) = try url.find(";base64,") else {
+        if api == MESSAGES && kind == "image_url" && url.starts_with("https://") {
+            let source = mcode.j.fields([("type", .Str("url")), ("url", .Str(url))])
+            return mcode.j.fields([("type", .Str("image")), ("source", source)])
+        }
+        fail InvalidRequest { why: "The selected provider requires a base64 data URL for media." }
+    }
+    if split <= 5 || !url.starts_with("data:") || split + 8 == url.len() {
+        fail InvalidRequest { why: "Malformed attachment data URL." }
+    }
+    let mime = url[5..split].clone()
+    let data = url[split + 8..url.len()].clone()
+    if api == GEMINI {
+        let inline = mcode.j.fields([("mimeType", .Str(mime)), ("data", .Str(data))])
+        return mcode.j.fields([("inlineData", inline)])
+    }
+    let block = if mime.starts_with("image/") { "image" } else if mime == "application/pdf" { "document" } else if mime.starts_with("video/") { "video" } else {
+        fail InvalidRequest { why: "The Messages API requires an image, PDF or supported video attachment." }
+    }
+    let source = mcode.j.fields([("type", .Str("base64")), ("media_type", .Str(mime)), ("data", .Str(data))])
+    mcode.j.fields([("type", .Str(block)), ("source", source)])
+}
+
+priv fn content_parts(value: std.json.Value, api: str, assistant: bool) -> Vec<std.json.Value> fails { InvalidRequest } {
+    let result: Vec<std.json.Value> = []
+    let parts = mcode.j.list(value)
+    if value.is_str() && !mcode.j.strval(value).is_empty() {
+        parts.push(mcode.j.fields([("type", .Str("text")), ("text", value.clone())]))
+    }
+    for part in parts {
+        let kind = mcode.j.text(part, "type")
+        if kind == "text" || kind == "input_text" || kind == "output_text" {
+            let text = mcode.j.get(part, "text")
+            if api == GEMINI { result.push(mcode.j.fields([("text", text)])) }
+            else {
+                let wire = if api == MESSAGES { "text" } else if assistant { "output_text" } else { "input_text" }
+                result.push(mcode.j.fields([("type", .Str(wire)), ("text", text)]))
+            }
+        } else {
+            result.push(image_or_file(part, api)?)
+        }
+    }
+    result
+}
+
+priv fn tool_input(f: std.json.Value) -> std.json.Value {
+    let args = mcode.j.get(f, "arguments")
+    if args.is_object() { return args }
+    let parsed = mcode.j.parse(mcode.j.strval(args))
+    if parsed.is_object() { parsed } else { mcode.j.obj() }
+}
+
+priv fn tool_declarations(api: str, tools: Vec<std.json.Value>, strict: bool) -> std.json.Value {
+    if api == CHAT && !strict { return mcode.j.arr(tools) }
+    let catalog: Vec<std.json.Value> = []
+    for tool in tools {
+        let f = mcode.j.get(tool, "function")
+        if api == CHAT {
+            let function = if f.get_view("strict").is_none() { mcode.j.put(f, "strict", .Bool(false)) } else { f }
+            catalog.push(mcode.j.put(tool, "function", function))
+            continue
+        }
+        let decl = std.json.object()
+        if api == RESPONSES {
+            decl.push("type", .Str("function"))
+            // Coding tools have optional parameters. Avoid strict schema
+            // conversion making all of them mandatory on the Responses API.
+            decl.push("strict", .Bool(false))
+        }
+        decl.push("name", mcode.j.get(f, "name"))
+        decl.push("description", mcode.j.get(f, "description"))
+        let key = if api == MESSAGES { "input_schema" } else if api == GEMINI { "parametersJsonSchema" } else { "parameters" }
+        decl.push(key, mcode.j.get(f, "parameters"))
+        catalog.push(decl.finish())
+    }
+    if api == GEMINI {
+        return mcode.j.arr([mcode.j.fields([("functionDeclarations", mcode.j.arr(catalog))])])
+    }
+    mcode.j.arr(catalog)
+}
+
+// Encrypted reasoning and thought signatures are scoped to one endpoint,
+// provider and model. Keep the configured URL and all credentials out of
+// the transcript, even if an endpoint embeds a private path.
+priv fn replay_id(config: std.json.Value) -> std.json.Value {
+    let provider = mcode.j.text(config, "providerId")
+    if provider.is_empty() { provider = mcode.j.text(config, "provider") }
+    let endpoint_hash = std.enc.hex_32(std.hash.blake3(mcode.j.text(config, "baseURL")))
+    mcode.j.fields([
+        ("api", mcode.j.get(config, "api")), ("providerId", .Str(provider)),
+        ("model", mcode.j.get(config, "model")), ("endpointHash", .Str(endpoint_hash))
+    ])
+}
+
+priv fn same_provider(msg: std.json.Value, identity: std.json.Value) -> bool {
+    identity.is_object() && mcode.j.get(mcode.j.get(msg, "provider_data"), "identity") == identity
+}
+
+priv fn replay_data(msg: std.json.Value, identity: std.json.Value) -> Vec<std.json.Value> {
+    if !same_provider(msg, identity) { return [] }
+    mcode.j.list(mcode.j.get(mcode.j.get(msg, "provider_data"), "blocks"))
+}
+
+priv fn chat_history(history: Vec<std.json.Value>, compat: std.json.Value, identity: std.json.Value) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    let names: Map<str, str> = Map.new()
+    let named_tools = mcode.j.flag(compat, "requiresToolResultName")
+    for msg in history {
+        let out = std.json.object()
+        let role = mcode.j.text(msg, "role")
+        out.push("role", .Str(role.clone()))
+        for key in ["content", "tool_call_id", "tool_calls"] {
+            if msg.get_view(key) is .Some(v) { out.push(key, v) }
+        }
+        let replay = same_provider(msg, identity)
+        if replay {
+            for key in ["reasoning_content", "reasoning_details"] {
+                if msg.get_view(key) is .Some(v) { out.push(key, v) }
+            }
+        }
+        if named_tools && role == "assistant" {
+            for call in mcode.j.list(mcode.j.get(msg, "tool_calls")) {
+                names.insert(mcode.j.text(call, "id"), mcode.j.text(mcode.j.get(call, "function"), "name"))
+            }
+        }
+        if named_tools && role == "tool" {
+            let name = names.get(mcode.j.text(msg, "tool_call_id")) ?? mcode.j.text(msg, "name")
+            if !name.is_empty() { out.push("name", .Str(name)) }
+        } else if role != "tool" && msg.get_view("name") is .Some(name) { out.push("name", name) }
+        if role == "assistant" && mcode.j.flag(compat, "requiresReasoningContentOnAssistantMessages")
+            && (!replay || msg.get_view("reasoning_content").is_none()) { out.push("reasoning_content", .Str("")) }
+        result.push(out.finish())
+    }
+    mcode.j.arr(result)
+}
+
+priv fn responses_history(history: Vec<std.json.Value>, identity: std.json.Value) -> std.json.Value fails { InvalidRequest } {
+    let result: Vec<std.json.Value> = []
+    for msg in history {
+        let role = mcode.j.text(msg, "role")
+        if role == "system" || role == "developer" { continue }
+        let content = mcode.j.get(msg, "content")
+        if role == "tool" {
+            result.push(mcode.j.fields([
+                ("type", .Str("function_call_output")),
+                ("call_id", mcode.j.get(msg, "tool_call_id")),
+                ("output", content)
+            ]))
+            continue
+        }
+        for item in replay_data(msg, identity) { result.push(item.clone()) }
+        if content.is_array() {
+            let parts = content_parts(content, RESPONSES, role == "assistant")?
+            result.push(mcode.j.fields([("role", .Str(role)), ("content", mcode.j.arr(parts))]))
+        } else if !mcode.j.strval(content).is_empty() {
+            result.push(mcode.j.fields([("role", .Str(role)), ("content", content)]))
+        }
+        for call in mcode.j.list(mcode.j.get(msg, "tool_calls")) {
+            let f = mcode.j.get(call, "function")
+            result.push(mcode.j.fields([
+                ("type", .Str("function_call")), ("call_id", mcode.j.get(call, "id")),
+                ("name", mcode.j.get(f, "name")), ("arguments", mcode.j.get(f, "arguments"))
+            ]))
+        }
+    }
+    mcode.j.arr(result)
+}
+
+priv fn tool_result(api: str, msg: std.json.Value, names: Map<str, str>) -> std.json.Value {
+    let id = mcode.j.text(msg, "tool_call_id")
+    let content = mcode.j.get(msg, "content")
+    if api == MESSAGES {
+        return mcode.j.fields([
+            ("type", .Str("tool_result")), ("tool_use_id", .Str(id)), ("content", content),
+            ("is_error", .Bool(mcode.j.flag(msg, "is_error")))
+        ])
+    }
+    let name = names.get(id) ?? mcode.j.text(msg, "name")
+    let key = if mcode.j.flag(msg, "is_error") { "error" } else { "output" }
+    let response = std.json.object()
+    response.push("name", .Str(name))
+    if !id.starts_with("gcall_") { response.push("id", .Str(id)) }
+    response.push("response", mcode.j.fields([(key, content)]))
+    mcode.j.fields([("functionResponse", response.finish())])
+}
+
+priv fn call_part(api: str, call: std.json.Value, signed: std.json.Value) -> std.json.Value {
+    let id = mcode.j.text(call, "id")
+    let f = mcode.j.get(call, "function")
+    let args = tool_input(f)
+    if api == MESSAGES {
+        return mcode.j.fields([
+            ("type", .Str("tool_use")), ("id", .Str(id)),
+            ("name", mcode.j.get(f, "name")), ("input", args)
+        ])
+    }
+    let function = std.json.object()
+    function.push("name", mcode.j.get(f, "name"))
+    function.push("args", args)
+    if !id.starts_with("gcall_") { function.push("id", .Str(id)) }
+    let block = std.json.object()
+    block.push("functionCall", function.finish())
+    if signed.is_str() { block.push("thoughtSignature", signed) }
+    block.finish()
+}
+
+// Both block-based protocols expect one user message containing all results
+// from a single set of parallel tool calls.
+priv fn block_history(api: str, history: Vec<std.json.Value>, identity: std.json.Value) -> std.json.Value fails { InvalidRequest } {
+    let result: Vec<std.json.Value> = []
+    let names: Map<str, str> = Map.new()
+    let key = if api == GEMINI { "parts" } else { "content" }
+    let i: u64 = 0
+    while i < history.len() {
+        let msg = history[i].clone()
+        let role = mcode.j.text(msg, "role")
+        i += 1
+        if role == "system" || role == "developer" { continue }
+        if role == "tool" {
+            let results: Vec<std.json.Value> = [tool_result(api, msg, names)]
+            while i < history.len() && mcode.j.text(history[i], "role") == "tool" {
+                results.push(tool_result(api, history[i], names))
+                i += 1
+            }
+            result.push(mcode.j.fields([("role", .Str("user")), (key.clone(), mcode.j.arr(results))]))
+            continue
+        }
+        let assistant = role == "assistant"
+        let wire_role = if assistant && api == GEMINI { "model" } else { role }
+        let data = replay_data(msg, identity)
+        let blocks: Vec<std.json.Value> = []
+        if api == MESSAGES {
+            for block in data { blocks.push(block.clone()) }
+        }
+        for part in content_parts(mcode.j.get(msg, "content"), api, assistant)? { blocks.push(part.clone()) }
+        let calls = mcode.j.list(mcode.j.get(msg, "tool_calls"))
+        for j in 0..calls.len() {
+            let call = calls[j].clone()
+            names.insert(mcode.j.text(call, "id"), mcode.j.text(mcode.j.get(call, "function"), "name"))
+            blocks.push(call_part(api, call, data.get(j) ?? .Null))
+        }
+        if !blocks.is_empty() {
+            result.push(mcode.j.fields([("role", .Str(wire_role)), (key.clone(), mcode.j.arr(blocks))]))
+        }
+    }
+    mcode.j.arr(result)
+}
+
+priv fn effort_level(config: std.json.Value) -> str {
+    let level = std.text.ascii_lower_str(mcode.j.text(config, "effort"))
+    if level.is_empty() { level = std.text.ascii_lower_str(mcode.j.text(config, "variant")) }
+    match level {
+        "none" | "none-thinking" | "off" | "disabled" => "none"
+        "on" | "thinking" => "on"
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => level
+        _ => ""
+    }
+}
+
+priv fn openai_options(mut body: std.json.ObjectBuilder, api: str, model: str, effort: str, schema: std.json.Value) {
+    if !effort.is_empty() {
+        let m3 = (std.text.ascii_lower_str(model) == "minimax-m3")
+        let level = if effort == "on" { if m3 { "minimal" } else { "medium" } } else { effort.clone() }
+        if api == RESPONSES {
+            body.push("reasoning", mcode.j.fields([("effort", .Str(level))]))
+        } else if m3 {
+            let mode = if effort == "none" { "disabled" } else { "adaptive" }
+            body.push("thinking", mcode.j.fields([("type", .Str(mode))]))
+        } else {
+            body.push("reasoning_effort", .Str(level))
+        }
+    }
+    if schema.is_object() {
+        let spec = mcode.j.fields([("name", .Str("mcode_output")), ("strict", .Bool(true)), ("schema", schema.clone())])
+        if api == RESPONSES {
+            body.push("text", mcode.j.fields([("format", mcode.j.put(spec, "type", .Str("json_schema")))]))
+        } else {
+            body.push("response_format", mcode.j.fields([("type", .Str("json_schema")), ("json_schema", spec)]))
+        }
+    }
+}
+
+priv fn messages_options(mut body: std.json.ObjectBuilder, model: str, effort: str, schema: std.json.Value) {
+    let output = std.json.object()
+    if !effort.is_empty() {
+        let mode = if effort == "none" { "disabled" } else { "adaptive" }
+        body.push("thinking", mcode.j.fields([("type", .Str(mode))]))
+        if effort != "none" && effort != "on" && !(std.text.ascii_lower_str(model) == "minimax-m3") {
+            output.push("effort", .Str(effort.clone()))
+        }
+    }
+    if schema.is_object() {
+        output.push("format", mcode.j.fields([("type", .Str("json_schema")), ("schema", schema.clone())]))
+    }
+    if output.keys.len() != 0 { body.push("output_config", output.finish()) }
+}
+
+priv fn gemini_options(config: std.json.Value, effort: str, schema: std.json.Value) -> std.json.Value {
+    let gen = std.json.object()
+    let tokens = mcode.j.num(config, "maxTokens")
+    if tokens > 0 { gen.push("maxOutputTokens", mcode.j.n(tokens)) }
+    let temperature = mcode.j.get(config, "temperature")
+    if temperature.is_number() { gen.push("temperature", temperature) }
+    if schema.is_object() {
+        gen.push("responseMimeType", .Str("application/json"))
+        gen.push("responseJsonSchema", schema)
+    }
+    if !effort.is_empty() && effort != "on" {
+        if mcode.j.text(config, "model").contains("gemini-3") {
+            let level = if effort == "none" { "MINIMAL" } else { std.text.ascii_upper_str(effort) }
+            gen.push("thinkingConfig", mcode.j.fields([("thinkingLevel", .Str(level))]))
+        } else {
+            let budget: u64 = match effort { "none" => 0, "low" | "minimal" => 1024, "medium" => 4096, _ => 8192 }
+            gen.push("thinkingConfig", mcode.j.fields([("thinkingBudget", mcode.j.n(budget))]))
+        }
+    }
+    gen.finish()
+}
+
+priv fn request_body(config: std.json.Value, history: Vec<std.json.Value>, tools: Vec<std.json.Value>, streaming: bool) -> str fails { InvalidRequest } {
+    let api = mcode.j.text(config, "api")
+    let model = mcode.j.text(config, "model")
+    let effort = effort_level(config)
+    let schema = mcode.j.get(config, "outputSchema")
+    let body = std.json.object()
+    let compat = mcode.j.get(config, "compat")
+    let strict = mcode.j.get(compat, "supportsStrictMode").as_bool() ?? true
+    if !tools.is_empty() { body.push("tools", tool_declarations(api, tools, strict)) }
+    if api != GEMINI {
+        body.push("model", .Str(model.clone()))
+        body.push("stream", .Bool(streaming))
+        let temperature = mcode.j.get(config, "temperature")
+        if temperature.is_number() { body.push("temperature", temperature) }
+        let max_tokens = mcode.j.num(config, "maxTokens")
+        if max_tokens > 0 || api == MESSAGES {
+            let key = if api == RESPONSES { "max_output_tokens" }
+                else if api == CHAT && streaming && mcode.j.text(compat, "maxTokensField") != "max_tokens" { "max_completion_tokens" }
+                else { "max_tokens" }
+            body.push(key, mcode.j.n(if max_tokens > 0 { max_tokens } else { 8192 }))
+        }
+    }
+    let system = system_prompt(history)
+    let identity = replay_id(config)
+    match api {
+        "anthropic-messages" => {
+            if !system.is_empty() { body.push("system", .Str(system)) }
+            body.push("messages", block_history(api, history, identity)?)
+            messages_options(mut body, model, effort, schema)
+        }
+        "google-generative-ai" => {
+            if !system.is_empty() {
+                let parts = mcode.j.arr([mcode.j.fields([("text", .Str(system))])])
+                body.push("systemInstruction", mcode.j.fields([("parts", parts)]))
+            }
+            body.push("contents", block_history(api, history, identity)?)
+            body.push("generationConfig", gemini_options(config, effort, schema))
+        }
+        "openai-responses" => {
+            if !system.is_empty() { body.push("instructions", .Str(system)) }
+            body.push("input", responses_history(history, identity)?)
+            body.push("store", .Bool(false))
+            body.push("include", mcode.j.arr([.Str("reasoning.encrypted_content")]))
+            openai_options(mut body, api, model, effort, schema)
+        }
+        "openai-completions" => {
+            body.push("messages", chat_history(history, compat, identity))
+            if streaming && (mcode.j.get(compat, "supportsUsageInStreaming").as_bool() ?? true) {
+                body.push("stream_options", mcode.j.fields([("include_usage", .Bool(true))]))
+            }
+            if streaming && (mcode.j.get(compat, "supportsStore").as_bool() ?? true) { body.push("store", .Bool(false)) }
+            let reasoning = mcode.j.get(compat, "supportsReasoningEffort").as_bool() ?? true
+            openai_options(mut body, api, model, if reasoning { effort } else { "" }, schema)
+        }
+        _ => fail InvalidRequest { why: "Unknown provider protocol." }
+    }
+    body.finish().encode()
+}

@@ -1,0 +1,78 @@
+namespace mcode.providers
+
+// A gateway may serve several protocols and non-chat workloads at the same
+// URL. Filter explicit incompatibilities without guessing from model names.
+priv fn text_model(model: std.json.Value) -> bool {
+    match std.text.ascii_lower_str(mcode.j.text(model, "type").trim()) {
+        "embedding" | "embeddings" | "rerank" | "reranker" | "moderation" | "decision" |
+        "image" | "images" | "video" | "videos" | "audio" | "speech" | "tts" |
+        "transcription" | "transcriptions" | "stt" | "asr" | "realtime" => return false,
+        _ => ()
+    }
+    let candidates = [
+        mcode.j.get(mcode.j.get(model, "modalities"), "output"),
+        mcode.j.get(mcode.j.get(model, "architecture"), "output_modalities"),
+        mcode.j.get(model, "output_modalities")
+    ]
+    for candidate in candidates {
+        let declared = false
+        for item in mcode.j.list(candidate) {
+            let raw = mcode.j.strval(item).trim()
+            if raw.is_empty() { continue }
+            declared = true
+            let kind = std.text.ascii_lower_str(raw.split(";")[0].trim())
+            if kind == "text" || kind.starts_with("text/") { return true }
+        }
+        if declared { return false }
+    }
+    true
+}
+
+priv fn protocol_entry(key: str, entry: std.json.Value) -> bool {
+    match key {
+        "chat-completions" | "openai-completions" | "completions" | "responses" |
+        "openai-responses" | "messages" | "anthropic-messages" | "generate-content" |
+        "google-generative-ai" | "interactions" | "systemone" | "embeddings" | "images" |
+        "videos" | "live" | "transcriptions" | "speech" | "rerank" | "moderations" => true,
+        _ => mcode.j.get(entry, "base_url").is_str() || mcode.j.get(entry, "baseUrl").is_str()
+            || mcode.j.get(entry, "sdk").is_object() || mcode.j.get(entry, "supported").is_bool()
+    }
+}
+
+priv fn supports_api(model: std.json.Value, api: str) -> bool {
+    let .Object { keys, values } = mcode.j.get(model, "api") else { return true }
+    let alias = match api {
+        "openai-completions" => "chat-completions",
+        "openai-responses" => "responses",
+        "anthropic-messages" => "messages",
+        "google-generative-ai" => "generate-content",
+        _ => ""
+    }
+    let declared = false
+    for i in 0..keys.len() {
+        let entry = values.get(i)
+        // api can also be arbitrary gateway metadata rather than a table.
+        if !entry.is_object() && !entry.is_bool() && !entry.is_null() { return true }
+        let key = std.text.ascii_lower_str(keys.get(i).trim())
+        if key == alias || key == api {
+            if entry == .Bool(true) || (entry.is_object() && mcode.j.get(entry, "supported") != .Bool(false)) {
+                return true
+            }
+        }
+        if protocol_entry(key, entry) { declared = true }
+    }
+    !declared
+}
+
+priv fn model_id(model: std.json.Value, api: str, native_gemini: bool) -> str {
+    if !model.is_object() { return "" }
+    if native_gemini {
+        let methods = mcode.j.get(model, "supportedGenerationMethods")
+        if methods.is_array() && !mcode.j.list(methods).contains(.Str("generateContent")) { return "" }
+        let name = mcode.j.text(model, "name")
+        return (name.strip_prefix("models/") ?? name).trim().clone()
+    }
+    let id = mcode.j.text(model, "id")
+    if id.trim().is_empty() || !text_model(model) || !supports_api(model, api) { return "" }
+    id
+}

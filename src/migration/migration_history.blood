@@ -1,0 +1,166 @@
+namespace mcode.migration
+
+// Validate the parsed tree before constructing an owned value. Dynamic JSON
+// lookup normally accepts duplicate keys, which would make IDs ambiguous.
+priv fn inspect(node: std.json.DocNode, mut remaining: u64) fails { Invalid } {
+    if remaining == 0 { fail invalid("Too many JSON values in one record.") }
+    remaining -= 1
+    if node.is_object() {
+        let seen: Set<str> = Set.new()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            if !seen.insert(field.key_str()) { fail invalid("Duplicate JSON key.") }
+            inspect(field.value, mut remaining)?
+        }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { inspect(item, mut remaining)? }
+    } else if node.is_number() && node.as_f64().is_none() {
+        fail invalid("Expected a finite number.")
+    }
+}
+
+priv fn identity(text: str) -> bool {
+    if text.is_empty() || text.len() > 512 { return false }
+    for c in text.chars() {
+        if c <= 32 || (c >= 127 && c <= 159) || std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn message_id(text: str) -> bool {
+    if !identity(text) { return false }
+    if text.starts_with("msg-") { return text.len() > 4 }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn only_keys(value: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    for i in 0..keys.len() { if !allowed.contains(keys.get(i)) { return false } }
+    true
+}
+
+// Metadata is recognized only to validate the envelope. Neither a model,
+// a prompt, a tool schema nor a pointer to a previous snapshot is followed.
+priv fn turn_config(value: std.json.Value) -> bool {
+    if !only_keys(value, ["system_prompt", "model", "tools"]) ||
+        !mcode.j.get(value, "system_prompt").is_str() || !mcode.j.get(value, "model").is_object() {
+        return false
+    }
+    if value.get_view("tools") is .Some(tools) {
+        if !tools.is_array() { return false }
+        for item in mcode.j.list(tools) {
+            if !only_keys(item, ["tool_name", "description", "schema"]) ||
+                !identity(mcode.j.text(item, "tool_name")) ||
+                !mcode.j.get(item, "description").is_str() || !mcode.j.get(item, "schema").is_object() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn artifact(value: std.json.Value) -> bool {
+    if !only_keys(value, ["schemaVersion", "generation", "producedBy", "parentSnapshot"]) ||
+        mcode.j.num(value, "schemaVersion") != 1 { return false }
+    let generation = mcode.j.num(value, "generation")
+    let prior = mcode.j.get(value, "parentSnapshot")
+    if generation == 0 || generation > 9_007_199_254_740_991 ||
+        !only_keys(prior, ["generation", "compactionId", "revision"]) ||
+        mcode.j.get(prior, "generation").as_u64() != .Some(generation - 1) { return false }
+    match mcode.j.text(value, "producedBy") {
+        "tool_archive" | "tool_trim" | "llm_checkpoint" => {},
+        _ => return false,
+    }
+    let id = mcode.j.text(prior, "compactionId")
+    if id.is_empty() || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 1..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_') { return false }
+    }
+    let rev = mcode.j.text(prior, "revision")
+    if rev.len() != 71 || !rev.starts_with("sha256:") { return false }
+    for i in 7..rev.len() {
+        let c = rev.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv struct History {
+    messages: Vec<std.json.Value> = []
+    ids: Set<str> = Set.new()
+    turns: Set<str> = Set.new()
+    calls: Set<str> = Set.new()
+    pending: Map<str, str> = Map.new()
+    turn: str = ""
+}
+
+// A user opens a turn. An assistant either closes it or opens an unordered
+// group of results. No intervening records or unresolved tails are imported.
+priv fn append(mut state: History, line: [u8]) fails { Invalid } {
+    if line.len() > LINE_LIMIT { fail invalid("A history record exceeds 8 MiB.") }
+    let options = std.json.ParseOptions { max_depth: 32, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, options) ?? fail invalid("Invalid UTF-8 JSON or excessive nesting.")
+    let remaining: u64 = 65_536
+    inspect(doc.root(), mut remaining)?
+    let row = doc.to_value()
+    let id = mcode.j.text(row, "message_id")
+    let turn = mcode.j.text(row, "turn_id")
+    let .Some(msg) = row.get_view("message") else { fail invalid("Missing message.") }
+    if !only_keys(row, ["message_id", "turn_id", "message", "turn_config", "history_artifact"]) ||
+        !message_id(id) || !identity(turn) || !msg.is_object() || !mcode.j.get(msg, "timestamp").is_number() {
+        fail invalid("Invalid v2 history envelope or timestamp.")
+    }
+    if !state.ids.insert(id) { fail invalid("Duplicate message ID.") }
+    let role = mcode.j.text(msg, "role")
+    if msg.get_view("archonCompaction").is_some() || role == "compactionSummary" {
+        fail invalid("Compaction boundaries are unsupported.")
+    }
+    if row.get_view("history_artifact") is .Some(marker) {
+        if !state.messages.is_empty() || !artifact(marker) { fail invalid("Invalid history artifact marker.") }
+    }
+    if row.get_view("turn_config") is .Some(config) {
+        if role != "user" || !turn_config(config) { fail invalid("Invalid turn configuration.") }
+    }
+    if role != "toolResult" && !state.pending.is_empty() {
+        fail invalid("Tool results must immediately follow their assistant call.")
+    }
+    if role != "user" && state.turn != turn { fail invalid("Missing user or mismatched turn ID.") }
+    let message = match role {
+        "user" => {
+            if !state.turn.is_empty() || !state.turns.insert(turn.clone()) {
+                fail invalid("Overlapping, repeated or unfinished user turn.")
+            }
+            state.turn = turn.clone()
+            user(msg)?
+        },
+        "assistant" => {
+            let item = assistant(mut state, msg)?
+            if state.pending.is_empty() { state.turn = "" }
+            item
+        },
+        "toolResult" => tool_result(mut state, msg)?,
+        _ => fail invalid("Unsupported message role."),
+    }
+    state.messages.push(move message)
+}
+
+priv fn history(bytes: [u8]) -> Vec<std.json.Value> fails { Invalid } {
+    let state = History {}
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let number = state.messages.len() + 1
+        if number > ROW_LIMIT { fail invalid("History exceeds 10,000 records.") }
+        append(mut state, bytes[start..end]) catch {
+            Invalid { message } => fail invalid("Line $number: $message"),
+        }
+        start = end + 1
+    }
+    if state.messages.is_empty() { fail invalid("Empty history.") }
+    if !state.pending.is_empty() { fail invalid("History ends before all tool results.") }
+    if !state.turn.is_empty() { fail invalid("History ends before the assistant completed the turn.") }
+    move state.messages
+}

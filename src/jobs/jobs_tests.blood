@@ -1,0 +1,133 @@
+namespace mcode.jobs
+
+priv fn snapshot(pool: Pool, owner: str, raw: str) -> std.json.Value needs { std.sys.Clock } {
+    control(pool, owner, "task_output", mcode.j.parse(raw), 0)
+}
+
+test "jobs output respects automatic and explicit independent UTF-8 cursors" {
+    provide { std.sys.Clock.Live } {
+        let pool = open(true)
+        defer pool.release()
+        let body = ""
+        for _i in 0..6553 { body.push("0123456789") }
+        body.push("1234🌍tail")
+        pool.tasks.with { mut rows =>
+            rows.push(Record { owner: "one", id: "x", title: "job", status: "succeeded", output: body.clone() })
+        }
+        let first = snapshot(pool, "one", r#"{"task_id":"x"}"#)
+        let data = mcode.j.get(first, "data")
+        assert mcode.j.num(data, "next_offset") == 65_534 && mcode.j.flag(data, "truncated")
+        assert mcode.j.text(data, "content").len() == 65_534
+        let replay = snapshot(pool, "one", r#"{"task_id":"x","offset":0}"#)
+        assert mcode.j.text(mcode.j.get(replay, "data"), "content") == mcode.j.text(data, "content")
+        let unaligned = snapshot(pool, "one", r#"{"task_id":"x","offset":65535}"#)
+        assert mcode.j.text(mcode.j.get(unaligned, "data"), "content") == "tail"
+        let second = snapshot(pool, "one", r#"{"task_id":"x"}"#)
+        assert mcode.j.text(mcode.j.get(second, "data"), "content") == "🌍tail"
+        let done = snapshot(pool, "one", r#"{"task_id":"x"}"#)
+        assert mcode.j.text(mcode.j.get(done, "data"), "content").is_empty()
+        assert mcode.j.num(mcode.j.get(done, "details"), "next_offset") == body.len()
+    }
+}
+
+test "jobs query and batch waits deduplicate and conceal other sessions" {
+    provide { std.sys.Clock.Live } {
+        let pool = open(true)
+        defer pool.release()
+        pool.tasks.with { mut rows =>
+            rows.push(Record { owner: "one", id: "a", title: "first", status: "succeeded", output: "secret-A" })
+            rows.push(Record { owner: "one", id: "b", title: "second", status: "failed" })
+            rows.push(Record { owner: "two", id: "x", title: "private", status: "running", output: "secret-X" })
+        }
+        let batch = snapshot(pool, "one", r#"{"task_ids":["a","a","b","x","missing"],"wait_ms":84000}"#)
+        let details = mcode.j.get(batch, "details")
+        let tasks = mcode.j.list(mcode.j.get(details, "tasks"))
+        assert tasks.len() == 4 && mcode.j.num(tasks[0], "output_bytes") == 8
+        assert mcode.j.text(tasks[2], "status") == "not_found" && mcode.j.num(tasks[2], "output_bytes") == 0
+        assert mcode.j.text(tasks[3], "status") == "not_found"
+        assert mcode.j.flag(details, "all_terminal") && mcode.j.flag(details, "wait_ms_clamped")
+        assert mcode.j.num(details, "effective_wait_ms") == 30_000 && !batch.encode().contains("secret-")
+        let list = control(pool, "one", "task_query", mcode.j.obj(), 0)
+        assert mcode.j.num(mcode.j.get(list, "details"), "count") == 2 && !list.encode().contains("private")
+        for name in ["task_query", "task_output", "task_stop"] {
+            let other = control(pool, "one", name, mcode.j.parse(r#"{"task_id":"x"}"#), 0)
+            assert mcode.j.flag(other, "isError") && mcode.j.text(mcode.j.get(other, "details"), "status") == "not_found"
+        }
+        let other = snapshot(pool, "two", r#"{"task_id":"x"}"#)
+        assert mcode.j.text(mcode.j.get(other, "data"), "content") == "secret-X"
+    }
+}
+
+test "jobs reject invalid selectors, preserve time caps and stop queued work" {
+    provide { std.sys.Clock.Live } {
+        let pool = open(true)
+        defer pool.release()
+        pool.tasks.with { mut rows =>
+            rows.push(Record { owner: "one", id: "a", title: "initial" })
+        }
+        for args in ["{}", r#"{"task_ids":[]}"#, r#"{"task_id":"a","offset":-1}"#, r#"{"task_id":"a","wait_ms":true}"#,
+                     r#"{"task_ids":["a"],"offset":1}"#, r#"{"task_id":"a","unsupported":1}"#] {
+            assert mcode.j.flag(snapshot(pool, "one", args), "isError")
+        }
+        let wait = control(pool, "one", "task_output", mcode.j.parse(r#"{"task_ids":["a"],"wait_ms":42000}"#), 20)
+        let details = mcode.j.get(wait, "details")
+        assert mcode.j.flag(details, "timed_out") && !mcode.j.flag(details, "all_terminal")
+        assert mcode.j.num(details, "effective_wait_ms") == 20
+        let stopped = control(pool, "one", "task_stop", mcode.j.parse(r#"{"task_id":"a"}"#), 0)
+        assert mcode.j.text(mcode.j.get(stopped, "details"), "status") == "canceled"
+        let record = snapshot(pool, "one", r#"{"task_id":"a","wait_ms":1000}"#)
+        assert mcode.j.text(mcode.j.get(record, "details"), "status") == "canceled"
+        assert !mcode.j.flag(mcode.j.get(record, "details"), "timed_out")
+        let denied = Pool.inactive()
+        defer denied.release()
+        assert !denied.enabled(mcode.j.parse(r#"{"sandbox":"workspace-write"}"#))
+    }
+}
+
+test "jobs queue expiry and cancellation release active capacity before dequeue" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcode-queue-")?
+        defer t.close_quiet()
+        let root = t.path()
+        let state = mcode.tools.State {}
+        mcode.tools.configure_privacy(mut state, root, mcode.j.parse(r#"{"sandbox":"workspace-write"}"#))
+        let pool = open(true)
+        defer pool.release()
+        let short = mcode.j.parse(r#"{"command":"true","run_in_background":true,"timeout_ms":100}"#)
+        let long = mcode.j.put(short, "timeout_ms", mcode.j.n(2000))
+        provide { std.sys.Clock.Test } {
+            // No worker drains this channel. Block all four active slots.
+            for _i in 0..3 {
+                let item = start(pool, "owner", root, state, long, "full")
+                assert !mcode.j.flag(item, "isError")
+            }
+            let short_item = start(pool, "owner", root, state, short, "full")
+            let id = mcode.j.text(mcode.j.get(short_item, "details"), "task_id")
+            assert !id.is_empty()
+            let denied = start(pool, "owner", root, state, long, "full")
+            assert mcode.j.flag(denied, "isError")
+            std.sys.Clock.Test.advance(std.time.millis(100))
+            for _i in 0..6 {
+                // Both an expired record and previously canceled records stop
+                // counting toward the limit, even with no worker available.
+                let next = start(pool, "owner", root, state, long, "full")
+                let next_id = mcode.j.text(mcode.j.get(next, "details"), "task_id")
+                assert !next_id.is_empty() && next_id != id
+                let cancel = mcode.j.fields([("task_id", .Str(next_id))])
+                let stopped = control(pool, "owner", "task_stop", cancel, 0)
+                assert mcode.j.text(mcode.j.get(stopped, "details"), "status") == "canceled"
+            }
+            let args = mcode.j.fields([("task_id", .Str(id))])
+            let query = control(pool, "owner", "task_query", args, 0)
+            let result = mcode.j.get(mcode.j.get(query, "details"), "task")
+            assert mcode.j.text(result, "status") == "failed"
+            assert mcode.j.flag(mcode.j.get(result, "execution"), "timedOut")
+            let pending = pool.tasks.with { mut rows =>
+                let count: u64 = 0
+                for row in rows { if row.pending.is_some() { count += 1 } }
+                count
+            }
+            assert pending == 3
+        }
+    }
+}

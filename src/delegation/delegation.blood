@@ -1,0 +1,132 @@
+namespace mcode.delegation
+
+priv fn enabled(opts: std.json.Value) -> bool {
+    !mcode.j.flag(opts, "noDelegation") && !mcode.j.flag(opts, "review") &&
+        !mcode.j.flag(opts, "plan") && !mcode.j.flag(opts, "acp") &&
+        mcode.j.text(opts, "outputFormat") != "acp" && mcode.j.text(opts, "mode") != "lightweight"
+}
+
+pub fn schemas(opts: std.json.Value) -> Vec<std.json.Value> {
+    if !enabled(opts) { return [] }
+    let definitions: Vec<std.json.Value> = [mcode.j.parse(r#"{
+        "type":"function",
+        "function":{
+          "name":"task",
+          "description":"Delegate one bounded foreground task to a fresh child. Include the complete goal, scope and constraints. The child sees no conversation history. Use explore or verifier for read-only work, worker for authorized changes. No background execution or recursive delegation.",
+          "parameters":{
+            "type":"object","additionalProperties":false,
+            "properties":{
+              "description":{"type":"string","minLength":1,"description":"A short session title of 1–50 characters after whitespace normalization."},
+              "prompt":{"type":"string","minLength":1},
+              "agent_name":{"type":"string","enum":["explore","worker","verifier"]},
+              "model":{"type":"string","minLength":1,"description":"Only if explicitly requested. Exact provider/model on the current provider."},
+              "effort":{"type":"string","minLength":1,"description":"Only when specified and supported by the selected model."},
+              "run_in_background":{"type":"boolean","description":"Omit or set to false."}
+            },
+            "required":["description","prompt","agent_name"]
+          }
+        }
+    }"#)]
+    definitions.push(mcode.j.parse(r#"{
+        "type":"function",
+        "function":{
+          "name":"task_append",
+          "description":"Continue a successful foreground task from this parent turn. Send a follow-up to the same agent with its history intact. Waits for the new result. Use any task_id returned for that child.",
+          "parameters":{
+            "type":"object","additionalProperties":false,
+            "properties":{
+              "task_id":{"type":"string","minLength":1},
+              "content":{"type":"string","minLength":1,"description":"Follow-up instructions, up to 256 KiB."}
+            },
+            "required":["task_id","content"]
+          }
+        }
+    }"#))
+    if !advisor_name(opts).is_empty() {
+        definitions.push(mcode.j.parse(r#"{
+            "type":"function",
+            "function":{
+              "name":"advisor",
+              "description":"Ask the user-selected advisor model for an independent review of the conversation. The advisor cannot use tools. Include a focused question if helpful.",
+              "parameters":{
+                "type":"object","additionalProperties":false,
+                "properties":{"question":{"type":"string","description":"Question or decision to focus the review on."}},
+                "required":[]
+              }
+            }
+        }"#))
+    }
+    definitions
+}
+
+priv fn conform(args: std.json.Value, fields: Vec<str>) -> bool {
+    if args is .Object { keys, values } {
+        if keys.len() != values.len() { return false }
+        let seen: Vec<str> = []
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if !fields.contains(key) || seen.contains(key) { return false }
+            seen.push(key.clone())
+            if key == "run_in_background" {
+                if !values.get(i).is_bool() { return false }
+            } else if !values.get(i).is_str() { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn tool_result(text: str, error: bool, details: std.json.Value, reply: std.json.Value, steps: u64) -> std.json.Value {
+    mcode.j.fields([
+        ("content", .Str(text.clone())), ("isError", .Bool(error)), ("details", details.clone()),
+        ("usage", mcode.j.get(reply, "usage")), ("steps", mcode.j.n(steps)),
+        ("usageIncomplete", .Bool(mcode.j.flag(reply, "usageIncomplete") || (steps > 0 && !mcode.j.get(reply, "usage").is_object()))),
+    ])
+}
+
+priv fn rejected(reason: str) -> std.json.Value {
+    tool_result(reason, true, mcode.j.obj(), .Null, 0)
+}
+
+priv fn capped(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let at = text.floor_char_boundary(limit)
+    "${text[0..at]}\n[truncated]"
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// The transport already sanitizes diagnostics. Also scrub literal key values
+// that may have appeared in earlier user messages or model-generated text.
+priv fn redact(raw: str, config: std.json.Value) -> str {
+    let output = raw.clone()
+    let keys = mcode.j.list(mcode.j.get(config, "apiKeys"))
+    let first = mcode.j.get(config, "apiKey")
+    if !keys.contains(first) { keys.push(first) }
+    for value in keys {
+        let key = mcode.j.strval(value)
+        if !key.is_empty() && output.contains(key) { output = output.replace(key, "[redacted]") }
+    }
+    output
+}
+
+priv fn bounded(opts: std.json.Value, name: str, cap: u64) -> u64 {
+    let n = mcode.j.num(opts, name)
+    if n == 0 { cap } else { std.num.min(n, cap) }
+}
+
+pub fn execute(mut registry: Registry, name: str, args: std.json.Value, opts: std.json.Value, config: std.json.Value, history: Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !enabled(opts) { return rejected("Delegation is disabled in this session.") }
+    if std.tasks.scope_cancelled() { return rejected("Delegation was cancelled.") }
+    if name == "task" { return run_task(mut registry, args, opts, config) }
+    if name == "task_append" { return append_task(mut registry, args, opts) }
+    if name == "advisor" && !advisor_name(opts).is_empty() {
+        return consult(args, opts, config, history)
+    }
+    rejected("This delegation tool is unavailable.")
+}
+
+priv fn one_of(value: str, choices: Vec<str>) -> bool { choices.contains(value) }

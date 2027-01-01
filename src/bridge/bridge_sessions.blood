@@ -1,0 +1,192 @@
+namespace mcode.bridge
+
+// Only summary fields from mcode.sessions.list are eligible for the wire.
+// This bridge never serves messages, tool output, plans or provider settings.
+priv fn session_info(item: std.json.Value, agent: str, child: bool) -> std.json.Value {
+    let view = std.json.object()
+    view.push("session_id", mcode.j.get(item, "id"))
+    view.push("agent_name", .Str(agent.clone()))
+    let title = mcode.j.text(item, "title")
+    view.push("title", .Str(title[0..title.floor_char_boundary(std.num.min(title.len(), 1024))].clone()))
+    view.push("archived", .Bool(false))
+    view.push("status", mcode.j.fields([("status_type", mcode.j.n(0))]))
+    view.push("created_at", mcode.j.n(mcode.j.num(item, "createdAt")))
+    view.push("updated_at", mcode.j.n(mcode.j.num(item, "updatedAt")))
+    view.push("session_kind", mcode.j.n(1))
+    if child {
+        view.push("compressed", .Bool(false))
+        return view.finish()
+    }
+    let parent = mcode.j.text(item, "parentId")
+    view.push("session_type", mcode.j.n(if parent.is_empty() { 1 } else { 0 }))
+    if !parent.is_empty() && parent.len() <= 100 { view.push("parent_session_id", .Str(parent)) }
+    view.push("last_active_at", mcode.j.n(mcode.j.num(item, "updatedAt")))
+    view.push("workspace_dir", mcode.j.get(item, "cwd"))
+    view.push("visibility", .Str("visible"))
+    let saved = model_reference(mcode.j.text(item, "model"))
+    if !saved.provider.is_empty() {
+        let model = std.json.object()
+        model.push("provider_id", .Str(saved.provider.clone()))
+        model.push("model_id", .Str(saved.model.clone()))
+        view.push("effective_model", .Str("${saved.provider}/${saved.model}"))
+        if !saved.variant.is_empty() {
+            view.push("effective_model_variant", .Str(saved.variant.clone()))
+            model.push("variant", .Str(saved.variant.clone()))
+        }
+        view.push("model", model.finish())
+    }
+    view.finish()
+}
+
+priv fn recency(a: std.json.Value, b: std.json.Value) -> Ordering {
+    for key in ["updatedAt", "createdAt"] {
+        let left = mcode.j.num(a, key)
+        let right = mcode.j.num(b, key)
+        if left > right { return .Less }
+        if left < right { return .Greater }
+    }
+    let left = mcode.j.text(a, "id")
+    let right = mcode.j.text(b, "id")
+    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+}
+
+priv fn cursor_text(last: std.json.Value) -> str {
+    let value = mcode.j.fields([("v", mcode.j.n(1)), ("k", .Str("recency")),
+        ("updatedAtMs", mcode.j.get(last, "updatedAt")), ("createdAtMs", mcode.j.get(last, "createdAt")),
+        ("sessionId", mcode.j.get(last, "id"))])
+    std.enc.base64_str(value.encode(), .UrlNoPad)
+}
+
+priv fn cursor_value(raw: str) -> std.json.Value {
+    if raw.is_empty() || raw.len() > 1024 { return .Null }
+    let bytes = std.enc.base64_decode_vec(raw, .UrlNoPad) ?? return .Null
+    let value = std.json.decode_value_bytes(bytes, 8) ?? return .Null
+    let updated = integer(mcode.j.get(value, "updatedAtMs"))
+    let created = integer(mcode.j.get(value, "createdAtMs"))
+    if mcode.j.num(value, "v") != 1 || mcode.j.text(value, "k") != "recency" ||
+        updated == std.u64.MAX || created == std.u64.MAX || mcode.j.text(value, "sessionId").is_empty() {
+        return .Null
+    }
+    mcode.j.fields([("id", mcode.j.get(value, "sessionId")), ("updatedAt", mcode.j.n(updated)),
+        ("createdAt", mcode.j.n(created))])
+}
+
+priv fn page_limit(url: Target, preview: bool) -> u64 {
+    let field = if preview { "session_limit" } else { "limit" }
+    let limit = std.num.parse_u64(query(url, field)) ?? if preview { 5 } else { 50 }
+    if limit == 0 && !preview { return 50 }
+    std.num.min(limit, 200)
+}
+
+priv struct Page {
+    sessions: Vec<std.json.Value> = []
+    more: bool = false
+    next: str = ""
+}
+
+priv fn visible_sessions(url: Target, agent: str) -> bool {
+    (agent == "main" || agent == "mavis") && query(url, "only_archived") != "true" &&
+        query(url, "only_compressed") != "true"
+}
+
+priv fn page(items: Vec<std.json.Value>, url: Target, agent: str, tree: bool, preview: bool) -> Page {
+    let result = Page {}
+    if !visible_sessions(url, agent) { return result }
+    let cursor = if preview { std.json.Value.Null } else { cursor_value(query(url, "cursor")) }
+    let offset = if !tree && cursor.is_null() { std.num.parse_u64(query(url, "offset")) ?? 0 } else { 0 }
+    let limit = page_limit(url, preview)
+    let last: std.json.Value = .Null
+    for item in items {
+        if tree && !mcode.j.text(item, "parentId").is_empty() { continue }
+        if !cursor.is_null() && !(recency(item, cursor) is .Greater) { continue }
+        if offset > 0 { offset -= 1; continue }
+        if result.sessions.len() >= limit {
+            result.more = true
+            if !last.is_null() { result.next = cursor_text(last) }
+            break
+        }
+        let row = session_info(item, agent, false)
+        if tree {
+            let id = mcode.j.text(item, "id")
+            let children: Vec<std.json.Value> = []
+            for child in items {
+                if mcode.j.text(child, "parentId") == id { children.push(session_info(child, agent, true)) }
+            }
+            result.sessions.push(mcode.j.fields([("session", row), ("child_sessions", mcode.j.arr(children))]))
+        } else {
+            result.sessions.push(move row)
+        }
+        last = item.clone()
+    }
+    result
+}
+
+priv fn projects(items: Vec<std.json.Value>, cwd: str, url: Target, agent: str) -> Response {
+    let roots: u64 = 0
+    if visible_sessions(url, agent) {
+        for item in items { if mcode.j.text(item, "parentId").is_empty() { roots += 1 } }
+    }
+    let groups: Vec<std.json.Value> = []
+    if roots > 0 && !items.is_empty() {
+        let detail = mcode.j.fields([("key", .Str("workspace:$cwd")), ("workspace_dir", .Str(cwd.clone())),
+            ("workspace_roots", strings([cwd.clone()])), ("display_name", .Str(std.path.file_name(cwd) ?? cwd.clone())),
+            ("session_count", mcode.j.n(roots)), ("archived", .Bool(false)),
+            ("latest_activity_at", mcode.j.get(items[0], "updatedAt"))])
+        let preview = page(items, url, agent, true, true)
+        let group = std.json.object()
+        group.push("project", detail)
+        group.push("sessions", mcode.j.arr(preview.sessions))
+        group.push("has_more_sessions", .Bool(preview.more))
+        if !preview.next.is_empty() { group.push("next_session_cursor", .Str(preview.next.clone())) }
+        groups.push(group.finish())
+    }
+    Response { trace: true, body: mcode.j.fields([("projects", mcode.j.arr(groups)), ("has_more", .Bool(false))]) }
+}
+
+priv fn session_route(opts: std.json.Value, path: str, url: Target) -> Option<Response> needs { std.sys.Fs } {
+    let cwd = mcode.j.text(opts, "cwd")
+    let segments = path.split("/")
+    let single = segments.len() == 2 && segments[0] == "session" && !segments[1].is_empty()
+    let by_agent = (segments.len() == 3 || (segments.len() == 4 && segments[3] == "tree")) &&
+        segments[0] == "agent" && !segments[1].is_empty() && segments[2] == "session"
+    let project = path == "project/sessions"
+    if !single && !by_agent && !project && path != "projects" && path != "sidebar/session/tree" { return .None }
+    if !single {
+        for name in ["limit", "offset", "session_limit"] {
+            let raw = query(url, name)
+            let number: Option<i64> = try std.num.parse_i64(raw)
+            if !raw.is_empty() && number.is_none() {
+                return .Some(desktop_error(500, "INTERNAL_ERROR", "internal error"))
+            }
+        }
+    }
+    if project {
+        let workspace = query(url, "workspace_dir")
+        if workspace.is_empty() { workspace = query(url, "project_key").strip_prefix("workspace:") ?? "" }
+        if workspace.is_empty() { return .Some(desktop_error(400, "PROJECT_REQUIRED", "project reference is required")) }
+        if workspace != cwd { return .Some(desktop_error(404, "PROJECT_NOT_FOUND", "project not found")) }
+    }
+    let items = mcode.sessions.list(opts)
+    if single {
+        let id = segments[1]
+        for item in items {
+            if mcode.j.text(item, "id") == id {
+                return .Some(Response { trace: true, body: mcode.j.fields([("session", session_info(item, "main", false))]) })
+            }
+        }
+        return .Some(desktop_error(404, "SESSION_NOT_FOUND", "Session not found: $id"))
+    }
+    if project && items.is_empty() {
+        return .Some(desktop_error(404, "PROJECT_NOT_FOUND", "project not found"))
+    }
+    let agent = if by_agent { segments[1].clone() } else { query(url, "agent_name") }
+    if agent.is_empty() { agent = "main" }
+    items.sort_by { a, b => recency(a, b) }
+    if path == "projects" { return .Some(projects(items, cwd, url, agent)) }
+    let selected = page(items, url, agent, !by_agent || segments.len() == 4, false)
+    let body = std.json.object()
+    body.push("sessions", mcode.j.arr(selected.sessions))
+    body.push("has_more", .Bool(selected.more))
+    if !selected.next.is_empty() { body.push("next_cursor", .Str(selected.next.clone())) }
+    .Some(Response { trace: true, body: body.finish() })
+}

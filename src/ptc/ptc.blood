@@ -1,0 +1,106 @@
+namespace mcode.ptc
+
+pub fn available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    engine().is_some()
+}
+
+pub fn schema() -> std.json.Value {
+    mcode.j.parse(r#"{
+        "type":"function",
+        "function":{
+            "name":"run_code",
+            "description":"Execute a JavaScript async function body in fresh PsychoScript with frozen inputs. Await tools.read({path, offset?, limit?}), tools.glob({pattern, path?}), tools.grep({pattern, path?, output_mode?}) or tools.ls({path?}). Promise.all is supported. Calls resolve to {status, isError, output?, data, truncation, error?}. Check isError and truncation.nextOffset. Use read data.content for unnumbered text, glob data.paths, grep data.files, data.matches or data.counts, and ls data.entries. Return JSON. No shell, writes, Node, import, timers, direct filesystem or network. At most 100 read-only calls, 1 second of guest computation, 64 KiB of output.",
+            "parameters":{
+                "type":"object",
+                "properties":{
+                    "code":{"type":"string","minLength":1},
+                    "description":{"type":"string","minLength":1,"maxLength":1024},
+                    "timeout_ms":{"type":"number","description":"Wall clock in milliseconds. Defaults to 120000 and is capped at 3600000 and the remaining turn time."},
+                    "inputs":{"type":"object","additionalProperties":true,"description":"Named JSON values available to the program. Defaults to {}."}
+                },
+                "required":["code","description"],
+                "additionalProperties":false
+            }
+        }
+    }"#)
+}
+
+priv struct Problem {
+    code: str
+    message: str
+}
+
+priv fn invalid(message: str) -> Problem {
+    Problem { code: "invalid_arguments", message: message.clone() }
+}
+
+priv fn wall_ms(args: std.json.Value, turn_ms: u64) -> u64 fails { Problem } {
+    let ms: u64 = 120_000
+    if args.get_view("timeout_ms").is_some() {
+        let .Some(requested) = mcode.j.get(args, "timeout_ms").as_f64() else {
+            fail invalid("timeout_ms must be a number.")
+        }
+        if requested > 0.0 && std.f64.is_finite(requested) {
+            ms = std.f64.ceil(std.f64.min(requested, 3_600_000.0)).to_u64()
+        }
+    }
+    if turn_ms == 0 { ms } else { std.num.min(turn_ms, ms) }
+}
+
+priv fn request(args: std.json.Value) -> str fails { Problem } {
+    let .Object { keys, .. } = args else { fail invalid("Expected an object for run_code.") }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key != "code" && key != "description" && key != "timeout_ms" && key != "inputs" {
+            fail invalid("Unknown run_code argument.")
+        }
+    }
+    let code = mcode.j.text(args, "code")
+    if code.trim().is_empty() { fail invalid("code must be a non-empty JavaScript function body.") }
+    let description = mcode.j.text(args, "description")
+    if description.trim().is_empty() { fail invalid("Give a description for run_code.") }
+    let count: u64 = 0
+    for _c in description.chars() {
+        count += 1
+        if count > 1024 { fail invalid("description must be at most 1024 characters.") }
+    }
+    let inputs = args.get("inputs") ?? mcode.j.obj()
+    if !inputs.is_object() { fail invalid("inputs must be a JSON object.") }
+    let body = mcode.j.fields([
+        ("code", .Str(code)), ("inputs", inputs), ("tools", mcode.j.parse(std.json.encode(children()))),
+        ("heapBytes", mcode.j.n(67_108_864)), ("computeMs", mcode.j.n(1000)),
+    ]).encode()
+    if body.len() + 1 > FRAME_BYTES { fail invalid("run_code request exceeds the 1 MiB bridge limit.") }
+    body
+}
+
+priv fn outcome(content: str, failed: bool) -> std.json.Value {
+    mcode.j.fields([("content", .Str(content.clone())), ("isError", .Bool(failed))])
+}
+
+pub fn execute(mut state: mcode.tools.State, opts: std.json.Value, args: std.json.Value, permission: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let budget = Budget { timer: std.time.Timer.start() }
+    try {
+        if !mcode.j.flag(opts, "ptc") || mcode.j.text(opts, "mode") == "lightweight" {
+            fail Problem { code: "ptc_disabled", message: "run_code requires --ptc and an enabled tool session." }
+        }
+        budget.ms = wall_ms(args, mcode.j.num(opts, "timeoutMs"))?
+        let _ = remaining_ns(budget)?
+        let body = request(args)?
+        let .Some(adapter) = engine() else { fail unavailable() }
+        let cwd = mcode.j.text(opts, "cwd")
+        if !cwd.starts_with("/") { fail invalid("Expected an absolute workspace directory.") }
+        let root = std.sys.Fs.resolve(cwd)?
+        let text = run(mut state, mut budget, adapter, root, permission, body)?
+        let _ = remaining_ns(budget)?
+        outcome(render(budget, text, ""), false)
+    } catch {
+        Problem { code, message } => outcome(render(budget, message, code), true),
+        std.sys.IoError { kind, .. } => {
+            if std.tasks.scope_cancelled() { return outcome("Error: run_code cancelled.", true) }
+            if kind is .TimedOut { return outcome("Error: run_code timed out.", true) }
+            outcome("Error: run_code worker or workspace unavailable (${kind.message()}).", true)
+        },
+    }
+}

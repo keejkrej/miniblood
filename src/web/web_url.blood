@@ -1,0 +1,87 @@
+namespace mcode.web
+
+// Validate the literal URL before normalization. Only the canonical result
+// goes to curl, so there is no second interpretation of the supplied host.
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with("[") { return host.ends_with("]") && host.contains(":") }
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            if part.byte(i) != '-' && !std.text.is_ascii_alnum(part.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+priv fn safe_query(query: str) -> bool {
+    // Refuse common credential-bearing links, including encoded key names.
+    // The host never supplies authentication, cookies or extra headers.
+    for field in query.replace(";", "&").split("&") {
+        let key = ""
+        std.url.decode_component(field[0..field.find("=") ?? field.len()], mut key) catch {
+            std.Malformed { .. } => return false,
+        }
+        let name = std.text.ascii_lower_str(key).replace("-", "").replace("_", "")
+        match name {
+            "key" | "sig" | "auth" | "authorization" | "password" | "passwd" |
+            "session" | "sessionid" | "cookie" | "jwt" | "bearer" => return false
+            _ => {}
+        }
+        if name.ends_with("token") || name.ends_with("secret") || name.ends_with("apikey") ||
+            name.ends_with("signature") || name.ends_with("credential") { return false }
+    }
+    true
+}
+
+priv fn address(raw: str) -> Option<std.url.Url> {
+    if raw.is_empty() || raw.len() > 8192 { return .None }
+    // parse_view accepts incomplete percent escapes in the path and query.
+    let decoded = ""
+    std.url.decode_segment(raw, mut decoded) catch { std.Malformed { .. } => return .None }
+    for c in decoded.chars() { if !printable(c) || c == '\\' { return .None } }
+    let parts = std.url.parse_view(raw) ?? return .None
+    if parts.host.is_empty() || !parts.userinfo.is_empty() || parts.fragment.is_some() { return .None }
+    let url = std.url.parse(raw) ?? return .None
+    let scheme = url.scheme.clone()
+    let host = url.host.clone()
+    if !valid_host(host) { return .None }
+    if scheme != "https" && !(scheme == "http" && (host == "127.0.0.1" || host == "[::1]")) {
+        return .None
+    }
+    // Reconstruct the authority as written, rejecting even empty userinfo,
+    // percent escapes, empty ports and non-canonical port spellings.
+    let prefix = "$scheme://$host"
+    if parts.port is .Some(port) {
+        if port == 0 { return .None }
+        prefix.push(":$port")
+    }
+    if raw.len() < prefix.len() || !raw.is_char_boundary(prefix.len()) ||
+        std.text.ascii_lower_str(raw[0..prefix.len()].clone()) != prefix { return .None }
+    if raw.len() > prefix.len() && raw.byte(prefix.len()) != '/' && raw.byte(prefix.len()) != '?' { return .None }
+    if !url.userinfo.is_empty() || url.path != parts.path { return .None }
+    if url.query is .Some(q) && !safe_query(q) { return .None }
+    .Some(url)
+}
+
+priv fn origins(list: str) -> Vec<str> {
+    let allowed: Vec<str> = []
+    if list.len() > 16_384 || list.trim().is_empty() { return [] }
+    for entry in list.split(",") {
+        let .Some(url) = address(entry.trim()) else { return [] }
+        if url.path != "/" || url.query.is_some() || allowed.len() >= 64 { return [] }
+        allowed.push(url.origin())
+    }
+    allowed
+}
+
+priv fn configured_origins() -> Vec<str> needs { std.sys.Env } {
+    origins(std.sys.Env.var("MCODE_WEB_ORIGINS") ?? "")
+}
+
+priv fn search_endpoint() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("MCODE_SEARCH_URL") ?? ""
+    let .Some(url) = address(raw.trim()) else { return "" }
+    if url.query.is_some() { return "" }
+    url.text.clone()
+}

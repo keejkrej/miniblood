@@ -1,0 +1,56 @@
+namespace mcode.ui
+
+priv fn hotkeys() -> str {
+    std.text.join([
+        "Composer",
+        "  Enter         Submit     Ctrl+J or Shift+Enter    New line",
+        "  Tab           Complete   Shift+Tab                Toggle plan mode",
+        "  ↑ ↓           History    Ctrl+R                   Retry or find older text",
+        "  Ctrl+/        Switch between the main and side conversation",
+        "  Ctrl+C        Clear a draft, close the side chat, or interrupt work",
+        "  Ctrl+D        Quit with an empty draft, otherwise delete forward",
+        "",
+        "Editing",
+        "  Ctrl+A E      Start or end of the draft",
+        "  Ctrl+B F      Previous or next character",
+        "  Alt+B F       Previous or next word",
+        "  Ctrl+U K      Remove text before or after the cursor",
+        "  Ctrl+W        Delete the previous word",
+        "  Ctrl+L        Clear the screen",
+    ], "\n")
+}
+
+priv fn theme(mut shell: Shell, value: str) needs { std.sys.Stdio, std.sys.Env } {
+    match value {
+        "auto" => shell.color = shell.raw && std.sys.Env.var("NO_COLOR").is_none(),
+        "plain" | "off" => shell.color = false,
+        "color" | "on" => {
+            if !shell.raw { warn("Color requires a terminal."); return }
+            shell.color = true
+        },
+        "" => {},
+        _ => { warn("Use /theme auto, color or plain."); return },
+    }
+    if shell.color { info("Theme  color") } else { info("Theme  plain") }
+}
+
+// Clipboard transfer is only initiated by an explicit terminal command.
+// Encode the payload separately from the control sequence, even if a model
+// sent escape codes in the reply. A terminal may decline OSC 52 writes.
+priv fn copy_reply(shell: Shell) needs { std.sys.Stdio } {
+    if !shell.raw { warn("Clipboard access requires an interactive terminal."); return }
+    let text = last_reply(shell.session)
+    if text.is_empty() { warn("No assistant reply to copy."); return }
+    if text.len() > 65_536 { warn("Reply exceeds the 64 KiB clipboard limit. Use /export instead."); return }
+    let payload = std.enc.base64_str(safe_text(text), .Standard)
+    if !emit("\x1b]52;c;$payload\x07") { warn("Clipboard transfer failed."); return }
+    info("Sent Markdown to the terminal clipboard. Requires OSC 52 support.")
+}
+
+priv fn mcp_servers(shell: Shell, arg: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    // Listing a server must never start it. The runtime re-reads configuration
+    // on every turn, so reload simply shows the latest inventory.
+    let args: Vec<str> = if arg.is_empty() || arg == "reload" { ["list"] } else { ["show", arg.clone()] }
+    let _ = mcode.mcp.command(shell.opts, args)
+}

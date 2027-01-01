@@ -1,0 +1,173 @@
+namespace mcode.config
+
+priv fn list_text(snapshot: std.json.Value) -> str {
+    let rows: Vec<str> = []
+    for item in mcode.j.list(mcode.j.get(snapshot, "providers")) {
+        let id = mcode.j.text(item, "providerId")
+        if !safe_value(id) { continue }
+        let active = mcode.j.flag(item, "active")
+        let marker = if active { "*" } else { " " }
+        let state = if active { "active" } else if enabled(item) { "enabled" } else { "disabled" }
+        let count = mcode.j.list(mcode.j.get(item, "apiKeys")).len()
+        let key = if mcode.j.text(item, "kind") == "minimax-oauth" { "managed login" }
+            else if count > 1 { "$count API keys" } else if mcode.j.flag(item, "hasApiKey") { "key saved" } else { "no key" }
+        rows.push("$marker $id\t$state\t$key")
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn probe(root: std.json.Value, reference: str) -> std.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let opts = mcode.j.fields([("model", .Str(reference.clone())), ("stream", .Bool(false)), ("timeoutMs", mcode.j.n(30000))])
+    let config = without(without(resolve_from(root, opts)?, "effort"), "variant")
+    let messages: Vec<std.json.Value> = [mcode.j.fields([("role", .Str("user")), ("content", .Str("ping"))])]
+    let result = mcode.providers.complete(mcode.j.put(config, "maxRetries", mcode.j.n(0)), messages, [])
+    let status = std.json.object()
+    let success = mcode.j.text(result, "error").is_empty()
+    status.push("state", .Str(if success { "available" } else { "unavailable" }))
+    let time = std.sys.Clock.wall().ns / 1000000
+    if time > 0 { status.push("lastTestedAt", mcode.j.n(time.to_u64())) }
+    if !success {
+        status.push("lastErrorCode", mcode.j.get(result, "code"))
+        status.push("lastErrorMessage", mcode.j.get(result, "error"))
+    }
+    mcode.j.fields([("success", .Bool(success)), ("status", status.finish())])
+}
+
+priv fn add_provider(file: Profile, req: Request) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let draft = candidate(req)?
+    let name = mcode.j.text(draft, "name")
+    let custom = mcode.j.get(file.root, "custom_provider")
+    let key = unique_id(name, custom, std.sys.Clock.now())
+    let root = mcode.j.put(file.root, "custom_provider", mcode.j.put(custom, key, draft))
+    if req.flags.contains("--use") {
+        let reference = "$CUSTOM$key/${req.models[0]}"
+        let result = probe(root, reference)?
+        if !mcode.j.flag(result, "success") {
+            let why = mcode.j.text(mcode.j.get(result, "status"), "lastErrorMessage")
+            if why.contains("HTTP 401") {
+                fail problem("Provider connection test failed. Nothing was saved or selected: Authentication failed (HTTP 401). Check the URL, API key, and first model ID, then retry; omit --use to save without testing.")
+            }
+            fail problem("Provider connection test failed. Nothing was saved or selected. $why")
+        }
+        root = without(mcode.j.put(root, "defaultModel", .Str(reference.clone())), "defaultModelVariant")
+        save(file, root)?
+        remember_status(file.path, root, reference, mcode.j.get(result, "status"))
+        return "Provider added and selected: $name"
+    }
+    save(file, root)?
+    "Provider added: $name"
+}
+
+priv fn remove_provider(file: Profile, id: str) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Problem } {
+    let key = provider_key(id)
+    let tree = mcode.j.get(file.root, "custom_provider")
+    if !id.starts_with(CUSTOM) || key.is_empty() || !keys(tree).contains(key) {
+        fail problem("Expected a configured custom_provider:ID. See mcode provider list.")
+    }
+    let root = mcode.j.put(file.root, "custom_provider", without(tree, key))
+    let selected = mcode.j.text(root, "defaultModel")
+    if selected.starts_with("$id/") || selected.starts_with("$key/") {
+        root = without(mcode.j.put(root, "defaultModel", .Str("minimax/$FIRST_MODEL")), "defaultModelVariant")
+    }
+    save(file, root)?
+    remember_status(file.path, root, "$id/", .Null)
+    "Provider removed: $id"
+}
+
+priv fn select_official(file: Profile, req: Request, opts: std.json.Value) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Problem } {
+    let updated = mcode.j.put(file.root, "minimaxModelSource", .Str("minimax_api_key"))
+    if req.action == "set-minimax-key" {
+        let settings = mcode.j.put(mcode.j.get(file.root, "minimax_api"), "apiKey", .Str(key_from_env(req)?))
+        save(file, mcode.j.put(updated, "minimax_api", settings))?
+        return "MiniMax API Key saved and selected."
+    }
+    if req.target == "token-plan" || req.target == "token_plan" {
+        fail problem("MiniMax Token Plan requires managed sign-in, which is unavailable in this build. No settings were changed.")
+    }
+    if req.target != "api-key" && req.target != "minimax_api_key" { fail problem("Use mcode provider use api-key.") }
+    let options = mcode.j.get(official_provider(runtime_settings(file, opts)), "options")
+    let selected = credentials(options, mcode.j.text(options, "baseURL"))?
+    if selected.is_empty() { fail problem("No MiniMax API key is configured. Use provider set-minimax-key first.") }
+    save(file, updated)?
+    "Using MiniMax API Key."
+}
+
+priv fn target_model(root: std.json.Value, req: Request) -> str needs { std.sys.Env } fails { Problem } {
+    let id = req.target.clone()
+    if !id.starts_with(CUSTOM) && mcode.j.get(mcode.j.get(root, "custom_provider"), id) is .Object { .. } {
+        id = "$CUSTOM$id"
+    }
+    let provider = provider_entry(root, id)
+    if !(provider is .Object { .. }) { fail problem("Unknown provider. See mcode provider list.") }
+    let model = req.models.get(0) ?? first_model(provider)
+    if model.is_empty() { fail problem("No enabled models. Specify a model with --model.") }
+    "$id/$model"
+}
+
+priv fn discover_models(root: std.json.Value, req: Request) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let reference = target_model(root, req)?
+    let opts = mcode.j.fields([("model", .Str(reference)), ("timeoutMs", mcode.j.n(30000))])
+    let result = mcode.providers.discover(resolve_from(root, opts)?)
+    let error = mcode.j.text(result, "error")
+    if !error.is_empty() { fail problem(error) }
+    if req.flags.contains("--json") { return std.json.encode_pretty(result) }
+    let rows: Vec<str> = []
+    for model in mcode.j.list(mcode.j.get(result, "models")) { rows.push(mcode.j.text(model, "id")) }
+    std.text.join(rows, "\n")
+}
+
+priv fn test_provider(root: std.json.Value, req: Request, profile: str) -> (str, u8) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let result = if req.target == "minimax_oauth" {
+        let status = mcode.j.fields([("state", .Str("unsupported")), ("lastErrorMessage", .Str("Managed sign-in is unavailable."))])
+        mcode.j.fields([("success", .Bool(false)), ("status", status)])
+    } else {
+        let reference = target_model(root, req)?
+        let tested = probe(root, reference)?
+        if reference.starts_with(CUSTOM) { remember_status(profile, root, reference, mcode.j.get(tested, "status")) }
+        tested
+    }
+    let ok = mcode.j.flag(result, "success")
+    if req.flags.contains("--json") { return (std.json.encode_pretty(result), if ok { 0 } else { 1 }) }
+    if !ok { fail problem("Provider test failed. ${mcode.j.text(mcode.j.get(result, "status"), "lastErrorMessage")}") }
+    let suffix = if req.models.is_empty() { "" } else { "/${req.models[0]}" }
+    ("Provider available: ${req.target}$suffix", 0)
+}
+
+priv fn dispatch(opts: std.json.Value, args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Problem } {
+    if args.contains("--help") || args.contains("-h") || (args.get(0) ?? "") == "help" { return (HELP, 0) }
+    let req = parse_request(args)?
+    if !mcode.j.text(opts, "config").is_empty() && req.action != "list" && req.action != "test" && req.action != "discover" {
+        fail problem("Provider changes require the active profile. Remove --config or choose --profile.")
+    }
+    let file = load(opts)?
+    let profile = if mcode.j.text(opts, "config").is_empty() { file.path.clone() } else { "" }
+    let text = match req.action {
+        "list" => {
+            let root = runtime_settings(file, opts)
+            let providers = catalog(root, opts)?
+            if req.flags.contains("--json") { std.json.encode_pretty(provider_listing(providers, root, profile)) } else { list_text(providers) }
+        },
+        "add" => add_provider(file, req)?,
+        "remove" => remove_provider(file, req.target)?,
+        "test" => return test_provider(runtime_settings(file, opts), req, profile)?,
+        "discover" => discover_models(runtime_settings(file, opts), req)?,
+        "use" | "set-minimax-key" => select_official(file, req, opts)?,
+        _ => fail problem("Unknown provider command. See mcode provider --help."),
+    }
+    (text, 0)
+}
+
+/// Provider subcommands share the runtime's model selection and transport.
+pub fn provider(opts: std.json.Value, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let (text, status) = dispatch(opts, args) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message)
+            return 1
+        },
+    }
+    if !text.is_empty() {
+        std.sys.Stdio.write_out("${text.trim_end()}\n") catch { std.sys.IoError { .. } => return 1 }
+    }
+    status
+}

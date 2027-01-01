@@ -1,0 +1,77 @@
+namespace mcode.cli
+
+// The SDK exposes only the displayed target. Keep a related-change anchor
+// through validation so unchanged code can be reported when its cause is in
+// the diff, without adding private projection fields to review.result.
+priv struct ReviewTargets {
+    cwd: str
+    privacy: mcode.tools.State
+    files: Map<str, std.json.Value> = Map.new()
+    line_counts: Map<str, u64> = Map.new()
+    remaining: u64 = TEXT_LIMIT
+}
+
+priv fn available_lines(mut targets: ReviewTargets, path: str) -> Option<u64> needs { std.sys.Fs } {
+    if targets.line_counts.lookup(path) is .Some(count) { return .Some(count) }
+    let absolute = std.path.join(targets.cwd, path)
+    let resolved = std.sys.Fs.resolve(absolute) ?? ""
+    if absolute != resolved { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(absolute, targets.remaining) ?? return .None
+    targets.remaining -= data.len()
+    let count = count_lines(data.view_of())
+    targets.line_counts.insert(path.clone(), count)
+    .Some(count)
+}
+
+priv fn grounded(mut targets: ReviewTargets, location: std.json.Value, allow_unchanged: bool)
+    -> bool needs { std.sys.Fs } {
+    let path = mcode.j.text(location, "path")
+    if !permitted(targets.privacy, targets.cwd, path) { return false }
+    let file = targets.files.get(path) ?? .Null
+    let deleted = mcode.j.text(file, "status") == "deleted"
+    if mcode.j.text(location, "targetType") == "file" { return deleted }
+    let side = mcode.j.text(location, "side")
+    let first = mcode.j.num(location, "startLine")
+    let last = mcode.j.num(location, "endLine")
+    let overlaps = false
+    let removed: u64 = 0
+    let added: u64 = 0
+    for range in mcode.j.list(mcode.j.get(file, "ranges")) {
+        let start = mcode.j.num(range, "startLine")
+        let end = mcode.j.num(range, "endLine")
+        if start == 0 || end < start || end > MAX_SAFE_INTEGER { return false }
+        let which = mcode.j.text(range, "side")
+        if which == side && first <= end && last >= start { overlaps = true }
+        if which == "old" { removed += end - start + 1 } else { added += end - start + 1 }
+    }
+    if !overlaps && (!allow_unchanged || side == "old") { return false }
+    if deleted { return side == "old" && last <= removed }
+    let .Some(current) = available_lines(mut targets, path) else { return false }
+    if side == "new" { return last <= current }
+    // A zero-context diff lists every removed and inserted line exactly once.
+    // Reconstruct the old length to reject an endpoint past the original file.
+    current + removed >= added && last <= current + removed - added
+}
+
+pub fn parse_review_with_context(text: str, context: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } {
+    let anchors: Vec<std.json.Value> = []
+    let result = candidates(text, mut anchors) ?? return .Null
+    let findings = mcode.j.list(mcode.j.get(result, "findings"))
+    if findings.is_empty() { return result }
+    let cwd = mcode.j.text(context, "cwd")
+    let changes = mcode.j.get(context, "changedFiles")
+    if !std.path.is_abs(cwd) || !changes.is_array() { return .Null }
+    let policy = mcode.tools.State {}
+    mcode.tools.configure_privacy(mut policy, cwd, context)
+    let targets = ReviewTargets { cwd, privacy: policy }
+    for file in mcode.j.list(changes) { targets.files.insert(mcode.j.text(file, "path"), file.clone()) }
+    for index in 0..findings.len() {
+        let related = anchors[index]
+        let finding = findings[index]
+        if !related.is_null() && (mcode.j.text(finding, "targetType") == "file" ||
+            !grounded(mut targets, related, false)) { return .Null }
+        if !grounded(mut targets, finding, !related.is_null()) { return .Null }
+    }
+    result
+}

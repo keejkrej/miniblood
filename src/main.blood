@@ -1,0 +1,8 @@
+namespace mcode
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        mcode.cli.run(std.os.args())
+    }
+}

@@ -1,0 +1,138 @@
+namespace mcode.jobs
+
+priv struct Selector {
+    ids: Vec<str> = []
+    batch: bool = false
+    explicit: bool = false
+    offset: u64 = 0
+    wait_ms: u64 = 0
+    clamped: bool = false
+}
+
+priv fn selector(args: std.json.Value, budget: u64) -> Option<Selector> {
+    if !valid_args(args, ["task_id", "task_ids", "offset", "wait_ms"]) { return .None }
+    let batch = args.get_view("task_ids").is_some()
+    let explicit = args.get_view("offset").is_some()
+    if explicit && batch { return .None }
+    let ids: Vec<str> = []
+    if args.get_view("task_id").is_some() {
+        let id = mcode.j.text(args, "task_id").trim()
+        if !valid_id(id) { return .None }
+        ids.push(id)
+    }
+    for entry in mcode.j.list(mcode.j.get(args, "task_ids")) {
+        let id = mcode.j.strval(entry).trim()
+        if !valid_id(id) { return .None }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    if ids.is_empty() || ids.len() > 32 { return .None }
+    let requested = mcode.j.get(args, "wait_ms").as_u64() ?? if batch { 30_000 } else { 0 }
+    let cap: u64 = if budget > 0 { std.num.min(budget, 30_000) } else { 30_000 }
+    .Some(Selector {
+        ids, batch, explicit, offset: mcode.j.num(args, "offset"),
+        wait_ms: std.num.min(requested, cap), clamped: requested > 30_000,
+    })
+}
+
+priv fn batch_output(pool: Pool, owner: str, request: Selector, due: bool) -> std.json.Value {
+    let tasks: Vec<std.json.Value> = []
+    let complete = true
+    pool.tasks.with { mut rows =>
+        for id in request.ids {
+            let item = std.json.Value.Null
+            for row in rows {
+                if row.owner == owner && row.id == id {
+                    item = mcode.j.fields([
+                        ("task_id", .Str(id.clone())), ("status", .Str(row.status.clone())),
+                        ("output_bytes", mcode.j.n(row.output.len())),
+                    ])
+                    if active(row.status) { complete = false }
+                    break
+                }
+            }
+            if item.is_null() {
+                item = mcode.j.fields([
+                    ("task_id", .Str(id.clone())), ("status", .Str("not_found")), ("output_bytes", mcode.j.n(0)),
+                ])
+            }
+            tasks.push(move item)
+        }
+    }
+    if !complete && !due { return .Null }
+    let expired = !complete && request.wait_ms > 0
+    let text = "<task_output_batch all_terminal=\"$complete\" timed_out=\"$expired\">\n"
+    for task in tasks { text.push("${task.encode()}\n") }
+    text.push("Call task_output with a task_id to read the output body.\n</task_output_batch>")
+    let facts = mcode.j.fields([
+        ("task_ids", mcode.j.parse(std.json.encode(request.ids))), ("tasks", mcode.j.arr(tasks)),
+        ("all_terminal", .Bool(complete)), ("timed_out", .Bool(expired)),
+        ("effective_wait_ms", mcode.j.n(request.wait_ms)), ("wait_ms_clamped", .Bool(request.clamped)),
+    ])
+    mcode.j.put(answer(text, facts, false), "data", facts)
+}
+
+priv fn page(mut row: Record, request: Selector, due: bool) -> std.json.Value {
+    let size = row.output.len()
+    let offset = if request.explicit { request.offset } else { row.cursor }
+    let start = std.num.min(offset, size)
+    while start < size && !row.output.is_char_boundary(start) { start += 1 }
+    let ready = start < size || !active(row.status)
+    if !ready && !due { return .Null }
+    let end = row.output.floor_char_boundary(std.num.min(size, start + PAGE))
+    let body = if end > start { row.output[start..end].clone() } else { "(no output yet)" }
+    let truncated = end < size || row.truncated
+    let expired = !ready && request.wait_ms > 0
+    let id = row.id
+    let status = row.status
+    let text = "<task_output status=\"$status\">\n"
+    text.push("<task_output_cursor next_offset=\"$end\" truncated=\"$truncated\" timed_out=\"$expired\" />\n")
+    if expired && request.clamped {
+        text.push("<task_output_hint>The requested wait was capped at 30000 ms. The command is still active.</task_output_hint>\n")
+    }
+    if row.execution.is_object() {
+        let detail = if mcode.j.flag(row.execution, "timedOut") { "Timed out" }
+            else if mcode.j.flag(row.execution, "truncated") { "Output limit reached" }
+            else { "Exit code ${mcode.j.num(row.execution, "exitCode")}" }
+        text.push("<bash_status>$detail</bash_status>\n")
+    }
+    text.push("$body\n</task_output>")
+    let facts = mcode.j.fields([
+        ("task_id", .Str(id.clone())), ("status", .Str(status.clone())),
+        ("effective_wait_ms", mcode.j.n(request.wait_ms)), ("wait_ms_clamped", .Bool(request.clamped)),
+        ("timed_out", .Bool(expired)), ("next_offset", mcode.j.n(end)), ("truncated", .Bool(truncated)),
+    ])
+    if row.execution.is_object() { facts = mcode.j.put(facts, "execution", row.execution) }
+    if !request.explicit && !std.tasks.scope_cancelled() { row.cursor = end }
+    let data = mcode.j.put(facts, "content", .Str(row.output[start..end].clone()))
+    mcode.j.put(answer(text, facts, false), "data", data)
+}
+
+priv fn single_output(pool: Pool, owner: str, request: Selector, due: bool) -> std.json.Value {
+    let id = request.ids[0]
+    pool.tasks.with { mut rows =>
+        for row in mut rows {
+            if row.id == id && row.owner == owner { break page(mut row, request, due) }
+        } else { missing(id) }
+    }
+}
+
+priv fn output(pool: Pool, owner: str, args: std.json.Value, budget: u64) -> std.json.Value needs { std.sys.Clock } {
+    let .Some(request) = selector(args, budget) else {
+        return refused("Supply a task_id or 1–32 task_ids. Only a single task accepts an offset.")
+    }
+    let timer = std.time.Timer.start()
+    loop {
+        if std.tasks.scope_cancelled() { return refused("Task output wait cancelled.") }
+        let wake = pool.tasks.with { mut rows => expire(mut rows) }
+        let elapsed = timer.elapsed_ms()
+        let due = elapsed >= request.wait_ms
+        let result = if request.batch { batch_output(pool, owner, request, due) }
+            else { single_output(pool, owner, request, due) }
+        if !result.is_null() { return result }
+        if due { return refused("Task output wait expired.") }
+        // The channel is a coalescing notification. Always check the shared
+        // snapshot before sleeping and again after each wake or cancellation.
+        let slice = std.num.min(wake, request.wait_ms - elapsed)
+        let _ = pool.changed.recv_timeout(slice * 1_000_000)
+    }
+}

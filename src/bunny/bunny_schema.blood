@@ -1,0 +1,143 @@
+namespace mcode.bunny
+
+// Keep the schemas supplied to the model and the type/size checks at dispatch
+// together. The public, no-fails API also accepts calls from outside the UI.
+priv fn tool(name: str, description: str, properties: std.json.Value, required: Vec<str>) -> std.json.Value {
+    let params = mcode.j.fields([
+        ("type", .Str("object")), ("properties", properties.clone()),
+        ("required", mcode.j.parse(std.json.encode(required))), ("additionalProperties", .Bool(false)),
+    ])
+    let definition = mcode.j.fields([
+        ("name", .Str(name.clone())), ("description", .Str(description.clone())), ("parameters", params),
+    ])
+    mcode.j.fields([("type", .Str("function")), ("function", definition)])
+}
+
+pub fn schemas() -> Vec<std.json.Value> {
+    let by_id = mcode.j.parse(r#"{"space_id":{"type":"string","minLength":1,"maxLength":100,"description":"Active space ID from bunny_task_space_list."}}"#)
+    let create = mcode.j.parse(r#"{
+        "name":{"type":"string","minLength":1,"maxLength":80},
+        "goal":{"type":"string","maxLength":10000},
+        "projects":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":1024},
+                    "description":"Project labels only. This never grants filesystem access."}
+    }"#)
+    let update = mcode.j.put(create, "space_id", mcode.j.get(by_id, "space_id"))
+    [
+        tool("bunny_task_space_list", "List active task spaces in this workspace.", mcode.j.obj(), []),
+        tool("bunny_task_space_get", "Get an active space, its context and recent activity.", by_id, ["space_id"]),
+        tool("bunny_task_space_create", "Create a task space with a distinct name.", create, ["name"]),
+        tool("bunny_task_space_update", "Change a space name, goal or projects. Omitted fields stay unchanged.", update, ["space_id"]),
+        tool("bunny_task_space_delete", "Archive an active task space in place only at the user's explicit request.", by_id, ["space_id"]),
+        tool("bunny_task_space_ledger_read", "Page through a space's activity, newest first. Pass nextCursor in cursor.", mcode.j.parse(r#"{
+            "space_id":{"type":"string","minLength":1,"maxLength":100},
+            "limit":{"type":"integer","minimum":1,"maximum":100},
+            "cursor":{"type":"string","maxLength":512}
+        }"#), ["space_id"]),
+        tool("bunny_task_space_context_read", "Read a space's goal, summary and revision before writing.", by_id, ["space_id"]),
+        tool("bunny_task_space_context_write", "Write either a whole summary or sections against the latest revision. Re-read and merge on conflict.", mcode.j.parse(r#"{
+            "space_id":{"type":"string","minLength":1,"maxLength":100},
+            "revision":{"type":"string","minLength":1,"maxLength":100},
+            "summary":{"type":"string","maxLength":32000,"description":"Replace the whole summary without wrapper tags."},
+            "sections":{"type":"array","minItems":1,"maxItems":64,
+                "description":"Replace each heading through the next heading of equal or higher level. Empty content removes it. Missing headings append.",
+                "items":{"type":"object","additionalProperties":false,"required":["heading","content"],
+                    "properties":{"heading":{"type":"string","minLength":1,"maxLength":512},"content":{"type":"string","maxLength":32000}}}},
+            "end_turn":{"type":"boolean","description":"End this turn after a successful write."}
+        }"#), ["space_id", "revision"]),
+        tool("working_state", "Keep recent user agreements. Add requires kind and text. Scope defaults to global within this workspace, or space:<active ID>. Use replaces only for corrections. Update supersedes an active entry with new text, optionally changing scope or expiry. Close requires entry_id and reason, plus a note for answered or withdrawn. List filters by kind, scope and status.", mcode.j.parse(r#"{
+            "action":{"type":"string","enum":["add","update","close","list"]},
+            "entry_id":{"type":"string","minLength":1,"maxLength":100},
+            "kind":{"type":"string","enum":["correction","constraint","open_question","context_gap"]},
+            "text":{"type":"string","minLength":1,"maxLength":4000},
+            "replaces":{"type":"string","maxLength":4000},
+            "scope":{"type":"string","maxLength":200},
+            "expires_at":{"type":"string","maxLength":64,"description":"Future RFC 3339 timestamp. Empty clears expiry."},
+            "reason":{"type":"string","enum":["answered","done","withdrawn"]},
+            "note":{"type":"string","maxLength":4000},
+            "status":{"type":"string","enum":["active","superseded","done"]}
+        }"#), ["action"]),
+    ]
+}
+
+// Upstream uses JavaScript string.length, including the two units of each
+// supplementary-plane character. Byte length would penalize CJK text.
+priv fn units(s: str) -> u64 {
+    let length: u64 = 0
+    for ch in s.chars() {
+        length += if ch > 65535 { 2 } else { 1 }
+    }
+    length
+}
+
+priv fn validate_field(key: str, value: std.json.Value, spec: std.json.Value) fails { Problem } {
+    match mcode.j.text(spec, "type") {
+        "string" => {
+            let .Str(s) = value else { fail invalid("$key must be a string.") }
+            let limit = mcode.j.get(spec, "maxLength").as_u64() ?? 128
+            if s.len() > limit * 3 || units(s) > limit {
+                fail invalid("$key exceeds $limit characters.")
+            }
+            if s.contains("\x00") || (mcode.j.num(spec, "minLength") > 0 && s.trim().is_empty()) {
+                fail invalid("$key must be nonempty and contain no NUL bytes.")
+            }
+            if spec.get_view("enum") is .Some(choices) {
+                if !mcode.j.list(choices).contains(value) { fail invalid("Invalid $key.") }
+            }
+        }
+        "integer" => {
+            let .Some(n) = value.as_u64() else { fail invalid("$key must be a positive integer.") }
+            if n < mcode.j.num(spec, "minimum") || n > mcode.j.num(spec, "maximum") {
+                fail invalid("$key is out of range.")
+            }
+        }
+        "boolean" => if !value.is_bool() { fail invalid("$key must be a boolean.") }
+        "array" => {
+            if !value.is_array() || value.len() < mcode.j.num(spec, "minItems") ||
+                value.len() > mcode.j.num(spec, "maxItems") {
+                fail invalid("Invalid $key array size or type.")
+            }
+            let item = mcode.j.get(spec, "items")
+            for index in 0..value.len() {
+                let .Some(member) = value.at_view(index) else { fail invalid("Invalid $key item.") }
+                validate_field("$key[$index]", member, item)?
+            }
+        }
+        "object" => {
+            let .Object { keys, values } = value else { fail invalid("$key must be an object.") }
+            let properties = mcode.j.get(spec, "properties")
+            if keys.len() != values.len() || keys.len() > properties.len() { fail invalid("Unexpected $key fields.") }
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let field = keys.get(i)
+                let .Some(rule) = properties.get_view(field) else { fail invalid("Unexpected field in $key.") }
+                if seen.contains(field) { fail invalid("Duplicate $field.") }
+                seen.push(field.clone())
+                validate_field(field, values.get(i), rule)?
+            }
+            for field in mcode.j.list(mcode.j.get(spec, "required")) {
+                let name = mcode.j.strval(field)
+                if !seen.contains(name) { fail invalid("Missing $name.") }
+            }
+        }
+        _ => fail invalid("Unsupported Bunny argument.")
+    }
+}
+
+priv fn validate_args(name: str, args: std.json.Value) fails { Problem } {
+    for schema in schemas() {
+        let defn = mcode.j.get(schema, "function")
+        if mcode.j.text(defn, "name") != name { continue }
+        validate_field("arguments", args, mcode.j.get(defn, "parameters"))?
+        if name == "bunny_task_space_context_write" {
+            if args.get_view("summary").is_some() == args.get_view("sections").is_some() {
+                fail invalid("Supply exactly one of summary and sections.")
+            }
+            if args.get_view("sections").is_some() && mcode.j.get(args, "sections").encode().len() > 262144 {
+                fail invalid("Section edits exceed 256 KiB.")
+            }
+        }
+        if name == "working_state" { validate_action(args)? }
+        return
+    }
+    fail invalid("Unknown Bunny tool.")
+}

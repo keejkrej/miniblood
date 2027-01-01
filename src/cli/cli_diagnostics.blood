@@ -1,0 +1,105 @@
+namespace mcode.cli
+
+// Diagnostics are a separate opt-in record. Only identifiers, timing, numeric
+// usage, status and fixed policy names are recorded. Neither request and
+// response bodies nor credentials are serialized here.
+priv struct Diagnostics {
+    path: str = ""
+    inode: u64 = 0
+    device: u64 = 0
+    started_ms: u64 = 0
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { ns.to_u64() / 1000000 } else { 0 }
+}
+
+priv fn create_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    std.sys.Fs.write_all(file, text) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move file)
+            fail std.sys.io(kind, path)
+        },
+    }
+    std.sys.Fs.close(move file)?
+}
+
+priv fn record_start(path: str, opts: std.json.Value) -> Diagnostics
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.create_dir_mode(path, 448) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { fail std.sys.io(kind, path) }
+        },
+    }
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    if !std.sys.Fs.list(path)?.is_empty() { fail std.sys.io(.NotEmpty, path) }
+    let start = now_ms()
+    let record = std.json.object()
+    record.push("schemaVersion", mcode.j.n(1))
+    record.push("startedAtMs", mcode.j.n(start))
+    for key in ["permission", "mode", "promptMode", "outputFormat", "timeoutMs", "maxSteps"] {
+        let v = mcode.j.get(opts, key)
+        if !v.is_null() { record.push(key, v) }
+    }
+    create_private(std.path.join(path, "execution.json"), "${record.finish().encode()}\n")?
+    Diagnostics { path: path.clone(), inode: st.inode, device: st.dev, started_ms: start }
+}
+
+priv fn begin_diagnostics(args: Args, opts: std.json.Value) -> Diagnostics
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    if !args.has("diagnostics-dir") { return Diagnostics {} }
+    let path = expand(mcode.j.text(opts, "cwd"), args.value("diagnostics-dir"))?
+    record_start(path, opts) catch {
+        std.sys.IoError { kind, .. } => fail Invalid {
+            message: "--diagnostics-dir requires a fresh, writable directory (${kind.message()})."
+        },
+    }
+}
+
+priv fn record_finish(log: Diagnostics, result: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if log.path.is_empty() { return }
+    let st = std.sys.Fs.lstat(log.path)?
+    if !(st.kind is .Dir) || st.dev != log.device || st.inode != log.inode {
+        fail std.sys.io(.Invalid, log.path)
+    }
+    let start = mcode.j.fields([("kind", .Str("exec.started")), ("timestampMs", mcode.j.n(log.started_ms))])
+    let stop = std.json.object()
+    stop.push("kind", .Str("exec.completed"))
+    stop.push("timestampMs", mcode.j.n(now_ms()))
+    for key in ["runId", "turnId", "sessionId", "durationMs", "status"] {
+        let value = mcode.j.get(result, key)
+        if !value.is_null() { stop.push(key, value) }
+    }
+    let usage = mcode.j.get(result, "usage")
+    if usage.is_object() {
+        let counts = std.json.object()
+        for key in ["inputTokens", "outputTokens", "cacheReadTokens", "totalTokens"] {
+            counts.push(key, mcode.j.n(mcode.j.num(usage, key)))
+        }
+        stop.push("usage", counts.finish())
+    }
+    let lines = "${start.encode()}\n${stop.finish().encode()}\n"
+    create_private(std.path.join(log.path, "progress.jsonl"), lines)?
+    let failed = mcode.j.text(result, "status") != "succeeded"
+    if failed {
+        let err = mcode.j.get(result, "error")
+        let detail = mcode.j.fields([
+            ("schemaVersion", mcode.j.n(1)), ("status", mcode.j.get(result, "status")),
+            ("category", mcode.j.get(err, "category")), ("code", mcode.j.get(err, "code")),
+            ("redacted", .Bool(true)), ("savedBytes", mcode.j.n(0)),
+        ])
+        create_private(std.path.join(log.path, "failure.json"), "${detail.encode()}\n")?
+    }
+    let status = mcode.j.fields([
+        ("schemaVersion", mcode.j.n(1)), ("status", mcode.j.get(result, "status")),
+        ("diagnosticsComplete", .Bool(true)), ("recoveryReady", .Bool(false)),
+        ("droppedEventCount", mcode.j.n(0)),
+    ])
+    create_private(std.path.join(log.path, "diagnostics-status.json"), "${status.encode()}\n")?
+}

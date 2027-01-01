@@ -1,0 +1,277 @@
+namespace mcode.tools
+
+priv const RESULT_BYTES: u64 = 49_152
+
+priv fn line_prefix(line: u64) -> str {
+    let n = std.text.show(line)
+    let spaces = "      "
+    if n.len() >= 6 { return "$n→" }
+    let padding = spaces[0..6 - n.len()]
+    "$padding$n→"
+}
+
+// Cap by Unicode code points rather than cutting a UTF-8 byte sequence.
+priv fn raw_line(line: str) -> str {
+    if line.len() <= 2000 { return line.clone() }
+    let end: u64 = 0
+    for _i in 0..2000 {
+        if end == line.len() { return line.clone() }
+        end += std.text.decode_char(line, end).len
+    }
+    line[0..end].clone()
+}
+
+priv fn short_line(line: str) -> str {
+    let out = raw_line(line)
+    if out.len() < line.len() { out.push("... (line truncated)") }
+    out
+}
+
+priv fn page_result(text: str, next: u64) -> std.json.Value {
+    let result_text = "$text\n[Output truncated. Continue with next_offset=$next using offset=$next.]"
+    mcode.j.put(success(result_text), "next_offset", mcode.j.n(next))
+}
+
+// Keep a raw page for local programmatic tools. The model receives only
+// the numbered content, with pagination instructions kept out of raw text.
+priv fn read_page(display: str, raw: str, start: u64, count: u64, selected: u64, total: u64,
+                  next: u64, clipped: bool, trailing: bool) -> std.json.Value {
+    let answer = if next > 0 { page_result(display, next) } else { success(display) }
+    let data = mcode.j.fields([
+        ("kind", .Str("text")), ("content", .Str(raw.clone())), ("startLine", mcode.j.n(start)),
+        ("lineCount", mcode.j.n(count)), ("selectedLines", mcode.j.n(selected)), ("totalLines", mcode.j.n(total)),
+        ("truncated", .Bool(next > 0 || clipped)), ("lineClipped", .Bool(clipped)),
+        ("trailingNewline", .Bool(trailing)),
+    ])
+    if next > 0 { data = mcode.j.put(data, "next_offset", mcode.j.n(next)) }
+    mcode.j.put(answer, "data", data)
+}
+
+priv fn numbered(text: str, args: std.json.Value) -> std.json.Value fails { Problem } {
+    let start = std.num.max(1, number_arg(args, "offset", 1)?)
+    let requested = number_arg(args, "limit", 2000)?
+    let limit = std.num.clamp(requested, 1, 2000)
+    let trailing = text.ends_with("\n")
+    let total = std.text.count(text, "\n") + if trailing { 0 } else { 1 }
+    let segments = if trailing { total + 1 } else { total }
+    if start > segments { fail Problem { message: "Offset $start is beyond end of file ($segments lines total)" } }
+    if text.is_empty() || start > total {
+        return read_page("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>",
+                         "", start, 0, 0, total, 0, false, trailing)
+    }
+    // A user limit selects split segments. Joining a page whose last
+    // segment is blank gives a trailing newline and no extra numbered line.
+    let limited = args.get_view("limit").is_some() && requested == limit && limit <= segments - start
+    let final_blank = false
+    let out = ""
+    let raw = ""
+    let clipped = false
+    let at: u64 = 0
+    let number: u64 = 1
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        if number >= start {
+            if number - start >= limit { break }
+            let line = raw_line(text[at..end].clone())
+            let shortened = line.len() < end - at
+            let note = if shortened { "... (line truncated)" } else { "" }
+            if out.len() + line.len() + note.len() + 16 > RESULT_BYTES { break }
+            clipped = clipped || shortened
+            final_blank = limited && number - start + 1 == limit && line.is_empty()
+            if !final_blank { out.push(line_prefix(number)) }
+            out.push(line)
+            out.push(note)
+            raw.push(line)
+            if end < text.len() { out.push("\n"); raw.push("\n") }
+        }
+        number += 1
+        at = end + 1
+    }
+    let selected = number - start
+    let next = if at < text.len() || (limited && selected == limit) { number } else { 0 }
+    let count = if final_blank { selected - 1 } else { selected }
+    read_page(out, raw, start, count, selected, total, next, clipped, trailing)
+}
+
+// Retry a failed single replacement with a copied read block only when every
+// line has the exact consecutive prefix we emitted. Real matches always win.
+priv fn unnumber(text: str) -> Option<str> {
+    let arrow = text.find("→") ?? text.len()
+    if arrow < 6 || arrow > 20 || arrow >= text.len() { return .None }
+    let n = std.num.parse_u64(text[0..arrow].trim()) ?? 0
+    if n == 0 { return .None }
+    let at: u64 = 0
+    let out = ""
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let prefix = line_prefix(n)
+        if !text[at..end].starts_with(prefix) { return .None }
+        out.push(text[at + prefix.len()..end])
+        if end < text.len() { out.push("\n") }
+        if n == std.u64.MAX { return .None }
+        n += 1
+        at = end + 1
+    }
+    .Some(out)
+}
+
+priv fn aliased(args: std.json.Value, canonical_key: str, alternate: str) -> str fails { Problem } {
+    if args.get_view(canonical_key).is_none() {
+        if args.get_view(alternate).is_some() { return string_arg(args, alternate)? }
+    } else if args.get_view(alternate).is_some() {
+        fail Problem { message: "Specify only one of '$canonical_key' and '$alternate'." }
+    }
+    string_arg(args, canonical_key)?
+}
+
+priv struct Change {
+    content: str
+    count: u64
+    stripped: bool
+}
+
+priv fn replacement(text: str, args: std.json.Value) -> Change fails { Problem } {
+    let old = string_arg(args, "old_string")?
+    let updated = string_arg(args, "new_string")?
+    let all = flag_arg(args, "replace_all")?
+    if old.is_empty() { fail Problem { message: "old_string must not be empty." } }
+    if old.len() > MAX_FILE_BYTES || updated.len() > MAX_FILE_BYTES || updated.contains("\0") {
+        fail Problem { message: "Expected UTF-8 edit text of at most 8 MiB without NUL bytes." }
+    }
+    let stripped = false
+    if !all && !text.contains(old) {
+        if unnumber(old) is .Some(block) && !block.is_empty() {
+            old = block
+            updated = unnumber(updated) ?? updated.clone()
+            stripped = true
+        }
+    }
+    // Preserve CRLF when a model copies a Windows file with normalized LF.
+    if text.contains("\r\n") && !text.replace("\r\n", "").contains("\n") {
+        old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+        updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
+    }
+    if old == updated { fail Problem { message: "old_string and new_string must differ." } }
+    let count = std.text.count(text, old)
+    if count == 0 { fail Problem { message: "Could not find the exact text. Read the file and match its whitespace and indentation." } }
+    if count > 1 && !all { fail Problem { message: "Found $count matches. Add context or set replace_all=true." } }
+    if updated.len() > old.len() && count * (updated.len() - old.len()) > MAX_FILE_BYTES - text.len() {
+        fail Problem { message: "The edited file would exceed 8 MiB." }
+    }
+    Change { content: text.replace(old, updated), count, stripped }
+}
+
+priv struct FilePath {
+    target: str
+    name: str
+    parent: str
+    key: str
+}
+
+priv fn file_path(state: State, root: str, tool: str, args: std.json.Value) -> FilePath fails { Problem } {
+    let target = if tool == "edit" { string_arg(args, "file_path")? } else { aliased(args, "path", "file_path")? }
+    let rel = relative_path(root, target)?
+    let name = std.path.file_name(rel) ?? ""
+    if name.is_empty() || target.ends_with("/") { fail Problem { message: "Expected a file path." } }
+    let parent = std.path.parent(rel) ?? ""
+    let key = std.path.join(root, rel)
+    if is_private(state.private_paths, key) { fail Problem { message: "Access to the active profile is denied." } }
+    FilePath { target, name, parent, key }
+}
+
+priv fn file_tool(mut state: State, root: str, tool: str, args: std.json.Value,
+                  budget: Deadline, binding: std.json.Value) -> std.json.Value
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let FilePath { target, name, parent, key } = file_path(state, root, tool, args)?
+    let content = if tool == "write" { string_arg(args, "content")? } else { "" }
+    if content.len() > MAX_FILE_BYTES || content.contains("\0") {
+        fail Problem { message: "Expected at most 8 MiB of UTF-8 text without NUL bytes." }
+    }
+    within_budget(budget)?
+    let checkpoint = mcode.j.text(binding, "version")
+    let dir = if binding.is_null() {
+        open_dir(root, parent, if tool == "write" { .Some(budget) } else { .None }, state.workspace_identity)?
+    } else {
+        let expected = mcode.j.list(mcode.j.get(binding, "parents"))
+        let depth = if parent.is_empty() { 1 } else { parent.split("/").len() + 1 }
+        if mcode.j.text(binding, "operation") != approval_key(root, tool, args) ||
+           expected.is_empty() || expected.len() > depth || checkpoint.is_empty() ||
+           (expected.len() < depth && (tool != "write" || checkpoint != "missing")) { fail changed_destination() }
+        let seen: Vec<std.json.Value> = []
+        approval_dir(root, parent, state.workspace_identity, expected, mut seen, budget)?
+    }
+    defer dir.close_quiet()
+    let stat = stat_at(dir, name)?
+    if !binding.is_null() && (checkpoint == "missing") != stat.is_none() { fail changed_destination() }
+    if stat is .Some(meta) {
+        if config_alias(state.config_identity, meta) { fail Problem { message: "Access to the active profile is denied." } }
+        if !(meta.kind is .File) { fail Problem { message: "Expected a regular file. Symlinks and devices are blocked: $target" } }
+    } else if tool != "write" {
+        fail Problem { message: "File not found: $target" }
+    }
+    if tool == "write" && stat.is_some() && !state.observed.contains(key) {
+        fail Problem { message: "Read '$target' before overwriting it." }
+    }
+    let current = if stat.is_some() { load_text(dir, name, MAX_FILE_BYTES, state.config_identity)? } else { "" }
+    if !binding.is_null() && stat is .Some(approved) && checkpoint != version(approved, current) {
+        fail changed_destination()
+    }
+    let body = if current.starts_with("\u{feff}") { current[3..current.len()].clone() } else { current.clone() }
+    if tool == "read" {
+        let answer = numbered(body, args)?
+        let .Some(meta) = stat else { fail Problem { message: "File not found." } }
+        let revision = version(meta, current)
+        within_budget(budget)?
+        remember(mut state, key, revision)
+        let data = mcode.j.get(answer, "data")
+        let start = mcode.j.num(data, "startLine")
+        let total = mcode.j.num(data, "totalLines")
+        // The desktop detail field includes a trailing empty split segment.
+        if body.ends_with("\n") { total += 1 }
+        let next = mcode.j.num(answer, "next_offset")
+        let shown = mcode.j.num(data, "lineCount")
+        let details = mcode.j.fields([
+            ("path", .Str(key.clone())), ("numLines", mcode.j.n(shown)), ("startLine", mcode.j.n(start)),
+            ("totalLines", mcode.j.n(total)), ("truncatedByOutputLimit", .Bool(next > 0)),
+            ("wholeFileAutoTruncated", .Bool(next > 0 && args.get_view("limit").is_none())),
+        ])
+        return mcode.j.put(answer, "details", mcode.j.fields([("textFile", details)]))
+    }
+    if stat is .Some(meta) && state.observed.lookup(key) is .Some(previous) {
+        if previous != version(meta, current) {
+            fail Problem { message: "File '$target' changed since it was read. Read it again before retrying." }
+        }
+    }
+    let answer = if tool == "write" {
+        if current.starts_with("\u{feff}") || content.starts_with("\u{feff}") {
+            let start: u64 = 0
+            while start < content.len() && content[start..content.len()].starts_with("\u{feff}") { start += 3 }
+            content = "\u{feff}${content[start..content.len()]}"
+            if content.len() > MAX_FILE_BYTES { fail Problem { message: "The file with its BOM exceeds 8 MiB." } }
+        }
+        let details = mcode.j.fields([
+            ("created", .Bool(stat.is_none())), ("bytes_written", mcode.j.n(content.len())),
+            ("encoding", .Str("utf-8")), ("bom", .Bool(content.starts_with("\u{feff}"))),
+        ])
+        let suffix = if stat.is_some() { " (overwrote existing file)" } else { "" }
+        mcode.j.put(success("Successfully wrote ${content.len()} bytes to $key$suffix"), "details", details)
+    } else {
+        let change = replacement(body, args)?
+        content = change.content
+        if current.starts_with("\u{feff}") && !content.starts_with("\u{feff}") {
+            content = "\u{feff}$content"
+            if content.len() > MAX_FILE_BYTES { fail Problem { message: "The edited file with its BOM exceeds 8 MiB." } }
+        }
+        let result_text = "Successfully replaced ${change.count} block(s) in $key."
+        if change.stripped { result_text.push(" Copied line numbers were removed.") }
+        let details = mcode.j.fields([
+            ("replacedCount", mcode.j.n(change.count)), ("line_number_prefixes_stripped", .Bool(change.stripped)),
+        ])
+        mcode.j.put(success(result_text), "details", details)
+    }
+    within_budget(budget)?
+    let revision = save_text(dir, name, content, stat, root, parent, state.workspace_identity, budget)?
+    if !state.changed_files.contains(key) { state.changed_files.push(key.clone()) }
+    remember(mut state, key, revision)
+    answer
+}

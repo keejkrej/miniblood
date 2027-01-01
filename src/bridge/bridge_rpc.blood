@@ -1,0 +1,237 @@
+namespace mcode.bridge
+
+priv const TRANSPORT: str = "desktopService/transport"
+priv const MESSAGE_LIMIT: u64 = 16777216
+
+@derive(Copy)
+priv enum Phase { New, AwaitingNotification, Ready }
+
+priv fn send(value: std.json.Value) needs { std.sys.Stdio } fails { Issue } {
+    let line = value.encode()
+    if line.len() > MESSAGE_LIMIT { fail problem("App-server response exceeds the 16 MiB limit.") }
+    output(line)?
+}
+
+priv fn result(id: std.json.Value, value: std.json.Value) needs { std.sys.Stdio } fails { Issue } {
+    send(mcode.j.fields([("id", id.clone()), ("result", value.clone())]))?
+}
+
+priv fn fault_data(id: std.json.Value, code: i64, message: str, data: std.json.Value)
+    needs { std.sys.Stdio } fails { Issue } {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(code))
+    error.push("message", .Str(message.clone()))
+    if !data.is_null() { error.push("data", data) }
+    send(mcode.j.fields([("id", id.clone()), ("error", error.finish())]))?
+}
+
+priv fn fault(id: std.json.Value, code: i64, message: str) needs { std.sys.Stdio } fails { Issue } {
+    fault_data(id, code, message, .Null)?
+}
+
+priv fn mismatch(id: std.json.Value, version: std.json.Value, client: std.json.Value, transport: bool)
+    needs { std.sys.Stdio } fails { Issue } {
+    let expected: u64 = if transport { 2 } else { 1 }
+    let n = integer(version)
+    let known = n > 0 && n != std.u64.MAX
+    let newer = known && n > expected
+    let reason = if version.is_null() { "Missing" } else if known { "TooOld" } else { "Invalid" }
+    let who = if newer { "server" } else { "client" }
+    let field = if transport { "TransportProtocol" } else { "Protocol" }
+    let details = std.json.object()
+    details.push("kind", .Str(if transport { "transportProtocolMismatch" } else { "protocolMismatch" }))
+    details.push("reason", .Str("$who$field$reason"))
+    details.push("client${field}Version", if known { mcode.j.n(n) } else { .Null })
+    details.push("server${field}Version", mcode.j.n(expected))
+    if !transport {
+        let number = integer(client)
+        if bounded(client, 256, false) || (number > 0 && number != std.u64.MAX) {
+            details.push("clientVersion", client)
+        }
+        details.push("serverVersion", .Str(mcode.cli.VERSION))
+    }
+    details.push("recommendedAction", .Str(if newer { "upgradeRemoteCli" } else { "upgradeClient" }))
+    let label = if transport { "RuntimeTransport" } else { "SSH app-server" }
+    let kind = if transport { "transport" } else { "protocol" }
+    let number = if known { std.text.show(n) } else { "unknown" }
+    let target = if newer { "MCode CLI on the SSH host" } else { "the MCode client" }
+    let message = "MCode $label protocol mismatch (client $kind $number, server $kind $expected). Upgrade $target and reconnect."
+    fault_data(id, if transport { -32004 } else { -32005 }, message, details.finish())?
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for value in values { items.push(.Str(value.clone())) }
+    mcode.j.arr(items)
+}
+
+// Only announce capabilities actually served. In particular there is no
+// OAuth authority, persistent daemon, raw binary channel or event replay.
+priv fn capabilities() -> std.json.Value {
+    let desktop = mcode.j.fields([
+        ("contract", .Str("DesktopService")), ("transportMethod", .Str(TRANSPORT)),
+        ("transportProtocolVersion", mcode.j.n(2)), ("requestFrame", .Str("RuntimeTransportWireRequestFrame")),
+        ("responseFrames", strings(["response-start", "stream-chunk", "stream-done", "stream-error"])),
+        ("binaryPayloadEncoding", .Str("base64")), ("binaryPayloadEncodings", strings(["base64"])),
+        ("flowControl", strings(["streamWindow", "stream-credit", "abort"])),
+        ("defaultStreamWindow", mcode.j.n(16)), ("maxStreamWindow", mcode.j.n(256)),
+        ("negotiatedBinaryPayloadEncoding", .Str("base64")),
+    ])
+    mcode.j.fields([
+        ("methods", strings([TRANSPORT])), ("clientNotifications", strings(["initialized", TRANSPORT])),
+        ("serverNotifications", strings([TRANSPORT])), ("transports", strings(["stdio"])),
+        ("desktopService", desktop), ("features", mcode.j.arr([])),
+        ("reconnect", mcode.j.fields([("history", .Bool(false))])),
+        ("auth", mcode.j.fields([("deviceAuthorization", .Bool(false)), ("credentialTransfer", .Bool(false))])),
+    ])
+}
+
+priv fn initialize(mut phase: Phase, opts: std.json.Value, id: std.json.Value, params: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Random } fails { Issue } {
+    if !(phase is .New) {
+        fault(id, -32003, "The app-server connection is already initialized.")?
+        return
+    }
+    let version = mcode.j.get(params, "protocolVersion")
+    if integer(version) != 1 {
+        mismatch(id, version, mcode.j.get(mcode.j.get(params, "clientInfo"), "version"), false)?
+        return
+    }
+    let desktop = mcode.j.get(mcode.j.get(params, "capabilities"), "desktopService")
+    let transport = mcode.j.get(desktop, "transportProtocolVersion")
+    if integer(transport) != 2 {
+        mismatch(id, transport, .Null, true)?
+        return
+    }
+    let info = mcode.j.fields([("name", .Str("mcode-app-server")), ("title", .Str("MCode SSH App Server")),
+        ("version", .Str(mcode.cli.VERSION))])
+    let os = match std.os.target() {
+        .Linux => "linux", .MacOs => "darwin", .Windows => "win32", .Wasm => "wasm",
+    }
+    let environment = mcode.j.fields([
+        ("platformFamily", .Str(if os == "win32" { "windows" } else { "unix" })),
+        ("platformOs", .Str(os)), ("arch", .Str(if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" })),
+        ("dataDir", mcode.j.get(opts, "dataDir")),
+    ])
+    let uuid = std.Uuid.v4() catch {
+        std.os.Errno { .. } => {
+            fault(id, -32603, "Could not create an app-server instance ID.")?
+            return
+        },
+    }
+    let identity = mcode.j.fields([("instanceId", .Str(uuid.text())), ("protocolVersion", mcode.j.n(1)),
+        ("version", .Str(mcode.cli.VERSION))])
+    result(id, mcode.j.fields([("protocolVersion", mcode.j.n(1)), ("serverInfo", info),
+        ("workspaceDir", mcode.j.get(opts, "cwd")), ("environment", environment),
+        ("hostIdentity", identity), ("capabilities", capabilities())]))?
+    phase = .AwaitingNotification
+}
+
+priv fn valid_id(id: std.json.Value) -> bool {
+    if id.is_number() { return id.as_f64().is_some() }
+    let .Some(s) = id.as_str_view() else { return false }
+    !s.is_empty() && s.len() <= 4096
+}
+
+priv fn response_error(value: std.json.Value) -> str {
+    if !has(value, "id") || (!has(value, "result") && !has(value, "error")) {
+        return "Message must be a request, notification, or response."
+    }
+    let id = mcode.j.get(value, "id")
+    if !id.is_null() && !valid_id(id) { return "Response id must be a string, number, or null." }
+    if has(value, "error") {
+        if has(value, "result") { return "Response cannot contain both result and error." }
+        if !mcode.j.get(mcode.j.get(value, "error"), "code").is_number() {
+            return "Response error must contain a numeric code."
+        }
+    }
+    ""
+}
+
+priv fn handle(mut phase: Phase, opts: std.json.Value, value: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Issue } {
+    if !value.is_object() {
+        fault(.Null, -32600, "Message must be a JSON object.")?
+        return
+    }
+    let method = mcode.j.text(value, "method")
+    if method.trim().is_empty() || method.len() > 4096 {
+        let issue = response_error(value)
+        if !issue.is_empty() { fault(.Null, -32600, issue)? }
+        return
+    }
+    let request = has(value, "id")
+    let id = mcode.j.get(value, "id")
+    if request && !valid_id(id) {
+        fault(.Null, -32600, "Request id must be a string or number.")?
+        return
+    }
+    let params = mcode.j.get(value, "params")
+    if has(value, "params") && !params.is_object() {
+        fault(.Null, -32602, "Request params must be an object.")?
+        return
+    }
+    if !request {
+        if method == "initialized" && phase is .AwaitingNotification { phase = .Ready }
+        if method == TRANSPORT && phase is .Ready { transport(opts, .Null, params)? }
+    } else if method == "initialize" {
+        initialize(mut phase, opts, id, params)?
+    } else if phase is .New {
+        fault(id, -32002, "The app-server connection must be initialized first.")?
+    } else if phase is .AwaitingNotification {
+        fault(id, -32002, "Send the initialized notification before app-server requests.")?
+    } else if method == TRANSPORT {
+        transport(opts, id, params)?
+    } else {
+        fault(id, -32601, "Unknown app-server method: $method")?
+    }
+}
+
+priv fn receive(mut phase: Phase, opts: std.json.Value, bytes: [u8], size: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Issue } {
+    if size > MESSAGE_LIMIT {
+        let details = mcode.j.fields([("sizeBytes", mcode.j.n(size)), ("maxMessageBytes", mcode.j.n(MESSAGE_LIMIT))])
+        fault_data(.Null, -32600, "Message exceeds the 16777216-byte app-server limit.", details)?
+        return
+    }
+    if std.bytes.trim_ascii(bytes).is_empty() { return }
+    let value = std.json.decode_value_bytes(bytes, 64) catch {
+        std.json.Bad { .. } => {
+            fault(.Null, -32700, "Invalid JSON.")?
+            return
+        },
+    }
+    handle(mut phase, opts, value)?
+}
+
+// Frame the byte stream before decoding UTF-8. Oversized lines are drained,
+// counting discarded bytes, so the next request can still be handled.
+priv fn serve(opts: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Issue } {
+    let phase: Phase = .New
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let size: u64 = 0
+    loop {
+        chunk.clear()
+        let count = std.sys.Stdio.read_in_max(mut chunk, 65536) catch {
+            std.sys.IoError { .. } => fail problem("Failed to read app-server input."),
+        }
+        if count == 0 {
+            if size > 0 { receive(mut phase, opts, line, size)? }
+            return
+        }
+        let bytes = chunk.view_of()
+        let start: u64 = 0
+        while start < count {
+            let end = std.bytes.find_byte(bytes, start, count, '\n')
+            size += end - start
+            if size <= MESSAGE_LIMIT { line.push_bytes(bytes[start..end]) }
+            if end == count { break }
+            receive(mut phase, opts, line, size)?
+            line.clear()
+            size = 0
+            start = end + 1
+        }
+    }
+}

@@ -1,0 +1,64 @@
+namespace mcode.web
+
+priv fn printable(c: u32) -> bool {
+    c >= 32 && !(c >= 127 && c <= 159) && !(c >= 8234 && c <= 8238) &&
+        !(c >= 8294 && c <= 8297) && c != 0xfeff
+}
+
+priv fn clean(text: str) -> str {
+    let output = ""
+    for c in text.replace("\r\n", "\n").replace("\r", "\n").chars() {
+        if c == 9 || c == 10 || printable(c) { std.text.push_char(mut output, c) }
+    }
+    output
+}
+
+priv fn shorten(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let cut = text.floor_char_boundary(limit - 3)
+    "${text[0..cut]}…"
+}
+
+// The local adapter's estimate counts CJK scalars as one token and groups
+// other Unicode scalars in fours. Count in quarter tokens to round only once.
+priv fn units(c: u32) -> u64 {
+    if (c >= 0x3000 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x4dbf) ||
+        (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) ||
+        (c >= 0xff00 && c <= 0xffef) || (c >= 0xac00 && c <= 0xd7af) ||
+        (c >= 0x20000 && c <= 0x2fa1f) { return 4 }
+    1
+}
+
+priv fn estimate(text: str) -> u64 {
+    let total: u64 = 0
+    for c in text.chars() { total += units(c) }
+    (total + 3) / 4
+}
+
+priv fn clip(text: str) -> str {
+    let tokens = estimate(text)
+    if tokens <= 16_000 && text.len() <= 65_536 { return text.clone() }
+    let reason = if tokens > 16_000 { "estimated $tokens tokens exceeded 16000" } else { "exceeded 64 KiB" }
+    let marker = "\n\n[web_fetch response truncated: $reason; omitted middle content.]\n\n"
+    let bytes = (65_536 - marker.len()) / 2
+    let budget = 16_000 - estimate(marker)
+    let remaining = (budget / 2) * 4
+    let head: u64 = 0
+    while head < text.len() {
+        let d = std.text.decode_char(text, head)
+        let cost = units(d.c)
+        if cost > remaining || head + d.len > bytes { break }
+        remaining -= cost
+        head += d.len
+    }
+    let tail = text.len()
+    remaining = (budget - budget / 2) * 4
+    while tail > head {
+        let prev = text.floor_char_boundary(tail - 1)
+        let cost = units(std.text.decode_char(text, prev).c)
+        if cost > remaining || text.len() - prev > bytes { break }
+        remaining -= cost
+        tail = prev
+    }
+    "${text[0..head]}$marker${text[tail..text.len()]}"
+}

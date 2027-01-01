@@ -1,0 +1,267 @@
+namespace mcode.providers
+
+// Return a closed set of diagnostics. Gateway messages and curl stderr can
+// echo authorization headers, model input and tool output.
+priv fn failure(code: str, message: str, status: u64, retryable: bool) -> std.json.Value {
+    let details = if status == 0 { message.clone() } else { "Provider HTTP $status. $message" }
+    mcode.j.fields([
+        ("error", .Str(details)), ("code", .Str(code.clone())),
+        ("status", mcode.j.n(status)), ("retryable", .Bool(retryable))
+    ])
+}
+
+priv fn retryable(code: str) -> bool {
+    match code {
+        "connect" | "dns" | "disconnected" | "overloaded" | "interrupted" | "rate_limit" | "timeout" => true
+        _ => false
+    }
+}
+
+priv fn describe(code: str) -> str {
+    match code {
+        "timeout" => "Provider request timed out."
+        "cancelled" => "Provider request was cancelled."
+        "connect" => "Could not connect to the provider. Check the endpoint and port."
+        "dns" => "Could not resolve the provider host."
+        "tls" => "The TLS connection or certificate verification failed."
+        "curl_missing" => "Install curl and ensure it is available on PATH."
+        "denied" => "The provider denied access to this resource."
+        "authentication" => "The provider rejected the API credentials."
+        "redirect" => "The provider redirected the request. Configure the final endpoint directly."
+        "rate_limit" => "The provider rate limit was reached."
+        "quota" => "The provider quota is exhausted. Check account limits."
+        "overloaded" => "The provider is temporarily unavailable."
+        "missing" => "Provider endpoint or model not found. Check the API format, base URL and model."
+        "context" => "The request exceeds the model context window. Compact the history or remove attachments."
+        "too_large" => "The request is too large. Reduce the prompt or attachment size."
+        "response_too_large" => "The provider response exceeded the 16 MiB limit."
+        "request" => "The provider rejected the request. Check the API format, model and options."
+        "bad_headers" => "Provider headers must be valid single-line string values."
+        "invalid_url" => "Use an HTTP or HTTPS provider base URL without user information or fragment."
+        "bad_call" => "The provider returned an invalid tool call. No tool was executed."
+        "conflicting_snapshot" => "The provider's final answer conflicts with previously streamed text. No tool was executed."
+        "after_finish" => "The provider changed its response after completion. No tool was executed."
+        "truncated_call" => "The model did not finish its tool call successfully. No tool was executed."
+        "too_many_calls" => "The provider returned too many tool calls in a single message."
+        "bad_http" => "The provider returned a malformed HTTP response."
+        "bad_json" => "The provider returned malformed JSON. Check the configured API format."
+        "empty" => "The provider returned no usable text or tool calls. Check the API format."
+        "disconnected" | "interrupted" => "The provider connection ended before a complete response arrived."
+        "upstream" => "The provider returned an error while generating the response."
+        "filtered" => "The provider blocked the response."
+        "protocol" => "Unknown provider protocol."
+        _ => "The provider transport failed. Check curl and the configured endpoint."
+    }
+}
+
+priv fn diagnostic(reply: HttpReply) -> std.json.Value {
+    failure(reply.code, describe(reply.code), reply.status, retryable(reply.code) && !reply.emitted && !reply.retry.denied)
+}
+
+priv fn http_error(reply: HttpReply) -> str {
+    if !reply.code.is_empty() { return reply.code.clone() }
+    if reply.status >= 200 && reply.status < 300 { return "" }
+    if reply.status >= 300 && reply.status < 400 { return "redirect" }
+    if reply.data.len() < 65_536 {
+        let detail = mcode.j.get(mcode.j.parse(reply.data), "error")
+        let code = mcode.j.text(detail, "code")
+        if code == "context_length_exceeded" { return "context" }
+        if code == "insufficient_quota" || mcode.j.text(detail, "type") == "billing_error" { return "quota" }
+        if code == "model_not_found" { return "missing" }
+        if code == "invalid_api_key" { return "authentication" }
+    }
+    match reply.status {
+        401 => "authentication"
+        403 => "denied"
+        404 => "missing"
+        408 | 504 => "timeout"
+        413 => "too_large"
+        429 => "rate_limit"
+        409 | 500 | 502 | 503 | 529 => "overloaded"
+        _ => "request"
+    }
+}
+
+priv fn provider_keys(config: std.json.Value) -> Vec<str> {
+    let keys: Vec<str> = []
+    let first = mcode.j.text(config, "apiKey")
+    if !first.is_empty() { keys.push(first) }
+    for value in mcode.j.list(mcode.j.get(config, "apiKeys")) {
+        let key = mcode.j.strval(value)
+        if !key.is_empty() && !keys.contains(key) { keys.push(key) }
+    }
+    if keys.is_empty() { keys.push("") }
+    keys
+}
+
+priv fn timeout_ms(config: std.json.Value) -> u64 {
+    let ms = mcode.j.num(config, "timeoutMs")
+    if ms == 0 { 120_000 } else { std.num.min(ms, MAX_TIMEOUT_MS) }
+}
+
+priv fn remaining(timer: std.time.Timer, budget: u64) -> u64 needs { std.sys.Clock } {
+    let elapsed = timer.elapsed_ms()
+    if elapsed >= budget { 0 } else { budget - elapsed }
+}
+
+priv fn pause(ms: u64) needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 && !std.tasks.scope_cancelled() {
+        let span = std.num.min<u64>(left, 50)
+        std.time.sleep(std.time.millis(span.to_i64()))
+        left -= span
+    }
+}
+
+priv fn exchange(config: std.json.Value, url: str, body: str, sequence: u64, timer: std.time.Timer, delta: str -> ()) -> HttpReply needs { std.sys.Process, std.sys.Clock } {
+    if url.is_empty() || has_controls(url) { return HttpReply { code: "invalid_url" } }
+    let api = mcode.j.text(config, "api")
+    let decoding = if body.is_empty() { "" } else { api.clone() }
+    let extras = mcode.j.get(config, "headers")
+    let keys = provider_keys(config)
+    let budget = timeout_ms(config)
+    let retries = std.num.min<u64>(mcode.j.get(config, "maxRetries").as_u64() ?? 2, 5)
+    let attempt: u64 = 0
+    let which: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { return HttpReply { code: "cancelled" } }
+        let .Some(headers) = request_headers(api, keys[which], extras) else { return HttpReply { code: "bad_headers" } }
+        if body.is_empty() && api != GEMINI && !keys[which].is_empty() {
+            if !headers.contains("authorization") { headers.insert("authorization", "Bearer ${keys[which]}") }
+            if !headers.contains("x-api-key") { headers.insert("x-api-key", keys[which].clone()) }
+        }
+        let input = curl_input(url, headers, body)
+        // Keep each curl config line below its 10 MiB parser limit.
+        if input.len() > 10_000_000 { return HttpReply { code: "too_large" } }
+        let left = remaining(timer, budget)
+        if left == 0 { return HttpReply { code: "timeout" } }
+        let reply = transfer(input, left, decoding, sequence, config, delta)
+        reply.code = http_error(reply)
+        if reply.code.is_empty() || reply.emitted || reply.retry.denied || attempt >= retries || std.tasks.scope_cancelled() { return reply }
+        let rotate = which + 1 < keys.len() && (
+            reply.code == "authentication" || reply.code == "denied" || reply.code == "quota" || reply.code == "rate_limit"
+        )
+        if rotate { which += 1 }
+        else if retryable(reply.code) && (!body.is_empty() || config.get_view("maxRetries").is_some()) {
+            let delay = reply.retry.wait_ms ?? (200 << attempt)
+            if delay >= remaining(timer, budget) || delay > 30_000 { return reply }
+            pause(delay)
+        } else { return reply }
+        attempt += 1
+    }
+}
+
+/// Return one complete assistant message, reporting visible text as it arrives.
+/// A failed request that has already emitted text is never replayed implicitly.
+pub fn complete_stream(config: std.json.Value, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>, delta: str -> ()) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let api = mcode.j.text(config, "api")
+    let base = mcode.j.text(config, "baseURL")
+    let model = mcode.j.text(config, "model")
+    if model.trim().is_empty() { return failure("config", "Select a model before starting a turn.", 0, false) }
+    let streaming = mcode.j.get(config, "stream").as_bool() ?? true
+    let url = endpoint(api, base, model, streaming)
+    let body = request_body(config, messages, tools, streaming) catch {
+        e => return failure("config", e.why, 0, false)
+    }
+    let reply = exchange(config, url, body, messages.len(), timer, delta)
+    if !reply.code.is_empty() { return diagnostic(reply) }
+    reply.result
+}
+
+/// Same contract as complete_stream without a live event sink.
+pub fn complete(config: std.json.Value, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    complete_stream(config, messages, tools) { _ => () }
+}
+
+priv fn discovery_urls(api: str, base: str) -> Vec<str> {
+    let url = endpoint(api, base, "probe", false)
+    if url.is_empty() { return [] }
+    let root = url[0..url.find("?") ?? url.len()].clone()
+    if api == GEMINI {
+        let normalized = root.strip_suffix("/models/probe:generateContent") ?? return []
+        return ["$normalized/models?pageSize=1000"]
+    }
+    if api == MESSAGES {
+        let normalized = root.strip_suffix("/v1/messages") ?? return []
+        let origin = (std.url.parse(normalized) ?? return []).origin()
+        let urls: Vec<str> = ["$normalized/v1/models", "$normalized/models"]
+        if origin != normalized { urls.push("$origin/models") }
+        return urls
+    }
+    if api != CHAT && api != RESPONSES { return [] }
+    let path = if api == CHAT { "/chat/completions" } else { "/responses" }
+    let normalized = root.strip_suffix(path) ?? return []
+    ["$normalized/models"]
+}
+
+priv fn collect_models(api: str, doc: std.json.Value, mut models: Vec<std.json.Value>, mut seen: Set<str>) -> bool {
+    if !doc.is_object() { return false }
+    // Gemini also accepts the OpenAI-shaped data array on compatible gateways.
+    let native_gemini = api == GEMINI && (doc.get_view("models").is_some() || doc.get_view("data").is_none())
+    if native_gemini && doc.get_view("models").is_none() { return true }
+    let entries = mcode.j.get(doc, if native_gemini { "models" } else { "data" })
+    if !entries.is_array() { return false }
+    for model in mcode.j.list(entries) {
+        let id = model_id(model, api, native_gemini)
+        if id.is_empty() || has_controls(id) || !seen.insert(id.clone()) { continue }
+        let name = mcode.j.text(model, "name")
+        let title = mcode.j.text(model, "displayName")
+        if title.is_empty() { title = mcode.j.text(model, "display_name") }
+        if title.is_empty() && !native_gemini { title = name }
+        if title.is_empty() || has_controls(title) { title = id.clone() }
+        models.push(mcode.j.fields([("id", .Str(id)), ("name", .Str(title))]))
+        if models.len() >= 20_000 { break }
+    }
+    true
+}
+
+priv fn page_cursor(doc: std.json.Value, api: str) -> str {
+    if api == GEMINI { return mcode.j.text(doc, "nextPageToken") }
+    if api == MESSAGES && mcode.j.flag(doc, "has_more") { return mcode.j.text(doc, "last_id") }
+    ""
+}
+
+// All pages share a deadline. Build each URL from the configured endpoint,
+// never an arbitrary next-link received from a provider.
+priv fn pages(config: std.json.Value, url: str, timer: std.time.Timer, first: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let api = mcode.j.text(config, "api")
+    let models: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    let cursors: Set<str> = Set.new()
+    let doc = mcode.j.parse(first)
+    for page in 1..=20 {
+        if !collect_models(api, doc, mut models, mut seen) {
+            if api == MESSAGES && !models.is_empty() { break }
+            return failure("bad_json", "The provider did not return a model list.", 0, false)
+        }
+        let cursor = page_cursor(doc, api)
+        if page >= 20 || models.len() >= 20_000 || cursor.trim().is_empty() || cursor.len() > 4096 ||
+            has_controls(cursor) || !cursors.insert(cursor.clone()) { break }
+        let next = url.clone()
+        if api == GEMINI { next.push("&pageToken=") } else { next.push("?after_id=") }
+        std.url.encode_component(mut next, cursor)
+        let reply = exchange(config, next, "", 0, timer) { _ => () }
+        if !reply.code.is_empty() {
+            if api == MESSAGES && !models.is_empty() && reply.code != "cancelled" { break }
+            return diagnostic(reply)
+        }
+        doc = mcode.j.parse(reply.data)
+    }
+    mcode.j.fields([("models", mcode.j.arr(models))])
+}
+
+/// Discover model names without issuing a billable generation request.
+pub fn discover(config: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let timeout = std.num.min<u64>(timeout_ms(config), 10_000)
+    let bounded = mcode.j.put(config, "timeoutMs", mcode.j.n(timeout))
+    let urls = discovery_urls(mcode.j.text(config, "api"), mcode.j.text(config, "baseURL"))
+    let reply = HttpReply { code: "invalid_url" }
+    for url in urls {
+        reply = exchange(bounded, url, "", 0, timer) { _ => () }
+        if reply.code.is_empty() { return pages(bounded, url, timer, reply.data) }
+        if reply.status != 404 && reply.status != 405 { break }
+    }
+    diagnostic(reply)
+}

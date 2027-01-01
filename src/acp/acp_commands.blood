@@ -1,0 +1,152 @@
+namespace mcode.acp
+
+priv fn command_entry(name: str, description: str, hint: str) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("name", .Str(name.clone()))
+    entry.push("description", .Str(description.clone()))
+    if !hint.is_empty() { entry.push("input", mcode.j.fields([("hint", .Str(hint.clone()))])) }
+    entry.finish()
+}
+
+priv fn commands(opts: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let items: Vec<std.json.Value> = [
+        command_entry("help", "List available commands", ""),
+        command_entry("new", "Explain how to start a new session", ""),
+        command_entry("model", "List models or select one", "[provider/model]"),
+        command_entry("status", "Show the workspace and session settings", ""),
+        command_entry("doctor", "Show local runtime diagnostics", ""),
+        command_entry("mcp", "Show this host's MCP status", ""),
+        command_entry("side", "Ask a temporary read-only question", "<question>"),
+        command_entry("context", "Show estimated conversation size", ""),
+        command_entry("skills", "List enabled skills", "[filter]"),
+        command_entry("usage", "Show recorded token usage", ""),
+        command_entry("compact", "Condense older conversation turns", ""),
+    ]
+    let used: Set<str> = Set.new()
+    let _ = used.insert("btw")
+    for item in items { let _ = used.insert(mcode.j.text(item, "name")) }
+    for skill in mcode.skills.discover(opts) {
+        let name = std.text.ascii_lower_str(mcode.j.text(skill, "name"))
+        if name.is_empty() || name.len() > 128 || !used.insert(name.clone()) { continue }
+        let detail = mcode.j.text(skill, "description")
+        items.push(command_entry(name, "[Skill] $detail", "[instructions]"))
+    }
+    items
+}
+
+priv fn advertise(sid: str, opts: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    notify(sid, mcode.j.fields([
+        ("sessionUpdate", .Str("available_commands_update")),
+        ("availableCommands", mcode.j.arr(commands(opts))),
+    ]))?
+}
+
+priv fn help_text(opts: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let output = "Available commands"
+    for item in commands(opts) {
+        let hint = mcode.j.text(mcode.j.get(item, "input"), "hint")
+        output.push("\n- /${mcode.j.text(item, "name")}")
+        if !hint.is_empty() { output.push(" $hint") }
+        output.push(" — ${mcode.j.text(item, "description")}")
+    }
+    output
+}
+
+priv fn model_text(active: Active) -> str needs { std.sys.Env, std.sys.Fs } {
+    let catalog = model_catalog(mcode.config.snapshot(active.opts))
+    if catalog.models.is_empty() { return "No models are available for this session." }
+    let output = "Available models"
+    for item in catalog.models {
+        output.push("\n- ${item.id} (${item.name})")
+        if item.id == catalog.current { output.push(" [selected]") }
+    }
+    output.push("\n\nUse /model <provider/model> to switch.")
+    output
+}
+
+priv fn usage_text(usage: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    for field in [("inputTokens", "Input"), ("outputTokens", "Output"), ("reasoningTokens", "Reasoning"),
+        ("cacheReadTokens", "Cache read"), ("cacheWriteTokens", "Cache write"), ("totalTokens", "Total")] {
+        if mcode.j.get(usage, field.0).as_u64() is .Some(tokens) { lines.push("${field.1}  $tokens tokens") }
+    }
+    if lines.is_empty() { "No recorded token usage for this session." } else { std.text.join(lines, "\n") }
+}
+
+priv struct Command {
+    name: str
+    arg: str
+}
+
+priv fn parse_command(text: str) -> Command {
+    let end: u64 = 1
+    while end < text.len() && !std.text.is_ascii_space(text.byte(end)) { end += 1 }
+    Command { name: text[1..end].clone(), arg: text[end..text.len()].trim() }
+}
+
+// Local operations only mutate a staged copy. The prompt dispatcher checks
+// cancellation before saving or publishing any updates.
+priv fn command(mut active: Active, sid: str, cmd: Command) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Fault } {
+    let key = cmd.name
+    let arg = cmd.arg
+    if key == "model" {
+        if arg.is_empty() { return .Some(model_text(active)) }
+        choose_model(mut active, arg)?
+        return .Some("Model selected  $arg")
+    }
+    if key == "skills" {
+        return .Some(mcode.skills.describe(mcode.skills.discover(active.opts), arg))
+    }
+    let local: Vec<str> = ["doctor", "mcp", "help", "new", "status", "context", "usage", "compact"]
+    if !local.contains(key) { return .None }
+    if !arg.is_empty() { fail invalid("Use /$key without arguments.") }
+    match key {
+        "doctor" => {
+            let config = mcode.config.resolve(active.opts)
+            let issue = mcode.j.text(config, "code")
+            let provider = if issue.is_empty() { "Configured" } else { issue }
+            .Some("MiniMax Code  ${mcode.cli.VERSION}\nProvider  $provider\nWorkspace  ${mcode.j.text(active.opts, "cwd")}\nMCP  Disabled")
+        }
+        "mcp" => .Some("MCP servers are disabled in this ACP host.")
+        "help" => .Some(help_text(active.opts))
+        "new" => .Some("Start a new thread in your ACP client to begin a fresh session.")
+        "usage" => .Some(usage_text(mcode.j.get(active.session, "usage")))
+        "status" => {
+            let model = model_catalog(mcode.config.snapshot(active.opts)).current
+            let mode = if mcode.j.flag(active.opts, "plan") { "Plan" } else { "Default" }
+            let cwd = mcode.j.text(active.opts, "cwd")
+            let access = if mode == "Default" && may_ask(active.opts) { "Ask before edits" } else { "Read only" }
+            .Some("Session  $sid\nWorkspace  $cwd\nModel  $model\nMode  $mode\nTools  $access")
+        }
+        "context" => {
+            let messages = mcode.j.list(mcode.j.get(active.session, "messages"))
+            .Some("${messages.len()} messages, approximately ${mcode.runtime.estimate(messages)} tokens.")
+        }
+        "compact" => {
+            let messages = mcode.j.list(mcode.j.get(active.session, "messages"))
+            let reduced = mcode.runtime.compact(messages)
+            if reduced.len() >= messages.len() {
+                return .Some("No compaction is needed for this conversation yet.")
+            }
+            active.session = mcode.j.put(active.session, "messages", mcode.j.arr(reduced))
+            .Some("Compacted ${messages.len()} messages to ${reduced.len()}.")
+        }
+        _ => .None
+    }
+}
+
+priv fn publish_command(mut active: Active, move staged: Active, inbox: Inbox, sequence: u64,
+    sid: str, cmd: Command, message: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    if finish_ticket(inbox, sequence) { return stop("cancelled") }
+    if !workspace_current(staged.opts) { fail invalid("Session workspace changed.") }
+    let model = cmd.name == "model" && !cmd.arg.is_empty()
+    let compacted = cmd.name == "compact" && active.session != staged.session
+    if model || compacted || mcode.j.num(staged.session, "revision") == 0 { commit(mut staged)? }
+    if model { let _ = control_update(staged, sid, true)? }
+    notify(sid, message_chunk("agent_message_chunk", "", text_block(message)))?
+    active = move staged
+    stop("end_turn")
+}

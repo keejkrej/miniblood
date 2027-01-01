@@ -1,0 +1,241 @@
+namespace mcode.config
+
+priv fn valid_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+priv fn safe_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+// Only a whole ${NAME} is a reference. Never interpolate arbitrary text from a
+// provider file and never substitute an unrelated key when resolution fails.
+priv fn credential(raw: str) -> str needs { std.sys.Env } fails { Problem } {
+    let value = raw.trim()
+    if value.starts_with(r"${") && value.ends_with("}") {
+        let name = value[2..value.len() - 1].clone()
+        if !valid_env_name(name) { fail problem("Invalid environment variable reference in apiKey.") }
+        value = env(name)
+        if value.is_empty() { fail problem("Provider credential references $name, which is not set.") }
+    }
+    if !safe_value(value) { fail problem("Invalid control character in provider credential.") }
+    value
+}
+
+priv struct StoredKey {
+    value: str,
+    name: str = "",
+    enabled: bool = true,
+}
+
+// Keep disabled keys in their original positions for the provider view.
+// The first occurrence controls whether a duplicate is eligible for requests.
+priv fn stored_keys(options: std.json.Value) -> Vec<StoredKey> {
+    let stored: Vec<StoredKey> = []
+    let seen: Set<str> = Set.new()
+    for item in mcode.j.list(mcode.j.get(options, "apiKeys")) {
+        let key = first([mcode.j.text(item, "key"), mcode.j.strval(item)])
+        if key.is_empty() || !seen.insert(key.clone()) { continue }
+        stored.push(StoredKey { value: key, name: mcode.j.text(item, "name").trim(), enabled: enabled(item) })
+    }
+    if stored.is_empty() {
+        let key = mcode.j.text(options, "apiKey").trim()
+        let name = mcode.j.text(options, "apiKeyEnv").trim()
+        if !key.is_empty() { stored.push(StoredKey { value: key }) } else if valid_env_name(name) {
+            let reference = r"${"
+            reference.push(name)
+            reference.push("}")
+            stored.push(StoredKey { value: reference })
+        }
+    }
+    stored
+}
+
+priv fn first_enabled_key(stored: Vec<StoredKey>) -> str {
+    for key in stored { if key.enabled { return key.value.clone() } }
+    ""
+}
+
+priv fn credentials(options: std.json.Value, url: str) -> Vec<std.json.Value> needs { std.sys.Env } fails { Problem } {
+    let keys: Vec<std.json.Value> = []
+    let issue: Option<Problem> = .None
+    if !(mcode.j.get(options, "apiKey") is .Null) && !(mcode.j.get(options, "apiKey") is .Str { .. }) {
+        fail problem("Provider apiKey must be a string or an environment variable reference.")
+    }
+    for item in stored_keys(options) {
+        if !item.enabled { continue }
+        match try credential(item.value) {
+            .Ok(key) => {
+                let v: std.json.Value = .Str(key)
+                if !keys.contains(v) { keys.push(v) }
+            },
+            .Err(e) => if issue.is_none() { issue = .Some(e) },
+        }
+    }
+    if keys.is_empty() {
+        if issue is .Some(e) { fail e }
+        if !local_url(url) || !mcode.j.list(mcode.j.get(options, "apiKeys")).is_empty() {
+            fail Problem { message: "No API key configured. Set MINIMAX_API_KEY or add a provider with mcode provider add.", code: "API_KEY_MISSING" }
+        }
+    }
+    keys
+}
+
+priv fn merge_headers(options: std.json.Value, model: std.json.Value) -> std.json.Value fails { Problem } {
+    let result = std.json.object()
+    let seen: Set<str> = Set.new()
+    // Model-specific fields take precedence, even when capitalization differs.
+    for source in [mcode.j.get(model, "headers"), mcode.j.get(options, "headers")] {
+        if source is .Null { continue }
+        if !(source is .Object { .. }) { fail problem("Provider headers must be an object.") }
+        for key in keys(source) {
+            let name = std.text.ascii_lower_str(key)
+            if !seen.insert(name.clone()) { continue }
+            let .Str(value) = mcode.j.get(source, key) else { fail problem("Each provider header must have a string value.") }
+            if key.is_empty() || !safe_value(key) || key.contains(":") || key.contains(" ") || !safe_value(value) {
+                fail problem("Invalid provider header.")
+            }
+            if name == "host" || name == "content-length" || name == "transfer-encoding" {
+                fail problem("Provider headers cannot override Host, Content-Length or Transfer-Encoding.")
+            }
+            result.push(key, .Str(value))
+        }
+    }
+    result.finish()
+}
+
+priv fn positive(v: u64, fallback: u64) -> u64 {
+    if v == 0 { fallback } else { v }
+}
+
+priv fn image_support(model: std.json.Value) -> bool {
+    if mcode.j.flag(mcode.j.get(model, "capabilities"), "support_image") { return true }
+    mcode.j.list(mcode.j.get(mcode.j.get(model, "modalities"), "input")).contains(.Str("image"))
+}
+
+priv fn variant_for(model: std.json.Value, selected: str) -> str {
+    let thinking = mcode.j.get(model, "thinking_config")
+    let mode = mcode.j.text(thinking, "mode")
+    if mode == "forced_off" { return "none-thinking" }
+    if mode == "forced_on" { return "thinking" }
+    if !selected.is_empty() { return selected.clone() }
+    let defined = mcode.j.text(model, "defaultVariant")
+    if !defined.is_empty() { return defined }
+    if mode == "switchable" {
+        if mcode.j.get(model, "defaultVariant") == .Str("") { return "none-thinking" }
+        if mcode.j.text(thinking, "default_value") == "true" || mcode.j.flag(thinking, "default_value") { return "thinking" }
+        return "none-thinking"
+    }
+    ""
+}
+
+// Call after variant_for so forced modes and switchable defaults have been
+// resolved. Match the off aliases understood by the provider transport.
+priv fn thinking_off(variant: str) -> bool {
+    match std.text.ascii_lower_str(variant) {
+        "none" | "none-thinking" | "off" | "disabled" => true,
+        _ => false,
+    }
+}
+
+priv fn effort_options(model: std.json.Value) -> Vec<std.json.Value> {
+    let thinking = mcode.j.get(model, "thinking")
+    let options: Vec<std.json.Value> = []
+    let candidates = mcode.j.list(mcode.j.get(thinking, "effortOptions"))
+    for name in ["effort", "defaultEffort"] { candidates.push(mcode.j.get(thinking, name)) }
+    for item in candidates {
+        let value = mcode.j.strval(item).trim()
+        if !value.is_empty() && safe_value(value) && !options.contains(.Str(value.clone())) {
+            options.push(.Str(value))
+        }
+    }
+    options
+}
+
+priv fn select_effort(root: std.json.Value, opts: std.json.Value, model: std.json.Value, variant: str) -> str fails { Problem } {
+    let requested = mcode.j.text(opts, "effort")
+    let disabled = thinking_off(variant)
+    let available = effort_options(model)
+    if !requested.is_empty() {
+        if disabled { fail problem("--effort cannot be combined with a thinking-off variant.") }
+        if !available.contains(.Str(requested.clone())) { fail problem("--effort is not available for the selected model.") }
+        return requested
+    }
+    if disabled || (!variant.is_empty() && variant != "thinking") { return "" }
+    if mcode.j.text(opts, "model").is_empty() {
+        let saved = mcode.j.text(mcode.j.get(root, "defaultModelThinking"), "effort")
+        if available.contains(.Str(saved.clone())) { return saved }
+    }
+    mcode.j.text(mcode.j.get(model, "thinking"), "defaultEffort")
+}
+
+priv fn resolve_from(root: std.json.Value, opts: std.json.Value) -> std.json.Value needs { std.sys.Env } fails { Problem } {
+    let selection = select_model(root, opts)?
+    let id = selection.id.clone()
+    let entry = provider_entry(root, id)
+    let options = mcode.j.get(entry, "options")
+    let auth = mcode.j.text(options, "authMode")
+    if id == "minimax_oauth" || id == "minimax" || auth == "managed-login" || auth == "oauth" ||
+        mcode.j.text(entry, "kind") == "oauth" {
+        fail Problem { message: "Managed login is unavailable. Use minimax_api with an API key or choose a custom provider.", code: "AUTH_UNSUPPORTED" }
+    }
+    if !(entry is .Object { .. }) || !enabled(entry) {
+        fail Problem { message: "Unknown or disabled provider. Check mcode provider list and --model.", code: "PROVIDER_NOT_FOUND" }
+    }
+    let models = mcode.j.get(entry, "models")
+    let model = mcode.j.get(models, selection.model)
+    if !enabled(model) || (id.starts_with(CUSTOM) && !(model is .Object { .. })) {
+        fail Problem { message: "Unknown or disabled model. Check mcode provider list --json.", code: "MODEL_NOT_FOUND" }
+    }
+    let api = first([mcode.j.text(entry, "api"), "anthropic-messages"])
+    let url = mcode.j.text(options, "baseURL").trim()
+    if !valid_api(api) { fail problem("Unsupported provider API format.") }
+    if !checked_url(url) { fail problem("Provider baseURL must be HTTP or HTTPS without credentials, query or fragment.") }
+    let api_keys = credentials(options, url)?
+    let headers = merge_headers(options, model)?
+    let variant = variant_for(model, selection.variant)
+    let effort = select_effort(root, opts, model, variant)?
+    let session_model = "${selection.logical_id}/${selection.model}"
+    if !variant.is_empty() { session_model.push("#$variant") }
+    let limit = mcode.j.get(model, "limit")
+    let context = positive(mcode.j.num(limit, "context"), 512000)
+    let timeout = positive(mcode.j.num(opts, "timeoutMs"), positive(mcode.j.num(options, "timeout"), 120000))
+    let max_tokens = positive(mcode.j.num(opts, "maxTokens"), positive(mcode.j.num(limit, "output"), positive(mcode.j.num(options, "maxTokens"), 16384)))
+    let source = if id.starts_with(CUSTOM) { "custom_provider" } else if id == "minimax_api" { "minimax_api" } else { "provider" }
+    let kind = if id == "minimax_api" { "minimax-api-key" } else { "custom" }
+    let result = mcode.j.fields([
+        ("provider", .Str(provider_key(id))), ("providerId", .Str(id.clone())), ("providerSource", .Str(source)),
+        ("providerKind", .Str(kind)), ("providerName", .Str(first([mcode.j.text(entry, "name"), provider_key(id)]))),
+        ("model", .Str(selection.model.clone())), ("modelId", .Str(selection.model.clone())), ("variant", .Str(variant)),
+        ("sessionModel", .Str(session_model)),
+        ("modelName", .Str(first([mcode.j.text(model, "name"), selection.model.clone()]))),
+        ("api", .Str(api.clone())), ("protocol", .Str(api)), ("apiKey", api_keys.get(0) ?? .Str("")),
+        ("apiKeys", mcode.j.arr(api_keys)), ("baseURL", .Str(url)), ("headers", headers),
+        ("contextLimit", mcode.j.n(context)), ("timeoutMs", mcode.j.n(timeout)), ("maxTokens", mcode.j.n(max_tokens)),
+        ("supportImage", .Bool(image_support(model))), ("capabilities", mcode.j.get(model, "capabilities")),
+        ("compat", mcode.j.get(model, "compat")), ("effort", .Str(effort)),
+    ])
+    for key in ["outputSchema", "temperature", "stream", "sessionId"] {
+        let value = mcode.j.get(opts, key)
+        if !(value is .Null) { result = mcode.j.put(result, key, value) }
+    }
+    result
+}
+
+/// This return value is request-private and contains raw credentials. Use
+/// snapshot for display, persistence, model selection and protocol metadata.
+pub fn resolve(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let file = load(opts)?
+        resolve_from(runtime_settings(file, opts), opts)?
+    } catch { e => report(e) }
+}

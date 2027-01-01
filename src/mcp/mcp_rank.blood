@@ -1,0 +1,177 @@
+namespace mcode.mcp
+
+// Match the reference's searchable text. JSON Schema syntax itself (for
+// example "object", "type" or "properties") should not match every tool.
+priv fn add_word(mut text: str, word: str) {
+    if word.is_empty() || text.len() >= 4096 { return }
+    if !text.is_empty() { text.push(" ") }
+    text.push(word[0..word.floor_char_boundary(std.num.min(word.len(), 4096 - text.len()))])
+}
+
+priv fn schema_words(mut text: str, node: std.json.Value, depth: u64) {
+    if !node.is_object() || text.len() >= 4096 || depth >= 64 { return }
+    add_word(mut text, mcode.j.text(node, "description"))
+    for field in ["enum", "required"] {
+        let .Some(entries) = node.get_view(field) else { continue }
+        for i in 0..entries.len() {
+            if text.len() >= 4096 { return }
+            let .Some(value) = entries.at_view(i) else { continue }
+            if value is .Str(word) {
+                add_word(mut text, word)
+            } else if value.is_bool() || value.is_number() {
+                add_word(mut text, std.json.encode(value))
+            }
+        }
+    }
+    if node.get_view("properties") is .Some(properties) {
+        if properties is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if text.len() >= 4096 { return }
+                add_word(mut text, keys.get(i))
+                schema_words(mut text, values.get(i), depth + 1)
+            }
+        }
+    }
+    if node.get_view("items") is .Some(items) { schema_words(mut text, items, depth + 1) }
+}
+
+priv fn indexed_text(function: std.json.Value) -> str {
+    let name = mcode.j.text(function, "name")
+    let description = mcode.j.text(function, "description")
+    let schema = ""
+    if function.get_view("parameters") is .Some(parameters) { schema_words(mut schema, parameters, 0) }
+    "$name $description $schema"
+}
+
+// Split identifiers at acronym/camel-case boundaries. Only mixed-case runs
+// split digits, keeping lower-case names like oauth2 as a single token.
+priv fn identifier(mut words: Vec<str>, run: str, mixed: bool) {
+    if !mixed { words.push(run.clone()); return }
+    let start: u64 = 0
+    for i in 1..run.len() {
+        let last = run.byte(i - 1)
+        let current = run.byte(i)
+        let uppercase = std.text.is_ascii_upper(current)
+        let camel = uppercase && std.text.is_ascii_lower(last)
+        let acronym = uppercase && std.text.is_ascii_upper(last) && i + 1 < run.len() &&
+            std.text.is_ascii_lower(run.byte(i + 1))
+        if camel || acronym || std.text.is_ascii_digit(last) != std.text.is_ascii_digit(current) {
+            words.push(std.text.ascii_lower_str(run[start..i].clone()))
+            start = i
+        }
+    }
+    words.push(std.text.ascii_lower_str(run[start..].clone()))
+}
+
+priv fn han(c: u32) -> bool {
+    (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+        (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x2fa1f) ||
+        (c >= 0x30000 && c <= 0x3347f)
+}
+
+priv fn tokenize(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if std.text.is_ascii_alnum(text.byte(i)) {
+            let start = i
+            let mixed = false
+            while i < text.len() && std.text.is_ascii_alnum(text.byte(i)) {
+                if std.text.is_ascii_upper(text.byte(i)) { mixed = true }
+                i += 1
+            }
+            identifier(mut words, text[start..i].clone(), mixed)
+        } else {
+            let c = std.text.decode_char(text, i)
+            let first = words.len()
+            if !han(c.c) { i += c.len; continue }
+            while i < text.len() {
+                let next = std.text.decode_char(text, i)
+                if !han(next.c) { break }
+                words.push(text[i..i + next.len].clone())
+                i += next.len
+            }
+            let end = words.len()
+            for j in first + 1..end { words.push("${words[j - 1]}${words[j]}") }
+        }
+    }
+    words
+}
+
+priv struct RankedDoc {
+    index: u64,
+    length: u64,
+    counts: Vec<u64>,
+}
+
+// Compute BM25 using only the distinct query terms as columns. The full
+// corpus sets document frequencies even when regex filters the result set.
+priv fn ranked(inventory: std.json.Value, names: Vec<str>, query: str, pattern: str,
+    matcher: regex.Matcher) -> Vec<SearchHit> fails { Problem } {
+    let columns: Map<str, u64> = Map.new()
+    let terms: Vec<str> = []
+    for token in tokenize(query) {
+        if columns.contains(token) { continue }
+        columns.insert(token.clone(), terms.len())
+        terms.push(token.clone())
+    }
+    let docs: Vec<RankedDoc> = []
+    let frequencies = Vec.filled(terms.len(), 0u64)
+    let total: u64 = 0
+    for i in 0..names.len() {
+        let text = indexed_text(definition(inventory, i))
+        let counts = Vec.filled(terms.len(), 0u64)
+        let length: u64 = 0
+        if !terms.is_empty() {
+            let words = tokenize(text)
+            length = words.len()
+            total += length
+            for word in words {
+                let column = columns.get(word) ?? continue
+                let current = counts.get(column) ?? continue
+                if current == 0 {
+                    let seen = frequencies.get(column) ?? 0
+                    frequencies.set(column, seen + 1) catch { std.NotFound { .. } => fail problem("Invalid search index.") }
+                }
+                counts.set(column, current + 1) catch { std.NotFound { .. } => fail problem("Invalid search index.") }
+            }
+        }
+        if !pattern.is_empty() && !regex.is_match(matcher, text) { continue }
+        docs.push(RankedDoc { index: i, length, counts })
+    }
+    let hits: Vec<SearchHit> = []
+    if docs.is_empty() { return hits }
+    let n = names.len().to_f64()
+    let average = if total > 0 { total.to_f64() / n } else { 1.0 }
+    let maximum = (1.0 + (n + 0.5) / 0.5).ln()
+    let weights: Vec<f64> = []
+    for count in frequencies {
+        let df = count.to_f64()
+        weights.push((1.0 + (n - df + 0.5) / (df + 0.5)).ln())
+    }
+    let lower = std.text.ascii_lower_str(query)
+    for doc in docs {
+        let name = names.get(doc.index) ?? continue
+        let tokens = tokenize(name)
+        let score = 0.0
+        let normalization = 1.5 * (0.25 + 0.75 * doc.length.to_f64() / average)
+        for t in 0..terms.len() {
+            let f = (doc.counts.get(t) ?? 0).to_f64()
+            if f == 0.0 { continue }
+            let weight = weights.get(t) ?? continue
+            score += weight * f * 2.5 / (f + normalization)
+            if tokens.contains(terms[t]) { score += 4.0 * weight / maximum }
+        }
+        if score == 0.0 { continue }
+        let folded = std.text.ascii_lower_str(name)
+        if folded == lower || (folded.split("__").get(2) ?? "") == lower { score += 100.0 }
+        hits.push(SearchHit { name, index: doc.index, score })
+    }
+    // A regex still narrows the pool even when the query adds no signal.
+    if hits.is_empty() && !pattern.is_empty() {
+        for doc in docs {
+            hits.push(SearchHit { name: names.get(doc.index) ?? continue, index: doc.index })
+        }
+    }
+    hits
+}

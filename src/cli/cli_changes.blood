@@ -1,0 +1,227 @@
+namespace mcode.cli
+
+// Review compares the complete working tree to HEAD. Comparing the index and
+// working tree separately would report an edit twice, with incompatible lines.
+priv struct ReviewScan {
+    files: Vec<std.json.Value> = []
+    warnings: Vec<std.json.Value> = []
+    patch: str = ""
+    omitted: bool = false
+    ranges_left: u64 = 1024
+    bytes_left: u64 = TEXT_LIMIT
+    deadline: u64
+}
+
+priv fn changed_range(side: str, kind: str, first: u64, count: u64) -> std.json.Value {
+    mcode.j.fields([("side", .Str(side.clone())), ("kind", .Str(kind.clone())),
+        ("startLine", mcode.j.n(first)), ("endLine", mcode.j.n(first + count - 1))])
+}
+
+priv fn hunk_span(token: str) -> (u64, u64) {
+    if token.len() < 2 { return (0, 0) }
+    let parts = token[1..token.len()].clone().split(",")
+    if parts.len() > 2 { return (0, 0) }
+    let start = std.num.parse_u64(parts[0]) ?? 0
+    let count = if parts.len() == 1 { 1 } else { std.num.parse_u64(parts[1]) ?? 0 }
+    if start == 0 || start > 4294967295 || count > 4294967295 { return (0, 0) }
+    (start, count)
+}
+
+priv fn hunk_ranges(diff: str, mut scan: ReviewScan) -> Vec<std.json.Value> {
+    let ranges: Vec<std.json.Value> = []
+    for line in diff.split("\n") {
+        if !line.starts_with("@@ -") { continue }
+        let fields = line.split(" ")
+        if fields.len() < 4 || !fields[2].starts_with("+") || fields[3] != "@@" { continue }
+        let (old_start, old_count) = hunk_span(fields[1])
+        let (new_start, new_count) = hunk_span(fields[2])
+        if scan.ranges_left < 2 { scan.omitted = true; break }
+        if old_count > 0 {
+            let kind = if new_count > 0 { "modified" } else { "deleted" }
+            ranges.push(changed_range("old", kind, old_start, old_count))
+            scan.ranges_left -= 1
+        }
+        if new_count > 0 {
+            let kind = if old_count > 0 { "modified" } else { "added" }
+            ranges.push(changed_range("new", kind, new_start, new_count))
+            scan.ranges_left -= 1
+        }
+    }
+    ranges
+}
+
+// Count LF, CRLF and bare CR as single line endings. Transmit only the line
+// range of an untracked file. Its contents stay local until a read request.
+priv fn count_lines(bytes: [u8]) -> u64 {
+    let lines: u64 = 0
+    let last: u8 = 10
+    for byte in bytes {
+        if byte == 13 || (byte == 10 && last != 13) { lines += 1 }
+        last = byte
+    }
+    if last != 10 && last != 13 { lines += 1 }
+    lines
+}
+
+priv fn file_ranges(mut scan: ReviewScan, cwd: str, path: str, tracked: bool, deleted: bool)
+    -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if !tracked {
+        let absolute = std.path.join(cwd, path)
+        if std.sys.Fs.resolve(absolute)? != absolute { fail std.sys.io(.Invalid, path) }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(absolute, scan.bytes_left)?
+        scan.bytes_left -= bytes.len()
+        let count = count_lines(bytes.view_of())
+        if count == 0 { return [] }
+        scan.ranges_left -= 1
+        return [changed_range("new", "added", 1, count)]
+    }
+    let limit = std.num.min(scan.bytes_left, 512 * 1024)
+    // A Git pathspec also matches descendants. When a file becomes a
+    // directory, select its deletion separately from any added children.
+    // The raw NUL-delimited prefix must describe exactly this approved path
+    // before we can include the patch or attribute its hunks to this file.
+    let filter = if deleted { "--diff-filter=D" } else { "--diff-filter=AMT" }
+    let result = git(cwd, ["diff", "--raw", "-z", "--patch", "--unified=0", "--no-renames",
+        filter, "--no-color", "--no-textconv", "--no-ext-diff", "--relative", "HEAD", "--", path.clone()], limit)?
+    scan.bytes_left -= result.stdout.len()
+    let raw = result.stdout.view_of()
+    let first = std.bytes.find_byte_opt(raw, 0) ?? fail std.sys.io(.Invalid, path)
+    let tag = "\x00$path\x00\x00"
+    if !std.bytes.starts_with(raw, ":") || !std.bytes.starts_with(raw[first..raw.len()], tag) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let diff = std.text.from_utf8_lossy(raw[first + tag.len()..raw.len()])
+    // The Blood reviewer cannot run a shell. Provide a bounded, separate patch
+    // for old-side evidence, without adding application fields to the manifest.
+    if scan.patch.len() + diff.len() <= 160000 { scan.patch.push(diff) }
+    if result.truncated { scan.omitted = true }
+    hunk_ranges(diff, mut scan)
+}
+
+priv fn permitted(state: mcode.tools.State, cwd: str, name: str) -> bool needs { std.sys.Fs } {
+    if !safe_path(name) || !mcode.tools.readable_path(state, cwd, name) { return false }
+    if state.config_identity.is_empty() { return true }
+    // Git can report another name for the active config, including a hard
+    // link staged as a normal source file. Deleted paths have no live inode.
+    let path = std.path.OsPath.from_str(std.path.join(cwd, name))
+    let stat = std.sys.Fs.stat_follow_os(path) catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound,
+    }
+    !mcode.tools.config_alias(state.config_identity, stat)
+}
+
+priv fn collect_changes(mut scan: ReviewScan, state: mcode.tools.State, cwd: str, tracked: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let args: Vec<str> = if tracked {
+        ["diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv", "--relative", "HEAD", "--", "."]
+    } else {
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]
+    }
+    let listing = git(cwd, args, 64000)?
+    if listing.truncated { scan.omitted = true }
+    let raw = listing.stdout.to_str() ?? ""
+    if raw.is_empty() && !listing.stdout.is_empty() { scan.omitted = true }
+    let entries = raw.split("\x00")
+    let at: u64 = 0
+    while at + 1 < entries.len() {
+        if scan.files.len() >= 256 || scan.ranges_left == 0 || scan.bytes_left == 0 ||
+            std.sys.Clock.now() >= scan.deadline {
+            scan.omitted = true
+            break
+        }
+        let status = "added"
+        let previous = ""
+        if tracked {
+            let code = entries[at].clone()
+            at += 1
+            if code.starts_with("R") || code.starts_with("C") {
+                status = "renamed"
+                previous = entries[at].clone()
+                at += 1
+            } else {
+                status = match code {
+                    "D" => "deleted",
+                    "A" => "added",
+                    _ => "modified",
+                }
+            }
+        }
+        if at + 1 >= entries.len() { scan.omitted = true; break }
+        let path = entries[at].clone()
+        at += 1
+        if !permitted(state, cwd, path) || (status == "renamed" && !permitted(state, cwd, previous)) {
+            scan.omitted = true
+            continue
+        }
+        // Git can use an indexed blob instead of the file we just checked.
+        // Skip-worktree (S) and assume-unchanged (lowercase) entries can
+        // retain an earlier config alias even after its removal or replacement.
+        if tracked && status != "deleted" && !state.config_identity.is_empty() {
+            let index = git(cwd, ["ls-files", "-v", "-z", "--", path.clone()], 8192)?
+            if index.truncated || (index.stdout.to_str() ?? "") != "H $path\x00" {
+                scan.omitted = true
+                continue
+            }
+        }
+        let ranges = file_ranges(mut scan, cwd, path, tracked, status == "deleted") catch {
+            std.sys.IoError { .. } => {
+                scan.warnings.push(mcode.j.fields([("code", .Str("revision_failed")), ("path", .Str(path.clone()))]))
+                []
+            },
+        }
+        let file = std.json.object()
+        file.push("path", .Str(path))
+        if !previous.is_empty() { file.push("previousPath", .Str(previous)) }
+        file.push("status", .Str(status))
+        file.push("ranges", mcode.j.arr(ranges))
+        scan.files.push(file.finish())
+    }
+}
+
+priv fn review_context(mut scan: ReviewScan, opts: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cwd = mcode.j.text(opts, "cwd")
+    let state = mcode.tools.State {}
+    mcode.tools.configure_privacy(mut state, cwd, opts)
+    let context = std.json.object()
+    let review_id: Option<std.Uuid> = try std.Uuid.v4()
+    let id = if review_id is .Some(uuid) { uuid.text() } else { std.text.show(std.sys.Clock.now()) }
+    context.push("reviewRunId", .Str("review_$id"))
+    context.push("responseLanguage", .Str("en"))
+    for tracked in [true, false] {
+        collect_changes(mut scan, state, cwd, tracked) catch {
+            std.sys.IoError { .. } => {
+                context.push("revisionStatus", .Str("unavailable"))
+                context.push("warnings", mcode.j.arr([mcode.j.fields([("code", .Str("git_state_failed"))])]))
+                return context.finish()
+            },
+        }
+    }
+    if scan.omitted { scan.warnings.push(mcode.j.fields([("code", .Str("revision_failed"))])) }
+    context.push("revisionStatus", .Str(if scan.warnings.is_empty() { "available" } else { "partial" }))
+    context.push("changedFiles", mcode.j.arr(scan.files))
+    if !scan.warnings.is_empty() { context.push("warnings", mcode.j.arr(scan.warnings)) }
+    context.finish()
+}
+
+pub fn review_prompt(opts: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let scan = ReviewScan { deadline: std.sys.Clock.now() + 10000000000 }
+    let manifest = review_context(mut scan, opts)
+    let safe = manifest.encode().replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    let task = "<system-reminder>\n<code-review-instructions>\nReview the local changes in this context. If incomplete, explain any limitations.\n</code-review-instructions>\n<review-context>\n$safe\n</review-context>"
+    if !scan.patch.is_empty() {
+        let escaped = std.bytes.Bytes.new()
+        xml.escape_text(mut escaped, scan.patch)
+        let diff = escaped.to_str() ?? ""
+        task.push("\n<review-patch>\n$diff\n</review-patch>")
+    }
+    task.push("\n</system-reminder>\n\nPlease review my uncommitted changes.")
+    // Local verification uses the workspace and private path policy. These
+    // fields are deliberately absent from the model's manifest.
+    let context = move manifest
+    for key in ["cwd", "dataDir", "config"] {
+        context = mcode.j.put(context, key, mcode.j.get(opts, key))
+    }
+    mcode.j.fields([("prompt", .Str(task)), ("context", context)])
+}

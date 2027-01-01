@@ -1,0 +1,353 @@
+namespace mcode.runtime
+
+// Validate the schema before paying for a request, then independently check
+// the provider's final JSON. Validation is local. References cannot read files
+// or initiate network access.
+pub fn check_schema(schema: std.json.Value) -> str {
+    if !schema.is_object() { return "--output-schema must be a JSON object." }
+    let issue = schema_shape(schema, schema, 0)
+    if issue.is_empty() { "" } else { "Invalid --output-schema: $issue" }
+}
+
+priv fn resolve_ref(root: std.json.Value, pointer: str) -> std.json.Value {
+    if pointer == "#" { return root.clone() }
+    if !pointer.starts_with("#/") { return .Null }
+    let current = root.clone()
+    for part in pointer[2..pointer.len()].clone().split("/") {
+        let key = part.replace("~1", "/").replace("~0", "~")
+        if current.is_array() {
+            let index = std.num.parse_u64(key) ?? std.u64.MAX
+            current = current.at(index) ?? .Null
+        } else {
+            current = mcode.j.get(current, key)
+        }
+        if current.is_null() { return .Null }
+    }
+    current
+}
+
+priv fn valid_type(name: str) -> bool {
+    match name {
+        "object" | "array" | "string" | "integer" | "number" | "boolean" | "null" => true
+        _ => false
+    }
+}
+
+priv fn pattern_ok(pattern: str) -> bool {
+    let checked = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    checked.is_ok()
+}
+
+priv fn schema_shape(root: std.json.Value, node: std.json.Value, depth: u64) -> str {
+    if depth > 64 { return "Schema nesting exceeds 64 levels." }
+    if node.is_bool() { return "" }
+    let .Object { keys, values } = node else { return "Expected a schema object or boolean." }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let key = keys.get(i)
+        let item = values.get(i)
+        match key {
+            "type" | "required" => {
+                if key == "type" && item.is_str() && valid_type(mcode.j.strval(item)) { continue }
+                if !item.is_array() || (key == "type" && item.len() == 0) { return "Invalid $key." }
+                let seen: Vec<str> = []
+                for field in mcode.j.list(item) {
+                    let .Str(name) = field else { return "$key entries must be strings." }
+                    if seen.contains(name) || (key == "type" && !valid_type(name)) { return "Invalid $key entry $name." }
+                    seen.push(name.clone())
+                }
+            }
+            "properties" | "patternProperties" | "definitions" | r"$defs" => {
+                let .Object { keys: names, values: rules } = item else { return "$key must be an object." }
+                for n in 0..std.num.min(names.len(), rules.len()) {
+                    if key == "patternProperties" && !pattern_ok(names.get(n)) { return "Invalid property pattern." }
+                    let issue = schema_shape(root, rules.get(n), depth + 1)
+                    if !issue.is_empty() { return issue }
+                }
+            }
+            "additionalProperties" | "additionalItems" | "contains" | "not" | "if" | "then" | "else" | "propertyNames" => {
+                let issue = schema_shape(root, item, depth + 1)
+                if !issue.is_empty() { return issue }
+            }
+            "allOf" | "anyOf" | "oneOf" | "items" | "prefixItems" => {
+                if key == "items" && !item.is_array() {
+                    let issue = schema_shape(root, item, depth + 1)
+                    if !issue.is_empty() { return issue }
+                    continue
+                }
+                if !item.is_array() || item.len() == 0 { return "$key must be a non-empty schema array." }
+                for rule in mcode.j.list(item) {
+                    let issue = schema_shape(root, rule, depth + 1)
+                    if !issue.is_empty() { return issue }
+                }
+            }
+            r"$ref" => {
+                let found = resolve_ref(root, mcode.j.strval(item))
+                if !found.is_object() && !found.is_bool() { return "Only valid local JSON Pointer references are supported." }
+            }
+            "enum" => if !item.is_array() || item.len() == 0 { return "enum must be a non-empty array." }
+            "pattern" => if !item.is_str() || !pattern_ok(mcode.j.strval(item)) { return "Invalid or unsupported pattern." }
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minContains" | "maxContains" => {
+                if item.as_u64().is_none() { return "$key must be a non-negative integer." }
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+                let .Some(n) = item.as_f64() else { return "$key must be a number." }
+                if !n.is_finite() || (key == "multipleOf" && n <= 0.0) { return "Invalid value for $key." }
+            }
+            "uniqueItems" => if !item.is_bool() { return "uniqueItems must be a boolean." }
+            "dependencies" | "dependentRequired" | "dependentSchemas" | "unevaluatedItems" | "unevaluatedProperties" | r"$dynamicRef" => {
+                return "Unsupported keyword $key."
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+priv fn matches_type(value: std.json.Value, name: str) -> bool {
+    match name {
+        "integer" => {
+            let .Some(n) = value.as_f64() else { return false }
+            n.is_finite() && n.trunc() == n
+        }
+        "number" => value.is_number()
+        "string" => value.is_str()
+        "boolean" => value.is_bool()
+        "array" => value.is_array()
+        "object" => value.is_object()
+        "null" => value.is_null()
+        _ => false
+    }
+}
+
+priv fn matches_pattern(pattern: str, text: str) -> bool {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false
+    }
+    regex.is_match(matcher, text)
+}
+
+priv fn child_path(path: str, key: str) -> str {
+    "$path/${key.replace("~", "~0").replace("/", "~1")}"
+}
+
+priv fn simple_constraints(node: std.json.Value, value: std.json.Value, path: str, mut fuel: u64) -> str {
+    let expected = mcode.j.get(node, "type")
+    if !expected.is_null() {
+        let names: Vec<str> = []
+        if expected.is_array() {
+            for member in mcode.j.list(expected) { names.push(mcode.j.strval(member)) }
+        } else {
+            names.push(mcode.j.strval(expected))
+        }
+        let ok = for name in names {
+            if matches_type(value, name) { break true }
+        } else { false }
+        if !ok { return "$path must be ${std.text.join(names, ",")}" }
+    }
+    if node.get_view("const") is .Some(fixed) {
+        let expected_key = mcode.j.semantic_key(fixed, 0, mut fuel)
+        if expected_key != mcode.j.semantic_key(value, 0, mut fuel) { return "$path must be equal to constant" }
+    }
+    if node.get_view("enum") is .Some(allowed) {
+        let key = mcode.j.semantic_key(value, 0, mut fuel)
+        let found = for item in mcode.j.list(allowed) {
+            if key == mcode.j.semantic_key(item, 0, mut fuel) { break true }
+        } else { false }
+        if !found { return "$path must be equal to one of the allowed values" }
+    }
+    if value.is_str() {
+        let text = mcode.j.strval(value)
+        let count = std.text.char_count(text)
+        let low = mcode.j.num(node, "minLength")
+        let high = mcode.j.get(node, "maxLength").as_u64() ?? std.u64.MAX
+        if count < low { return "$path must NOT have fewer than $low characters" }
+        if count > high { return "$path must NOT have more than $high characters" }
+        if node.get_view("pattern") is .Some(pattern) {
+            if !matches_pattern(mcode.j.strval(pattern), text) { return "$path must match pattern ${pattern.encode()}" }
+        }
+    }
+    if value.is_number() {
+        let .Some(n) = value.as_f64() else { return "$path must be finite" }
+        if !n.is_finite() { return "$path must be finite" }
+        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"] {
+            let limit = mcode.j.get(node, key)
+            let .Some(bound) = limit.as_f64() else { continue }
+            let bad = match key {
+                "minimum" => n < bound
+                "maximum" => n > bound
+                "exclusiveMinimum" => n <= bound
+                "exclusiveMaximum" => n >= bound
+                _ => !decimal_multiple(value, limit, mut fuel)
+            }
+            if bad { return "$path violates $key ${limit.encode()}" }
+        }
+    }
+    ""
+}
+
+
+// Semantic number keys contain a signed integer coefficient with no trailing
+// zeros, followed by its base-10 exponent. Scale only the numerator. A lower
+// exponent would require a trailing zero that the coefficient cannot have.
+priv fn decimal_multiple(value: std.json.Value, limit: std.json.Value, mut fuel: u64) -> bool {
+    let value_key = mcode.j.semantic_key(value, 0, mut fuel)
+    if value_key == "0" { return true }
+    let base_key = mcode.j.semantic_key(limit, 0, mut fuel)
+    let left = std.text.split_once(value_key, "e") ?? return false
+    let right = std.text.split_once(base_key, "e") ?? return false
+    let x = std.num.parse_i64(left.after) ?? return false
+    let y = std.num.parse_i64(right.after) ?? return false
+    if x < y { return false }
+    // Reject oversized arithmetic rather than allocating unbounded decimal
+    // expansions, and charge repeated array validations against the same budget.
+    if x > 4096 || y < -4096 || left.before.len() > 4096 || right.before.len() > 4096 {
+        fuel = 0
+        return false
+    }
+    let zeros = (x - y).to_u64()
+    let cost = zeros + left.before.len() + right.before.len()
+    if cost >= fuel { fuel = 0; return false }
+    fuel -= cost
+    let coefficient = left.before.clone()
+    coefficient.push(std.text.repeat("0", zeros))
+    let integer = std.bigint.BigInt.parse(coefficient) ?? return false
+    let divisor = std.bigint.BigInt.parse(right.before) ?? return false
+    let remainder = integer.rem(divisor) ?? return false
+    remainder.is_zero()
+}
+
+priv fn object_constraints(root: std.json.Value, node: std.json.Value, value: std.json.Value,
+    path: str, depth: u64, mut fuel: u64) -> str {
+    let .Object { keys, values } = value else { return "" }
+    let low = mcode.j.num(node, "minProperties")
+    let high = mcode.j.get(node, "maxProperties").as_u64() ?? std.u64.MAX
+    if value.len() < low { return "$path must NOT have fewer than $low properties" }
+    if value.len() > high { return "$path must NOT have more than $high properties" }
+    for required in mcode.j.list(mcode.j.get(node, "required")) {
+        let field = mcode.j.strval(required)
+        if value.get_view(field).is_none() { return "$path must have required property '$field'" }
+    }
+    let properties = mcode.j.get(node, "properties")
+    let patterns = mcode.j.get(node, "patternProperties")
+    let extra = mcode.j.get(node, "additionalProperties")
+    let names = mcode.j.get(node, "propertyNames")
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let key = keys.get(i)
+        let at = child_path(path, key)
+        let item = values.get(i)
+        if !names.is_null() {
+            let problem = constraint(root, names, .Str(key.clone()), at, depth + 1, mut fuel)
+            if !problem.is_empty() { return problem }
+        }
+        let covered = false
+        if properties.get_view(key) is .Some(rule) {
+            covered = true
+            let problem = constraint(root, rule, item, at, depth + 1, mut fuel)
+            if !problem.is_empty() { return problem }
+        }
+        if patterns is .Object { keys: expressions, values: rules } {
+            for j in 0..std.num.min(expressions.len(), rules.len()) {
+                if !matches_pattern(expressions.get(j), key) { continue }
+                covered = true
+                let problem = constraint(root, rules.get(j), item, at, depth + 1, mut fuel)
+                if !problem.is_empty() { return problem }
+            }
+        }
+        if covered { continue }
+        if extra == .Bool(false) { return "$path must NOT have additional properties" }
+        if extra.is_object() {
+            let problem = constraint(root, extra, item, at, depth + 1, mut fuel)
+            if !problem.is_empty() { return problem }
+        }
+    }
+    ""
+}
+
+priv fn array_constraints(root: std.json.Value, node: std.json.Value, value: std.json.Value,
+    path: str, depth: u64, mut fuel: u64) -> str {
+    let .List { items } = value else { return "" }
+    let low = mcode.j.num(node, "minItems")
+    let high = mcode.j.get(node, "maxItems").as_u64() ?? std.u64.MAX
+    if value.len() < low { return "$path must NOT have fewer than $low items" }
+    if value.len() > high { return "$path must NOT have more than $high items" }
+    let rules = mcode.j.get(node, "items")
+    let prefix = if rules.is_array() { rules.clone() } else { mcode.j.get(node, "prefixItems") }
+    let rest = if rules.is_array() { mcode.j.get(node, "additionalItems") } else { rules.clone() }
+    let contains = mcode.j.get(node, "contains")
+    let unique = mcode.j.flag(node, "uniqueItems")
+    let seen: Set<str> = Set.new()
+    let matches: u64 = 0
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if unique && !seen.insert(mcode.j.semantic_key(item, 0, mut fuel)) {
+            return "$path must NOT have duplicate items"
+        }
+        if prefix.at_view(i) is .Some(rule) {
+            let issue = constraint(root, rule, item, "$path/$i", depth + 1, mut fuel)
+            if !issue.is_empty() { return issue }
+        } else if !rest.is_null() {
+            let issue = constraint(root, rest, item, "$path/$i", depth + 1, mut fuel)
+            if !issue.is_empty() { return issue }
+        }
+        if !contains.is_null() && constraint(root, contains, item, "$path/$i", depth + 1, mut fuel).is_empty() {
+            matches += 1
+        }
+    }
+    if !contains.is_null() {
+        let few = mcode.j.get(node, "minContains").as_u64() ?? 1
+        let many = mcode.j.get(node, "maxContains").as_u64() ?? std.u64.MAX
+        if matches < few || matches > many { return "$path has the wrong number of matching items" }
+    }
+    ""
+}
+
+priv fn constraint(root: std.json.Value, node: std.json.Value, value: std.json.Value,
+    path: str, depth: u64, mut fuel: u64) -> str {
+    if depth > 64 || fuel == 0 {
+        fuel = 0
+        return "Schema validation budget exceeded."
+    }
+    fuel -= 1
+    if node == .Bool(true) { return "" }
+    if node == .Bool(false) { return "$path boolean schema is false" }
+    if node.get_view(r"$ref") is .Some(pointer) {
+        let rule = resolve_ref(root, mcode.j.strval(pointer))
+        let issue = constraint(root, rule, value, path, depth + 1, mut fuel)
+        if !issue.is_empty() { return issue }
+    }
+    let problem = simple_constraints(node, value, path, mut fuel)
+    if !problem.is_empty() { return problem }
+    for key in ["allOf", "oneOf", "anyOf"] {
+        let .Some(alternatives) = node.get_view(key) else { continue }
+        let count: u64 = 0
+        for branch in mcode.j.list(alternatives) {
+            let issue = constraint(root, branch, value, path, depth + 1, mut fuel)
+            if issue.is_empty() {
+                count += 1
+                if key == "anyOf" { break }
+            } else if key == "allOf" { return issue }
+            if fuel == 0 { return "Schema validation budget exceeded." }
+        }
+        if key == "anyOf" && count == 0 { return "$path must match a schema in anyOf" }
+        if key == "oneOf" && count != 1 { return "$path must match exactly one schema in oneOf" }
+    }
+    if node.get_view("not") is .Some(denied) {
+        if constraint(root, denied, value, path, depth + 1, mut fuel).is_empty() { return "$path must NOT be valid" }
+    }
+    if node.get_view("if") is .Some(condition) {
+        let ok = constraint(root, condition, value, path, depth + 1, mut fuel).is_empty()
+        if node.get_view(if ok { "then" } else { "else" }) is .Some(branch) {
+            let issue = constraint(root, branch, value, path, depth + 1, mut fuel)
+            if !issue.is_empty() { return issue }
+        }
+    }
+    if value.is_object() { return object_constraints(root, node, value, path, depth, mut fuel) }
+    if value.is_array() { return array_constraints(root, node, value, path, depth, mut fuel) }
+    ""
+}
+
+priv fn validate(schema: std.json.Value, value: std.json.Value) -> str {
+    let fuel: u64 = 1000000
+    let issue = constraint(schema, schema, value, "data", 0, mut fuel)
+    if fuel == 0 { "Schema validation budget exceeded." } else { issue }
+}

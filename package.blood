@@ -1,0 +1,15 @@
+Package {
+    name: "mcode"
+    version: "0.1.0"
+    src: "src"
+    entry: "mcode.main"
+    toolchain: "0.0.22"
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

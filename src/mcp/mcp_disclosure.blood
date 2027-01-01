@@ -1,0 +1,111 @@
+namespace mcode.mcp
+
+priv fn gateways() -> std.json.Value {
+    let search_schema = mcode.j.parse(r#"{"type":"object","properties":{"query":{"type":"string","maxLength":512},"regex":{"type":"string","maxLength":256},"top_k":{"type":"integer","minimum":1,"maximum":20},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}"#)
+    let invoke_schema = mcode.j.parse(r#"{"type":"object","properties":{"tool_name":{"type":"string","description":"Exact case-sensitive name from tool_search."},"arguments":{"type":"object","additionalProperties":true},"arguments_json":{"type":"string","description":"JSON object encoded as a string, preserving argument types."}},"required":["tool_name"],"additionalProperties":false}"#)
+    let search_function = mcode.j.fields([
+        ("name", .Str("tool_search")),
+        ("description", .Str("Find configured MCP tools by keywords or case-insensitive regex. Query mcp__server to list a server, a full canonical name for one schema, or select:name1,name2 for several. Pass next_offset as offset for more results. Call hits with mcp_invoke.")),
+        ("parameters", search_schema),
+    ])
+    let invoke_function = mcode.j.fields([
+        ("name", .Str("mcp_invoke")),
+        ("description", .Str("Call one configured MCP tool using the exact tool_name returned by tool_search. Supply arguments as an object or arguments_json as a JSON string. Omission means an empty object.")),
+        ("parameters", invoke_schema),
+    ])
+    mcode.j.arr([
+        mcode.j.fields([("type", .Str("function")), ("function", search_function)]),
+        mcode.j.fields([("type", .Str("function")), ("function", invoke_function)]),
+    ])
+}
+
+priv fn route_for(catalog: std.json.Value, name: str) -> std.json.Value {
+    let .Some(routes) = catalog.get_view("routes") else { return .Null }
+    mcode.j.get(routes, name)
+}
+
+priv fn parameters(catalog: std.json.Value, name: str) -> std.json.Value {
+    let route = route_for(catalog, name)
+    let .Some(index) = mcode.j.get(route, "index").as_u64() else { return .Null }
+    let key = if mcode.j.flag(catalog, "deferred") { "inventory" } else { "tools" }
+    let .Some(entries) = catalog.get_view(key) else { return .Null }
+    let .Some(tool) = entries.at_view(index) else { return .Null }
+    let .Some(function) = tool.get_view("function") else { return .Null }
+    if mcode.j.text(function, "name") != name { return .Null }
+    mcode.j.get(function, "parameters")
+}
+
+priv fn advertised(catalog: std.json.Value, name: str) -> bool {
+    if !mcode.j.flag(catalog, "deferred") { return false }
+    let .Some(tools) = catalog.get_view("tools") else { return false }
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { continue }
+        if mcode.j.text(mcode.j.get(tool, "function"), "name") == name { return true }
+    }
+    false
+}
+
+priv fn fields_allowed(args: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, .. } = args else { return false }
+    if keys.len() > allowed.len() { return false }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !allowed.contains(key) || seen.contains(key) { return false }
+        seen.push(key.clone())
+    }
+    true
+}
+
+// Keep schema comparison, hook decisions and MCP readers consistent by
+// rejecting duplicate keys, including nested objects in arguments_json.
+priv fn unique_members(value: std.json.Value, depth: u64) -> bool {
+    if depth > 64 { return false }
+    if value is .Object { keys, values } {
+        if keys.len() != values.len() { return false }
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            if !seen.insert(keys.get(i).clone()) || !unique_members(values.get(i), depth + 1) { return false }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() {
+            if !unique_members(items.get(i), depth + 1) { return false }
+        }
+    }
+    true
+}
+
+priv fn check_arguments(args: std.json.Value) fails { Problem } {
+    if !args.is_object() || std.json.encode(args).len() > MAX_REQUEST - 1024 {
+        fail problem("MCP tool arguments must be a JSON object up to 127 KiB.")
+    }
+    if !unique_members(args, 0) { fail problem("MCP arguments must have unique keys and at most 64 nesting levels.") }
+}
+
+priv fn invocation(catalog: std.json.Value, name: str, args: std.json.Value) -> std.json.Value fails { Problem } {
+    if name != "mcp_invoke" || !advertised(catalog, name) { fail problem("Unknown MCP tool.") }
+    if !fields_allowed(args, ["tool_name", "arguments", "arguments_json"]) {
+        fail problem("mcp_invoke requires tool_name and optional arguments or arguments_json.")
+    }
+    let target = mcode.j.text(args, "tool_name")
+    if !target.starts_with("mcp__") || target.len() > 64 || !parameters(catalog, target).is_object() {
+        fail problem("Unknown MCP tool_name. Use the exact name from tool_search.")
+    }
+    let decoded = mcode.j.obj()
+    if args.get_view("arguments_json") is .Some(value) {
+        if args.get_view("arguments").is_some() { fail problem("Pass arguments or arguments_json, never both.") }
+        let .Str(text) = value else { fail problem("arguments_json must be a JSON string.") }
+        if text.len() > MAX_REQUEST - 1024 { fail problem("arguments_json exceeds 127 KiB.") }
+        decoded = std.json.decode_value_bytes(text, 64) ?? .Null
+    } else if args.get_view("arguments").is_some() {
+        decoded = mcode.j.get(args, "arguments")
+    }
+    check_arguments(decoded)?
+    mcode.j.fields([("name", .Str(target)), ("args", decoded)])
+}
+
+/// Give runtime policies and hooks the concrete target of a valid indirect
+/// invocation. This has no effects and does not authorize or launch a server.
+pub fn unwrap(catalog: std.json.Value, name: str, args: std.json.Value) -> std.json.Value {
+    invocation(catalog, name, args) ?? .Null
+}

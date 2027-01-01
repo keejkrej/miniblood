@@ -1,0 +1,295 @@
+namespace mcode.config
+
+priv fn resolve_text(text: str, opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/test")?
+    std.sys.write_text("/test/config.yaml", text)?
+    resolve(mcode.j.put(opts, "dataDir", .Str("/test")))
+}
+
+test "MiniMax built-in defaults, regional URL, explicit token, and selected context" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let empty = mcode.j.obj()
+        assert mcode.j.text(resolve(empty), "code") == "API_KEY_MISSING"
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "demo-token")
+        let builtin = resolve(empty)
+        assert mcode.j.text(builtin, "model") == "MiniMax-M3.1-Flash"
+        assert mcode.j.text(builtin, "api") == "anthropic-messages"
+        assert mcode.j.text(builtin, "baseURL") == "https://api.minimax.io/anthropic"
+        assert mcode.j.text(builtin, "apiKey") == "demo-token"
+        assert mcode.j.num(builtin, "contextLimit") == 512000
+        assert mcode.j.num(builtin, "maxTokens") == 128000
+        std.sys.Env.Test.set("MINIMAX_REGION", "cn")
+        let file = "defaultModel: minimax/MiniMax-M4\nminimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: from-config\n  modelContextLimits:\n    MiniMax-M4: 1000000\n"
+        let regional = resolve_text(file, mcode.j.fields([("effort", .Str("high"))]))?
+        assert mcode.j.text(regional, "baseURL") == "https://api.minimaxi.com/anthropic"
+        assert mcode.j.text(regional, "apiKey") == "from-config"
+        assert mcode.j.num(regional, "contextLimit") == 1000000
+        assert mcode.j.text(regional, "effort") == "high"
+    }
+}
+
+test "custom provider selection honors scoped model ids, headers, limits and enabled keys" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DEV_TOKEN", "local-token")
+        let file = """
+defaultModel: custom_provider:fixture/fixture-model
+custom_provider:
+  fixture:
+    name: Fixture
+    kind: custom
+    enabled: true
+    api: openai-completions
+    options:
+      apiKey: ignored
+      apiKeys:
+        - key: inactive
+          enabled: false
+        - key: '$${MISSING_TOKEN}'
+        - key: '$${DEV_TOKEN}'
+        - key: fallback
+      headers:
+        Authorization: Bearer example
+        X-Trace: old
+      baseURL: http://127.0.0.1:8080/v1
+    models:
+      fixture-model:
+        limit:
+          context: 131072
+          output: 2048
+        headers:
+          x-trace: new
+      org/secondary:
+        modalities: { input: [text, image] }
+        thinking: { effortOptions: [low, high] }
+"""
+        let state = resolve_text(file, mcode.j.obj())?
+        assert mcode.j.text(state, "providerId") == "custom_provider:fixture"
+        assert mcode.j.text(state, "provider") == "fixture"
+        assert mcode.j.text(state, "providerSource") == "custom_provider"
+        assert mcode.j.text(state, "providerKind") == "custom"
+        assert mcode.j.text(state, "variant") == ""
+        assert mcode.j.text(state, "protocol") == "openai-completions"
+        assert mcode.j.text(state, "modelId") == "fixture-model"
+        assert mcode.j.text(state, "apiKey") == "local-token"
+        assert mcode.j.get(state, "apiKeys") == mcode.j.arr([.Str("local-token"), .Str("fallback")])
+        assert mcode.j.num(state, "contextLimit") == 131072
+        assert mcode.j.num(state, "maxTokens") == 2048
+        let headers = mcode.j.get(state, "headers")
+        assert mcode.j.text(headers, "Authorization") == "Bearer example"
+        assert mcode.j.text(headers, "x-trace") == "new"
+        assert mcode.j.get(headers, "X-Trace") == .Null
+        let opts = mcode.j.fields([("model", .Str("fixture/org/secondary#thinking")), ("effort", .Str("low")), ("timeoutMs", mcode.j.n(1234))])
+        let secondary = resolve_text(file, opts)?
+        assert mcode.j.text(secondary, "model") == "org/secondary"
+        assert mcode.j.text(secondary, "variant") == "thinking"
+        assert mcode.j.text(secondary, "effort") == "low"
+        assert mcode.j.num(secondary, "timeoutMs") == 1234
+        assert mcode.j.flag(secondary, "supportImage")
+        assert mcode.j.text(resolve_text(file, mcode.j.put(opts, "effort", .Str("medium")))?, "code") == "CONFIG_SECTION_INVALID"
+    }
+}
+
+test "reject invalid or disabled providers without leaking secrets" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let options = mcode.j.obj()
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-secret")
+        let fixture = r#"{"defaultModel":"custom_provider:x/p","custom_provider":{"x":{"api":"openai-responses","options":{"baseURL":"https://example.invalid","apiKey":"secret-value"},"models":{"p":{"enabled":false}}}}}"#
+        let denied = resolve_text(fixture, options)?
+        assert mcode.j.text(denied, "code") == "MODEL_NOT_FOUND"
+        assert !std.json.encode(denied).contains("secret")
+        let byok = mcode.j.put(options, "model", .Str("minimax_api/MiniMax-M3"))
+        let invalid = resolve_text("minimax_api: {baseURL: https://unrelated.invalid, apiKey: 123}", byok)?
+        assert mcode.j.text(invalid, "code") == "CONFIG_SECTION_INVALID"
+        let no_key = resolve_text("minimax_api: {baseURL: https://unrelated.invalid}", byok)?
+        assert mcode.j.text(no_key, "code") == "API_KEY_MISSING"
+        assert !std.json.encode(no_key).contains("ambient-secret")
+        let bad = resolve_text("custom_provider: []", options)?
+        assert mcode.j.text(bad, "code") == "CONFIG_SECTION_INVALID"
+        for url in ["file:///tmp/provider", "http://u:p@localhost/v1", "https://example.com?a=b", "https://example.com/#test", "http:///v1"] {
+            assert !checked_url(url)
+        }
+    }
+}
+
+test "keyless loopback and named environment settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/tmp/local")
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "http://localhost:5000/v1")
+        std.sys.Env.Test.set("OPENAI_MODEL", "tiny")
+        let state = resolve(mcode.j.obj())
+        assert mcode.j.text(state, "provider") == "openai"
+        assert mcode.j.text(state, "api") == "openai-completions"
+        assert mcode.j.text(state, "model") == "tiny"
+        assert mcode.j.text(state, "apiKey") == ""
+        let config = r#"{"baseURL":"https://api.example.invalid","model":"tiny","api":"openai-responses","apiKeyEnv":"DEV_TOKEN"}"#
+        assert !mcode.j.text(resolve_text(config, mcode.j.obj())?, "error").is_empty()
+        std.sys.Env.Test.set("DEV_TOKEN", "demo")
+        let custom = resolve_text(config, mcode.j.obj())?
+        assert mcode.j.text(custom, "apiKey") == "demo"
+        assert mcode.j.text(custom, "api") == "openai-responses"
+    }
+}
+
+test "saved API key never overrides an explicitly selected Token Plan" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-token")
+        let config = "minimaxModelSource: token_plan\nminimax_api:\n  apiKey: saved-token\n"
+        let blocked = resolve_text(config, mcode.j.obj())?
+        assert mcode.j.text(blocked, "code") == "AUTH_UNSUPPORTED"
+        assert !std.json.encode(blocked).contains("saved-token")
+        let explicit = resolve_text(config, mcode.j.fields([("model", .Str("minimax_api/MiniMax-M3"))]))?
+        assert mcode.j.text(explicit, "apiKey") == "saved-token"
+    }
+}
+
+test "profile region preference, explicit MAVIS_REGION and profile isolation" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "local-token")
+        std.sys.Fs.make_dir_all("/home/demo/.minimax-work/preferences")?
+        let prefs = r#"{"version":1,"regions":{"prod":"cn","dev":"en"}}"#
+        std.sys.write_text("/home/demo/.minimax-work/preferences/mcode-region.json", prefs)?
+        let opts = mcode.j.fields([("profile", .Str("work"))])
+        assert mcode.j.text(resolve(opts), "baseURL") == "https://api.minimaxi.com/anthropic"
+        assert mcode.j.text(resolve(mcode.j.obj()), "baseURL") == "https://api.minimax.io/anthropic"
+        std.sys.Env.Test.set("MAVIS_REGION", "en")
+        assert mcode.j.text(resolve(opts), "baseURL") == "https://api.minimax.io/anthropic"
+        std.sys.Env.Test.set("MAVIS_REGION", "cn")
+        assert mcode.j.text(resolve(mcode.j.obj()), "baseURL") == "https://api.minimaxi.com/anthropic"
+    }
+}
+
+test "switchable thinking off rejects explicit effort until the model selects thinking" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let config = """
+defaultModel: custom_provider:fixture/fixture-model
+custom_provider:
+  fixture:
+    options: {baseURL: "http://localhost:9000"}
+    models:
+      fixture-model:
+        thinking_config: {mode: switchable, default_value: "false"}
+        thinking: {effortOptions: [low, high]}
+"""
+        let opts = mcode.j.fields([("effort", .Str("high"))])
+        assert mcode.j.text(resolve_text(config, opts)?, "code") == "CONFIG_SECTION_INVALID"
+        let explicit = mcode.j.put(opts, "model", .Str("custom_provider:fixture/fixture-model#thinking"))
+        assert mcode.j.text(resolve_text(config, explicit)?, "effort") == "high"
+    }
+}
+
+test "a repeated disabled provider key stays disabled before selecting another key" {
+    provide { std.sys.Env.Test } {
+        let opts = mcode.j.parse(r#"{"apiKey":"A","apiKeys":[{"key":"A","enabled":false},{"key":"A","enabled":true},{"key":"B"}]}"#)
+        let selected = credentials(opts, "https://example.invalid")?
+        assert selected.len() == 1
+        assert mcode.j.strval(selected[0]) == "B"
+    }
+}
+
+test "a saved logical MiniMax model does not opt into API billing from the environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-key")
+        let opts = mcode.j.fields([("dataDir", .Str("/test"))])
+        assert mcode.j.text(resolve(opts), "providerId") == "minimax_api"
+        assert mcode.j.text(resolve_text("region: cn\n", opts)?, "providerId") == "minimax_api"
+        let config = "defaultModel: ' minimax/MiniMax-M3#thinking '\n"
+        let managed = resolve_text(config, opts)?
+        assert mcode.j.text(managed, "code") == "AUTH_UNSUPPORTED"
+        let view = snapshot(opts)
+        assert mcode.j.text(view, "minimaxModelSource") == "token_plan"
+        assert mcode.j.text(view, "logicalProviderId") == "minimax"
+        let api = mcode.j.put(opts, "model", .Str("minimax_api/MiniMax-M3"))
+        assert mcode.j.text(resolve(api), "apiKey") == "ambient-key"
+        assert mcode.j.text(read_only_snapshot(api), "logicalProviderId") == "minimax_api"
+        let routed = resolve_text("minimaxModelSource: minimax_api_key\n$config", opts)?
+        assert mcode.j.text(routed, "providerId") == "minimax_api"
+        assert mcode.j.text(read_only_snapshot(opts), "logicalProviderId") == "minimax"
+        let listing = provider_listing(snapshot(opts), load(opts)?.root, "")
+        assert listing.get_view("logicalProviderId").is_none()
+    }
+}
+
+test "saved MiniMax keys require source selection even when an ambient key exists" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-key")
+        let opts = mcode.j.obj()
+        let raw = "minimax_api: {apiKey: stored-key}\n"
+        assert mcode.j.text(resolve_text(raw, opts)?, "code") == "AUTH_UNSUPPORTED"
+        let logical = mcode.j.put(opts, "model", .Str("minimax/MiniMax-M3"))
+        let routed = resolve_text("minimaxModelSource: minimax_api_key\n$raw", logical)?
+        assert mcode.j.text(routed, "apiKey") == "stored-key"
+        assert mcode.j.text(routed, "providerId") == "minimax_api"
+        let saved = mcode.j.text(routed, "sessionModel")
+        assert saved == "minimax/MiniMax-M3#thinking"
+        let resumed = mcode.j.put(opts, "model", .Str(saved))
+        assert mcode.j.text(resolve_text("minimaxModelSource: token_plan\n$raw", resumed)?, "code") == "AUTH_UNSUPPORTED"
+        let legacy = "defaultModel: legacy/m\nprovider:\n  legacy:\n    options: {baseURL: 'https://test.invalid', authMode: managed-login, apiKey: placeholder}"
+        assert mcode.j.text(resolve_text(legacy, opts)?, "code") == "AUTH_UNSUPPORTED"
+        let explicit = mcode.j.put(opts, "model", .Str("minimax_api/MiniMax-M3"))
+        assert mcode.j.text(resolve_text(raw, explicit)?, "sessionModel") == "minimax_api/MiniMax-M3#thinking"
+    }
+}
+
+test "empty defaultModelVariant means explicitly disabled reasoning" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let config = """
+defaultModel: fixture/model
+custom_provider:
+  fixture:
+    api: openai-completions
+    options: {baseURL: "http://localhost:9000"}
+    models:
+      model:
+        thinking_config: {mode: switchable, default_value: "true"}
+        thinking: {effortOptions: [low, high]}
+"""
+        let opts = mcode.j.obj()
+        assert mcode.j.text(resolve_text(config, opts)?, "variant") == "thinking"
+        let off = "defaultModelVariant: ''\n$config"
+        let selected = resolve_text(off, opts)?
+        assert mcode.j.text(selected, "variant") == "none-thinking"
+        assert mcode.j.text(selected, "sessionModel") == "custom_provider:fixture/model#none-thinking"
+        let resume = mcode.j.put(opts, "model", mcode.j.get(selected, "sessionModel"))
+        assert mcode.j.text(resolve_text(off, resume)?, "variant") == "none-thinking"
+        assert mcode.j.text(resolve_text(off, mcode.j.put(opts, "effort", .Str("high")))?, "code") == "CONFIG_SECTION_INVALID"
+    }
+}
+
+test "forced thinking modes override conflicting variants for requests and sessions" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let config = """
+defaultModel: fixture/model
+custom_provider:
+  fixture:
+    api: openai-completions
+    options: {baseURL: "http://localhost:9000"}
+    models:
+      model:
+        thinking_config: {mode: forced_off}
+        thinking: {effortOptions: [high], defaultEffort: high}
+"""
+        let on = mcode.j.fields([("model", .Str("fixture/model#thinking"))])
+        let disabled = resolve_text(config, on)?
+        assert mcode.j.text(disabled, "variant") == "none-thinking"
+        assert mcode.j.text(disabled, "effort").is_empty()
+        assert mcode.j.text(disabled, "sessionModel") == "custom_provider:fixture/model#none-thinking"
+        assert mcode.j.text(resolve_text(config, mcode.j.put(on, "effort", .Str("high")))?, "code") == "CONFIG_SECTION_INVALID"
+        let off = mcode.j.fields([("model", .Str("fixture/model#none-thinking"))])
+        let enabled = resolve_text(config.replace("forced_off", "forced_on"), off)?
+        assert mcode.j.text(enabled, "variant") == "thinking"
+        assert mcode.j.text(enabled, "sessionModel") == "custom_provider:fixture/model#thinking"
+    }
+}
+
+test "no disabled key fallback or ambiguous bare environment model" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.Env.Test.set("MCODE_MODEL", "tiny")
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "http://localhost:11434/v1")
+        assert mcode.j.text(resolve(mcode.j.obj()), "sessionModel") == "openai/tiny"
+        let raw = "defaultModel: fixture/m\nprovider:\n  fixture:\n    options: {baseURL: 'http://localhost:9000', apiKeys: [{key: disabled, enabled: false}]}"
+        assert mcode.j.text(resolve_text(raw, mcode.j.obj())?, "code") == "API_KEY_MISSING"
+    }
+}

@@ -1,0 +1,111 @@
+namespace mcode.hooks
+
+priv struct CommandOutput {
+    code: u64 = 255
+    stdout: str = ""
+    stderr: str = ""
+    failure: str = ""
+}
+
+priv fn hook_environment(dir: str, root: str) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = [
+        "PATH=/usr/local/bin:/usr/bin:/bin", "TERM=dumb",
+        "MINIMAX_HOOKS_DIR=$dir", "MINIMAX_HOOKS_DATA=$dir/v2/hook-data/user",
+        "MINIMAX_PROJECT_DIR=$root", "CLAUDE_PROJECT_DIR=$root", "CODEX_PROJECT_DIR=$root"
+    ]
+    for key in ["HOME", "USER", "LOGNAME", "LANG", "LC_CTYPE", "TZ"] {
+        if std.sys.Env.var(key) is .Some(value) { vars.push("$key=$value") }
+    }
+    vars
+}
+
+// Poll all three pipes independently. A hook can fill stderr before reading
+// its input, or exit without consuming stdin. Neither should block the host.
+// Always reap the shell and stop any children still in its process group.
+priv fn communicate(cmd: std.sys.Command, input: [u8]) -> CommandOutput
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    defer child.abort()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let closed = false
+    let status: Option<std.sys.Exit> = .None
+    loop {
+        if std.tasks.scope_cancelled() { return CommandOutput { failure: "was cancelled" } }
+        if timer.elapsed_ns() >= cmd.timeout_ns { return CommandOutput { failure: "timed out" } }
+        let count = pos + out.len() + err.len()
+        if !closed {
+            if pos < input.len() {
+                let sent = child.write_some(input[pos..input.len()]) catch {
+                    std.sys.IoError { kind, path } => match kind {
+                        .WouldBlock => 0u64
+                        .BrokenPipe => input.len() - pos
+                        _ => fail std.sys.IoError { kind, path }
+                    }
+                }
+                pos += sent
+            }
+            if pos == input.len() { child.close_stdin(); closed = true }
+        }
+        let _ = child.read_stdout_within(mut out, 0) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }
+                0u64
+            }
+        }
+        let _ = child.read_stderr_within(mut err, 0) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }
+                0u64
+            }
+        }
+        if out.len() + err.len() > OUTPUT_LIMIT { return CommandOutput { failure: "exceeded the output limit" } }
+        // Drain again after observing exit. The child might have written a
+        // final decision between our last read and try_wait.
+        if status.is_none() {
+            status = child.try_wait()?
+            if status.is_some() { continue }
+        }
+        if count == pos + out.len() + err.len() {
+            if status.is_some() { break }
+            std.time.sleep(std.time.millis(2))
+        }
+    }
+    let code = match status {
+        .Some(.Code(n)) => n.to_u64()
+        _ => 255u64
+    }
+    let text = out.to_str() ?? return CommandOutput { failure: "returned invalid text" }
+    CommandOutput { code, stdout: text, stderr: std.bytes.Bytes.into_str_lossy(move err) }
+}
+
+priv fn run_command(handler: std.json.Value, hooks: std.json.Value, input: str, ms: u64) -> CommandOutput
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    // Reopen without following symlinks and compare against the original
+    // workspace. Use the same descriptor for chdir so a concurrent rename
+    // between verification and spawn cannot redirect a trusted command.
+    let root = mcode.j.text(hooks, "cwd")
+    let dir = mcode.j.text(hooks, "dir")
+    let expected = mcode.j.text(hooks, "workspaceIdentity")
+    let changed = CommandOutput { failure: "could not verify the original workspace" }
+    if expected.is_empty() || std.os.target_os() != 0 { return changed }
+    let workspace = open_directory(root) ?? return changed
+    defer workspace.close_quiet()
+    let stat = workspace.borrow().fstat() ?? return changed
+    if workspace_key(std.sys.stat_meta(stat)) != expected { return changed }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", mcode.j.text(handler, "command")]
+    cmd.cwd = "/proc/${std.os.current_pid()}/fd/${workspace.raw_fd()}"
+    cmd.env = .Some(hook_environment(dir, root))
+    cmd.timeout_ns = ms * 1_000_000
+    communicate(cmd, input) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return CommandOutput { failure: "timed out" } }
+            CommandOutput { failure: "could not run" }
+        }
+    }
+}

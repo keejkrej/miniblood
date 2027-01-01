@@ -1,0 +1,64 @@
+namespace mcode.acp
+
+priv fn extensions() -> std.json.Value {
+    mcode.j.parse(r#"{
+        "version":1,
+        "methods":["session/activate","mcode/session/activate","mcode/session/btw"],
+        "notifications":["mcode/session/current_session_update"]
+    }"#)
+}
+
+priv fn wants_extensions(params: std.json.Value) -> bool {
+    let capabilities = mcode.j.get(params, "clientCapabilities")
+    let extension = mcode.j.get(mcode.j.get(capabilities, "_meta"), "minimax-code/extensions")
+    extension == .Bool(true) || (mcode.j.num(extension, "version") == 1 && mcode.j.flag(extension, "notifications"))
+}
+
+priv fn activate(mut server: Server, sid: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    server.current = sid.clone()
+    if !server.extensions { return }
+    let id: std.json.Value = if sid.is_empty() { .Null } else { .Str(sid.clone()) }
+    let params = mcode.j.fields([("sessionId", id)])
+    write(mcode.j.fields([
+        ("jsonrpc", .Str("2.0")), ("method", .Str("mcode/session/current_session_update")), ("params", params),
+    ]))?
+}
+
+priv fn is_aside(method: str) -> bool {
+    method == "mcode/session/btw" || method == "_session/side_question"
+}
+
+// This branch never enters the session store. Even clients launched with ask
+// get only read tools, and the final answer is the sole visible side output.
+priv fn aside(active: Active, inbox: Inbox, sequence: u64, question: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks }
+    fails { Fault } {
+    if ticket_status(inbox, sequence) == .Some(true) { return .None }
+    let text = question.trim()
+    if text.is_empty() { fail invalid("A side question must contain text.") }
+    let messages = mcode.j.get(active.session, "messages")
+    let settled = false
+    for i in 0..messages.len() {
+        let .Some(message) = messages.at_view(i) else { continue }
+        if mcode.j.text(message, "role") == "assistant" && !mcode.j.text(message, "content").is_empty() &&
+            mcode.j.get(message, "tool_calls").len() == 0 { settled = true }
+    }
+    if !settled { fail invalid("This Session has no settled reply to branch from yet.") }
+    let branch = mcode.sessions.branch(active.session, "BTW")
+    checked_record(branch)?
+    let opts = mcode.j.put(active.opts, "session", mcode.j.get(branch, "id"))
+    opts = mcode.j.put(opts, "permission", .Str("read"))
+    opts = mcode.j.put(opts, "outputFormat", .Str("json"))
+    opts = mcode.j.put(opts, "sideConversation", .Bool(true))
+    let config = mcode.config.resolve(opts)
+    let ledger = mcode.runtime.ReadLedger.empty()
+    let run = execute_turn(mut branch, inbox, sequence, opts, config, text, mut ledger)
+    if mcode.j.text(run, "status") == "cancelled" { return .None }
+    if !workspace_current(opts) { fail invalid("Session workspace changed.") }
+    let _ = turn_response(run)?
+    let answer = mcode.j.text(run, "output").trim()
+    if mcode.j.text(run, "status") != "succeeded" || answer.is_empty() {
+        fail internal("The runtime did not answer the side question.")
+    }
+    .Some(answer)
+}

@@ -1,0 +1,109 @@
+namespace mcode.delegation
+
+// Keep the child's own verdict separate from the files seen by native tools.
+// A malformed or conflicting verdict makes the whole assertion ambiguous.
+priv fn verdict_token(payload: str) -> str {
+    let candidate = ""
+    let word = ""
+    for c in "$payload ".chars() {
+        if std.text.is_alphanumeric(c) || (c == 95 && !word.is_empty()) {
+            std.text.push_char(mut word, c)
+        } else if !word.is_empty() {
+            if candidate.is_empty() {
+                candidate = std.text.ascii_lower_str(word)
+                if !one_of(candidate, ["pass", "fail", "partial"]) { return "" }
+            } else if one_of(word, ["PASS", "FAIL", "PARTIAL"]) && std.text.ascii_lower_str(word) != candidate {
+                return ""
+            }
+            word = ""
+        } else if candidate.is_empty() && !std.text.is_whitespace(c) &&
+            c != 42 && c != 95 && c != 96 && c != 126 && c != 40 && c != 91 && c != 123 && c != 60 {
+            return ""
+        }
+    }
+    candidate
+}
+
+priv fn verdict(text: str) -> str {
+    let value = ""
+    let pending = false
+    for line in text.lines() {
+        let row = line.trim()
+        if row.is_empty() { continue }
+        if !pending {
+            let at: u64 = 0
+            while at < row.len() {
+                let b = row.byte(at)
+                if std.text.is_ascii_digit(b) {
+                    let start = at
+                    while at < row.len() && std.text.is_ascii_digit(row.byte(at)) { at += 1 }
+                    if at == row.len() || (row.byte(at) != 41 && row.byte(at) != 46) { at = start; break }
+                } else if !std.text.is_ascii_space(b) && b != 62 && b != 45 && b != 43 && b != 42 &&
+                          b != 35 && b != 95 && b != 96 && b != 126 { break }
+                at += 1
+            }
+            row = row[at..row.len()].clone()
+            if !std.text.ascii_lower_str(row).starts_with("verdict") { continue }
+            row = row[7..row.len()].trim()
+            if row.starts_with(":") { row = row[1..row.len()].trim() }
+            else if row.replace("*", "").replace("_", "").replace("`", "").replace("~", "").trim().is_empty() {
+                pending = true
+                continue
+            } else { continue }
+        }
+        pending = false
+        let token = verdict_token(row)
+        if token.is_empty() || (!value.is_empty() && token != value) { return "missing" }
+        value = token
+    }
+    if value.is_empty() || pending { "missing" } else { value }
+}
+
+priv fn report(agent: str, child: std.json.Value, result: std.json.Value, config: std.json.Value, appended: bool = false) -> std.json.Value {
+    let id = mcode.j.text(child, "id")
+    let task = if appended { "task-${mcode.j.text(result, "turnId")}" } else { "task-$id" }
+    let status = mcode.j.text(result, "status")
+    let failed = status != "succeeded"
+    let tag = if failed { "task_error" } else { "task_result" }
+    let output = mcode.j.text(result, "output")
+    let decision = if agent == "verifier" && !failed { verdict(output) } else { "missing" }
+    let final_text = capped(redact(output, config), 49_152)
+    let error = mcode.j.get(result, "error")
+    let reason = capped(redact(mcode.j.text(error, "message"), config), 1024)
+    if failed && reason.is_empty() { reason = "The child task ended with status $status." }
+    let recorded = mcode.j.get(child, "observedFiles")
+    let files: Vec<str> = []
+    for path in mcode.j.list(recorded) {
+        let file = mcode.j.strval(path)
+        if !file.is_empty() { files.push(file.replace("\n", "\\n").replace("\r", "\\r")) }
+    }
+    let change = if !recorded.is_array() { "missing" } else if files.is_empty() { "no_observed_change" } else { "change_observed" }
+    let paths = if files.is_empty() { "none" } else { capped(std.text.join(files, ", "), 8192) }
+    let note = "Only successful native write and edit operations are recorded. Shell and external changes may be missing."
+    let text = "<$tag task_id=\"$task\" session_id=\"$id\">\n"
+    text.push("run_status: $status\nrequested_agent_name: $agent\nresolved_agent_name: $agent\n")
+    text.push("model_verdict: $decision\nfile_change: $change\n")
+    text.push("file_change_limitations: Best-effort observation only. Other writes may have occurred.\n")
+    text.push("changed_files: ${escape(paths)}\nobservation_notes: $note\n")
+    text.push("final_text:\n${escape(final_text)}\nerror_message: ${escape(reason)}\n</$tag>")
+    let verification = mcode.j.fields([
+        ("fileChange", .Str(change)), ("changedFiles", recorded),
+        ("observationNotes", mcode.j.arr([.Str(note)])),
+    ])
+    if decision != "missing" { verification = mcode.j.put(verification, "modelVerdict", .Str(decision)) }
+    let details = mcode.j.fields([
+        ("agent_name", .Str(agent.clone())), ("status", .Str(status)), ("task_id", .Str(task.clone())),
+        ("requested_agent_name", .Str(agent.clone())), ("resolved_agent_name", .Str(agent.clone())),
+        ("sub_session_id", .Str(id)), ("sub_turn_id", mcode.j.get(result, "turnId")),
+        ("final_text", .Str(final_text)), ("verification", verification),
+    ])
+    if appended {
+        text = "<task_append task_id=\"$task\" mode=\"activated\" accepted=\"true\" />\n$text"
+        details = mcode.j.put(details, "mode", .Str("activated"))
+        details = mcode.j.put(details, "accepted", .Bool(true))
+    }
+    if failed { details = mcode.j.put(details, "error_message", .Str(reason)) }
+    // Replay history can be compacted, and a rejected tool batch never
+    // enters it. Charge the real request count recorded by the child turn.
+    tool_result(text, failed, details, result, mcode.j.num(child, "observedSteps"))
+}

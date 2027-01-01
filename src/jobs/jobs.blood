@@ -1,0 +1,152 @@
+namespace mcode.jobs
+
+priv const MAX_TASKS: u64 = 32
+priv const MAX_ACTIVE: u64 = 4
+priv const MAX_OUTPUT: u64 = 1_048_576
+priv const PAGE: u64 = 65_536
+
+priv struct Record {
+    owner: str
+    id: str
+    title: str
+    status: str = "queued"
+    output: str = ""
+    cursor: u64 = 0
+    truncated: bool = false
+    execution: std.json.Value = .Null
+    pending: Option<Request> = .None
+}
+
+priv struct Request {
+    root: str
+    identity: str
+    sandbox: str
+    data_dir: str
+    protected: Vec<str>
+    args: std.json.Value
+    created: std.time.Timer
+    timeout_ms: u64
+}
+
+/// One bounded queue per interactive session or headless execution. The
+/// records and commands live in memory only, scoped to this process.
+pub struct Pool {
+    priv running: bool
+    priv tasks: std.sync.Mutex<Vec<Record>>
+    priv queue: std.sync.Channel<str>
+    priv changed: std.sync.Channel<()>
+}
+
+priv fn open(active: bool) -> Pool {
+    Pool {
+        running: active, tasks: std.sync.Mutex.new([]),
+        // Each record can send exactly one ID. Stale IDs never retain a
+        // command or occupy capacity needed by another admitted record.
+        queue: std.sync.Channel.new(MAX_TASKS), changed: std.sync.Channel.new(1),
+    }
+}
+
+pub fn Pool.inactive() -> Pool { open(false) }
+
+pub fn Pool.release(move pool: Pool) {
+    let Pool { tasks, queue, changed, .. } = move pool
+    queue.release()
+    changed.release()
+    let _ = tasks.into_inner()
+}
+
+pub fn Pool.enabled(pool: Pool, opts: std.json.Value) -> bool {
+    pool.running && !pool.queue.is_closed() && requested(opts) &&
+        !mcode.j.flag(opts, "plan") && !mcode.j.flag(opts, "review") && !mcode.j.flag(opts, "acp") &&
+        !mcode.j.flag(opts, "noDelegation") && !mcode.j.flag(opts, "sideConversation") &&
+        mcode.j.text(opts, "outputFormat") != "acp" && mcode.j.text(opts, "mode") != "lightweight"
+}
+
+pub fn requested(opts: std.json.Value) -> bool {
+    let mode = mcode.j.text(opts, "sandbox")
+    mode == "read-only" || mode == "workspace-write"
+}
+
+priv fn active(status: str) -> bool {
+    status == "queued" || status == "running" || status == "stopping"
+}
+
+priv fn request_stop(mut row: Record) {
+    if row.status == "queued" {
+        row.pending = .None
+        row.status = "canceled"
+    }
+    else if row.status == "running" { row.status = "stopping" }
+}
+
+// Expire queued jobs independently of the worker processing the first
+// command. Return the next wake-up bound for an output wait, in milliseconds.
+priv fn expire(mut rows: Vec<Record>) -> u64 needs { std.sys.Clock } {
+    let wake: u64 = 50
+    for row in mut rows {
+        if row.status != "queued" { continue }
+        let .Some(item) = row.pending else { continue }
+        let queued = item.created
+        let limit = item.timeout_ms
+        let elapsed = queued.elapsed_ms()
+        if elapsed < limit {
+            wake = std.num.min(wake, limit - elapsed)
+            continue
+        }
+        row.pending = .None
+        row.status = "failed"
+        row.output = "The command deadline elapsed in the queue."
+        row.execution = mcode.j.fields([("timedOut", .Bool(true)), ("durationMs", mcode.j.n(elapsed))])
+    }
+    wake
+}
+
+pub fn Pool.cancel_all(pool: Pool) {
+    pool.tasks.with { mut rows =>
+        for row in mut rows { request_stop(mut row) }
+    }
+    let _ = pool.changed.try_send(())
+    // Session switches normally wait for the in-flight process group to
+    // be reaped. Pool shutdown additionally joins the worker unconditionally.
+    for _i in 0..20 {
+        if std.tasks.scope_cancelled() { break }
+        let busy = pool.tasks.with { mut rows =>
+            for row in rows {
+                if row.status == "stopping" { break true }
+            } else { false }
+        }
+        if !busy { break }
+        let _ = pool.changed.recv_timeout(50_000_000)
+    }
+}
+
+priv fn worker(pool: Pool, home: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    loop {
+        let id = pool.queue.recv() ?? break
+        if std.tasks.scope_cancelled() { break }
+        let env = std.sys.EnvMap.from([("HOME", home.clone())]) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env.Fixed(move env) } {
+            execute(pool, id)
+        }
+    }
+}
+
+// One worker plus the foreground request and interrupt watcher. Conservative
+// admission keeps ordinary foreground operation available on smaller hosts.
+@inline
+pub fn with_pool<T>(opts: std.json.Value, work: Pool -> T) -> T
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let capable = requested(opts) && std.tasks.Tasks.carrier_limit() >= 3
+    let pool = open(capable)
+    let home = std.sys.Env.var("HOME") ?? ""
+    defer pool.release()
+    scope {
+        let runner = fork { if capable { worker(pool, home) } }
+        let result = work(pool)
+        pool.cancel_all()
+        pool.queue.close()
+        runner.join_ok()
+        result
+    }
+}

@@ -1,0 +1,71 @@
+namespace mcode.delegation
+
+priv fn advisor_name(opts: std.json.Value) -> str {
+    let name = mcode.j.text(opts, "advisor").trim()
+    if std.text.ascii_lower_str(name) == "off" { "" } else { name }
+}
+
+// Resolve only the requested binding, without carrying the parent's schema,
+// effort, session ID, temperature or any provider credentials across models.
+priv fn select(opts: std.json.Value, model: str, effort: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs } {
+    let slash = model.find("/") ?? 0
+    if slash == 0 || slash + 1 >= model.len() || model.len() > 1024 || model.contains("\n") ||
+        model.contains("\r") || model.contains("\0") { return .Null }
+    let input = std.json.object()
+    for key in ["cwd", "dataDir", "profile", "config", "stream"] {
+        if opts.get_view(key) is .Some(v) { input.push(key, v) }
+    }
+    input.push("model", .Str(model.clone()))
+    if !effort.is_empty() { input.push("effort", .Str(effort.clone())) }
+    let resolved = mcode.config.resolve(input.finish())
+    if !mcode.j.text(resolved, "error").is_empty() { return .Null }
+    let provider = model[0..slash].clone()
+    let id = mcode.j.text(resolved, "providerId")
+    if provider != id && provider != mcode.j.text(resolved, "provider") &&
+        !(provider == "minimax" && id == "minimax_api") { return .Null }
+    let requested = model[slash + 1..model.len()].clone()
+    let end = std.text.rfind(requested, "#") ?? requested.len()
+    if requested[0..end] != mcode.j.text(resolved, "model") { return .Null }
+    resolved
+}
+
+/// Request-private. Bind before the first tool runs, so a workspace edit to
+/// the config cannot redirect the advisor transcript to a different endpoint.
+pub fn resolve_advisor(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let selected = advisor_name(opts)
+    if selected.is_empty() || selected.contains("#") { return .Null }
+    select(opts, selected, "")
+}
+
+/// CLI preflight only. Never return credentials or provider-supplied diagnostics.
+pub fn validate_advisor(opts: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } {
+    if advisor_name(opts).is_empty() || resolve_advisor(opts).is_object() { return "" }
+    "The --advisor selection could not be applied. Choose an available provider/model or off."
+}
+
+// An optional child model must be on the already selected provider. An
+// override may alter the model settings, never endpoints, headers or keys.
+priv fn child_config(args: std.json.Value, opts: std.json.Value, config: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs } {
+    let settings = mcode.j.put(config, "outputSchema", .Null)
+    let model = mcode.j.text(args, "model").trim()
+    let effort = mcode.j.text(args, "effort").trim()
+    if model.is_empty() && effort.is_empty() { return settings }
+    if model.is_empty() {
+        model = "${mcode.j.text(config, "providerId")}/${mcode.j.text(config, "model")}"
+        let variant = mcode.j.text(config, "variant")
+        if !variant.is_empty() { model.push("#$variant") }
+    }
+    let selected = select(opts, model, effort)
+    if !selected.is_object() { return .Null }
+    for key in ["providerId", "baseURL", "api"] {
+        let original = mcode.j.text(config, key)
+        if original.is_empty() || original != mcode.j.text(selected, key) { return .Null }
+    }
+    for key in ["model", "modelId", "modelName", "variant", "effort", "contextLimit", "maxTokens",
+                "supportImage", "capabilities", "compat"] {
+        settings = mcode.j.put(settings, key, mcode.j.get(selected, key))
+    }
+    settings
+}

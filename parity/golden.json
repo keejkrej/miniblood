@@ -1,0 +1,4125 @@
+{
+  "cases": {
+    "config.compat": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use compatibility settings"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "stream": true
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "config.invalid": [
+      {
+        "calls": [],
+        "exit": 3,
+        "files": {},
+        "stderr": "mcode exec failed: Config is not valid YAML: <scratch>/workspace/broken.yaml\n",
+        "stdout": ""
+      }
+    ],
+    "config.precedence": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 4096,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use the override"
+              }
+            ],
+            "model": "secondary",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "secondary",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "secondary",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      },
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Reopen the default"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-2>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-2>",
+          "status": "succeeded",
+          "turnId": "<turnId-2>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "exec.attachment": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [
+              [
+                "user",
+                "notes.txt"
+              ]
+            ],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Inspect my attachment"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Parity reply ✓\n"
+      }
+    ],
+    "exec.explicit-config": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [
+              [
+                "system",
+                "PROJECT_INSTRUCTIONS_MARKER"
+              ]
+            ],
+            "maxTokens": 4096,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Override model"
+              }
+            ],
+            "model": "secondary",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "project/answer.txt": "Parity reply ✓"
+        },
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "secondary",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "secondary",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "exec.json": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "catalog": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "mcp_invoke",
+              "read",
+              "skill",
+              "task",
+              "task_append",
+              "task_output",
+              "task_query",
+              "task_stop",
+              "todowrite",
+              "tool_search",
+              "web_fetch",
+              "web_search",
+              "write"
+            ],
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "JSON \"quote\"\nsecond line ☃"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "exec.json-string": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "JSON string prompt"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "exec.lightweight": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "No workspace please"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": [],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "exec.literal": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "--this-is-a-prompt"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Parity reply ✓\n"
+      }
+    ],
+    "exec.prompts": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [
+              [
+                "system",
+                "REPLACEMENT_MARKER"
+              ],
+              [
+                "system",
+                "APPENDED_MARKER"
+              ],
+              [
+                "system",
+                "PROJECT_INSTRUCTIONS_MARKER"
+              ]
+            ],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Honor the custom prompts"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "exec.standard": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [
+              [
+                "system",
+                "REPLACEMENT_MARKER"
+              ],
+              [
+                "system",
+                "APPENDED_MARKER"
+              ],
+              [
+                "system",
+                "PROJECT_INSTRUCTIONS_MARKER"
+              ]
+            ],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use workspace instructions"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": [
+              "bash",
+              "edit",
+              "glob",
+              "grep",
+              "mcp_invoke",
+              "read",
+              "skill",
+              "task",
+              "task_append",
+              "task_output",
+              "task_query",
+              "task_stop",
+              "todowrite",
+              "tool_search",
+              "web_fetch",
+              "web_search",
+              "write"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Parity reply ✓\n"
+      }
+    ],
+    "exec.stdin": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "First line\nSecond line — café\n"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Parity reply ✓\n"
+      }
+    ],
+    "exec.stream": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Stream the answer"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": [
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 1,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "exec.started"
+          },
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 2,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "session.started"
+          },
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 3,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "turn.started"
+          },
+          {
+            "item": {
+              "contentDelta": "Parity reply ✓",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 4,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.started"
+          },
+          {
+            "item": {
+              "content": "Parity reply ✓",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 5,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.completed"
+          },
+          {
+            "durationMs": "<duration>",
+            "model": {
+              "modelId": "fixture-model",
+              "protocol": "openai-completions",
+              "providerId": "custom_provider:fixture",
+              "providerKind": "custom",
+              "providerSource": "custom_provider",
+              "variant": ""
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 6,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "turn.completed",
+            "usage": {
+              "cacheReadTokens": 3,
+              "inputTokens": 8,
+              "outputTokens": 4,
+              "totalTokens": 15
+            },
+            "usageIncomplete": false,
+            "usageSource": "completed_responses",
+            "usageTotalIncludesCacheRead": true
+          },
+          {
+            "result": {
+              "durationMs": "<duration>",
+              "model": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "output": "Parity reply ✓",
+              "requestedModel": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "runId": "<runId-1>",
+              "schemaVersion": 1,
+              "sessionId": "<sessionId-1>",
+              "status": "succeeded",
+              "turnId": "<turnId-1>",
+              "type": "exec.result",
+              "usage": {
+                "cacheReadTokens": 3,
+                "inputTokens": 8,
+                "outputTokens": 4,
+                "totalTokens": 15
+              },
+              "usageIncomplete": false,
+              "usageSource": "completed_responses",
+              "usageTotalIncludesCacheRead": true
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 7,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "exec.completed"
+          }
+        ]
+      }
+    ],
+    "exec.text": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Count to three"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "answer.txt": "Parity reply ✓"
+        },
+        "stderr": "",
+        "stdout": "Parity reply ✓\n"
+      }
+    ],
+    "exec.unauthorized": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Reject the request"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 4,
+        "files": {},
+        "stderr": "mcode exec failed: The run failed: BYOK provider custom_provider:fixture upstream error: 401 Fixture rejection. Retry after the connection recovers.\n",
+        "stdout": {
+          "durationMs": "<duration>",
+          "error": {
+            "category": "runtime",
+            "message": "BYOK provider custom_provider:fixture upstream error: 401 Fixture rejection",
+            "retryable": true
+          },
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "failed",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usageIncomplete": true,
+          "usageSource": "unavailable"
+        }
+      }
+    ],
+    "help.exec": [
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "aliases": [
+            "-h",
+            "-o"
+          ],
+          "commands": [
+            "review"
+          ],
+          "options": [
+            "--advisor",
+            "--append-system-prompt",
+            "--append-system-prompt-file",
+            "--config",
+            "--continue",
+            "--cwd",
+            "--diagnostics-dir",
+            "--effort",
+            "--file",
+            "--help",
+            "--input",
+            "--input-format",
+            "--max-steps",
+            "--mode",
+            "--model",
+            "--no-ptc",
+            "--output-format",
+            "--output-last-message",
+            "--output-schema",
+            "--permission",
+            "--profile",
+            "--prompt-mode",
+            "--ptc",
+            "--session",
+            "--system-prompt",
+            "--system-prompt-file",
+            "--timeout"
+          ],
+          "usage": "Usage: mcode exec [options] [command] [prompt]"
+        }
+      }
+    ],
+    "help.provider": [
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "aliases": [
+            "-h"
+          ],
+          "commands": [
+            "add",
+            "list",
+            "remove",
+            "set-minimax-key",
+            "test",
+            "use"
+          ],
+          "options": [
+            "--help",
+            "--profile"
+          ],
+          "usage": "Usage: mcode provider [options] [command]"
+        }
+      }
+    ],
+    "help.review": [
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "aliases": [
+            "-h",
+            "-o"
+          ],
+          "commands": [],
+          "options": [
+            "--append-system-prompt",
+            "--append-system-prompt-file",
+            "--config",
+            "--cwd",
+            "--effort",
+            "--help",
+            "--max-steps",
+            "--model",
+            "--output-format",
+            "--output-last-message",
+            "--permission",
+            "--profile",
+            "--system-prompt",
+            "--system-prompt-file",
+            "--timeout"
+          ],
+          "usage": "Usage: mcode exec review [options]"
+        }
+      }
+    ],
+    "help.root": [
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "aliases": [
+            "-V",
+            "-c",
+            "-h",
+            "-m"
+          ],
+          "commands": [
+            "acp",
+            "app",
+            "app-server",
+            "exec",
+            "init",
+            "login",
+            "logout",
+            "mcp",
+            "plugin",
+            "ppt",
+            "provider",
+            "update"
+          ],
+          "options": [
+            "--advisor",
+            "--append-system-prompt",
+            "--append-system-prompt-file",
+            "--bunny",
+            "--computer-use",
+            "--continue",
+            "--help",
+            "--mode",
+            "--model",
+            "--no-ptc",
+            "--profile",
+            "--ptc",
+            "--session",
+            "--system-prompt",
+            "--system-prompt-file",
+            "--tui-mode",
+            "--version"
+          ],
+          "usage": "Usage: mcode [options] [command] [prompt]"
+        }
+      }
+    ],
+    "invalid.config-path": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --config is invalid: ENOENT: no such file or directory, realpath '<scratch>/workspace/missing.yaml'\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.empty-prompt-file": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --append-system-prompt-file requires a path.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.file": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: Cannot attach missing.txt: ENOENT: no such file or directory, realpath '<scratch>/workspace/missing.txt'\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.fractional-steps": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --max-steps must be a positive integer.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.input-conflict": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: The prompt argument and --input cannot be combined.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.input-format": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --input-format must be one of: text, json.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.input-source": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --input currently accepts only \"-\".\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.json-shape": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --input-format json accepts a JSON string or an object with string prompt.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.json-syntax": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --input-format json requires valid JSON.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.lightweight-resume": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --mode lightweight requires a new Session.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.mode": [
+      {
+        "calls": [],
+        "exit": 1,
+        "files": {},
+        "stderr": {
+          "diagnostic": "error: option '--mode <mode>' argument 'compact' is invalid. mode must be standard or lightweight",
+          "help": {
+            "aliases": [
+              "-h",
+              "-o"
+            ],
+            "commands": [
+              "review"
+            ],
+            "options": [
+              "--advisor",
+              "--append-system-prompt",
+              "--append-system-prompt-file",
+              "--config",
+              "--continue",
+              "--cwd",
+              "--diagnostics-dir",
+              "--effort",
+              "--file",
+              "--help",
+              "--input",
+              "--input-format",
+              "--max-steps",
+              "--mode",
+              "--model",
+              "--no-ptc",
+              "--output-format",
+              "--output-last-message",
+              "--output-schema",
+              "--permission",
+              "--profile",
+              "--prompt-mode",
+              "--ptc",
+              "--session",
+              "--system-prompt",
+              "--system-prompt-file",
+              "--timeout"
+            ],
+            "usage": "Usage: mcode exec [options] [command] [prompt]"
+          }
+        },
+        "stdout": ""
+      }
+    ],
+    "invalid.model": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --model must use provider/model or provider/model#variant.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.no-prompt": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: A prompt, --input -, or at least one --file is required.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.output-directory": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --output-last-message must reference a file.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.output-format": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --output-format must be one of: text, json, stream-json.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.permission": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --permission must be one of: ask, smart, full, off.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.permission-ask": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --permission ask requires an interactive host. Use the TUI or ACP, or choose smart, full, or off.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.schema-shape": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --output-schema requires a JSON object.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.session-conflict": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --session and --continue are mutually exclusive.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.steps": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --max-steps must be a positive safe integer.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.system-conflict": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --system-prompt and --system-prompt-file cannot be combined.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.timeout": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --timeout must be a positive duration such as 500ms, 30s, or 2m.\n",
+        "stdout": ""
+      }
+    ],
+    "invalid.unknown-option": [
+      {
+        "calls": [],
+        "exit": 1,
+        "files": {},
+        "stderr": {
+          "diagnostic": "error: unknown option '--not-an-option'",
+          "help": {
+            "aliases": [
+              "-h",
+              "-o"
+            ],
+            "commands": [
+              "review"
+            ],
+            "options": [
+              "--advisor",
+              "--append-system-prompt",
+              "--append-system-prompt-file",
+              "--config",
+              "--continue",
+              "--cwd",
+              "--diagnostics-dir",
+              "--effort",
+              "--file",
+              "--help",
+              "--input",
+              "--input-format",
+              "--max-steps",
+              "--mode",
+              "--model",
+              "--no-ptc",
+              "--output-format",
+              "--output-last-message",
+              "--output-schema",
+              "--permission",
+              "--profile",
+              "--prompt-mode",
+              "--ptc",
+              "--session",
+              "--system-prompt",
+              "--system-prompt-file",
+              "--timeout"
+            ],
+            "usage": "Usage: mcode exec [options] [command] [prompt]"
+          }
+        },
+        "stdout": ""
+      }
+    ],
+    "invalid.zero-timeout": [
+      {
+        "calls": [],
+        "exit": 2,
+        "files": {},
+        "stderr": "mcode exec failed: --timeout must resolve to a positive safe integer in milliseconds.\n",
+        "stdout": ""
+      }
+    ],
+    "provider.activate": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "ping"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "stream": false
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Provider added and selected: Fixture\n"
+      },
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "minimaxModelSource": "token_plan",
+          "providers": [
+            {
+              "active": true,
+              "enabled": true,
+              "hasApiKey": false,
+              "kind": "minimax-oauth",
+              "models": [],
+              "name": "MiniMax OAuth",
+              "providerId": "minimax_oauth",
+              "readOnly": true
+            },
+            {
+              "active": false,
+              "enabled": true,
+              "hasApiKey": false,
+              "kind": "minimax-api-key",
+              "models": [],
+              "name": "MiniMax API Key",
+              "providerId": "minimax_api",
+              "readOnly": false
+            },
+            {
+              "active": true,
+              "apiFormat": "openai-completions",
+              "baseUrl": "<provider>",
+              "configRevision": "<revision>",
+              "enabled": true,
+              "hasApiKey": true,
+              "kind": "custom",
+              "maskedApiKey": "fixt****-key",
+              "models": [
+                {
+                  "contextLimit": 131072,
+                  "displayName": "fixture-model",
+                  "maxOutputTokens": 2048,
+                  "modelId": "fixture-model",
+                  "selected": true,
+                  "status": {
+                    "lastTestedAt": "<timestamp>",
+                    "state": "available"
+                  }
+                },
+                {
+                  "contextLimit": 131072,
+                  "displayName": "secondary",
+                  "maxOutputTokens": 2048,
+                  "modelId": "secondary",
+                  "selected": false
+                }
+              ],
+              "name": "Fixture",
+              "providerId": "custom_provider:fixture",
+              "readOnly": false
+            }
+          ]
+        }
+      },
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "ping"
+              }
+            ],
+            "model": "secondary",
+            "route": "POST /v1/chat/completions",
+            "stream": false
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Provider available: custom_provider:fixture/secondary\n"
+      },
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use the saved default"
+              }
+            ],
+            "model": "fixture-model",
+            "reasoning_effort": "medium",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Parity reply ✓\n"
+      }
+    ],
+    "provider.rejected": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "ping"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "stream": false
+          }
+        ],
+        "exit": 1,
+        "files": {},
+        "stderr": "Provider connection test failed. Nothing was saved or selected: Authentication failed (HTTP 401). Check the URL, API key, and first model ID, then retry; omit --use to save without testing.\n",
+        "stdout": ""
+      },
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "minimaxModelSource": "token_plan",
+          "providers": [
+            {
+              "active": true,
+              "enabled": true,
+              "hasApiKey": false,
+              "kind": "minimax-oauth",
+              "models": [],
+              "name": "MiniMax OAuth",
+              "providerId": "minimax_oauth",
+              "readOnly": true
+            },
+            {
+              "active": false,
+              "enabled": true,
+              "hasApiKey": false,
+              "kind": "minimax-api-key",
+              "models": [],
+              "name": "MiniMax API Key",
+              "providerId": "minimax_api",
+              "readOnly": false
+            }
+          ]
+        }
+      }
+    ],
+    "provider.save": [
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "Provider added: Fixture\n"
+      },
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "minimaxModelSource": "token_plan",
+          "providers": [
+            {
+              "active": true,
+              "enabled": true,
+              "hasApiKey": false,
+              "kind": "minimax-oauth",
+              "models": [],
+              "name": "MiniMax OAuth",
+              "providerId": "minimax_oauth",
+              "readOnly": true
+            },
+            {
+              "active": false,
+              "enabled": true,
+              "hasApiKey": false,
+              "kind": "minimax-api-key",
+              "models": [],
+              "name": "MiniMax API Key",
+              "providerId": "minimax_api",
+              "readOnly": false
+            },
+            {
+              "active": false,
+              "apiFormat": "openai-completions",
+              "baseUrl": "<provider>",
+              "configRevision": "<revision>",
+              "enabled": true,
+              "hasApiKey": true,
+              "kind": "custom",
+              "maskedApiKey": "fixt****-key",
+              "models": [
+                {
+                  "contextLimit": 131072,
+                  "displayName": "fixture-model",
+                  "maxOutputTokens": 2048,
+                  "modelId": "fixture-model",
+                  "selected": false
+                },
+                {
+                  "contextLimit": 131072,
+                  "displayName": "secondary",
+                  "maxOutputTokens": 2048,
+                  "modelId": "secondary",
+                  "selected": false
+                }
+              ],
+              "name": "Fixture",
+              "providerId": "custom_provider:fixture",
+              "readOnly": false
+            }
+          ]
+        }
+      }
+    ],
+    "review.finding": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Please review my uncommitted changes."
+              }
+            ],
+            "model": "fixture-model",
+            "review": [
+              {
+                "manifest": {
+                  "changedFiles": [
+                    {
+                      "path": "demo.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "modified",
+                          "side": "old",
+                          "startLine": 1
+                        },
+                        {
+                          "endLine": 1,
+                          "kind": "modified",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "modified"
+                    },
+                    {
+                      "path": "staged.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "added",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "added"
+                    },
+                    {
+                      "path": "untracked.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "added",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "added"
+                    }
+                  ],
+                  "responseLanguage": "en",
+                  "reviewRunId": "<reviewRunId>",
+                  "revisionStatus": "available"
+                },
+                "role": "user"
+              }
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "review.md": "One issue.\n\n[P2] Review marker\ndemo.txt:1 (new)\nDescribe the change."
+        },
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": {
+            "findings": [
+              {
+                "content": "Describe the change.",
+                "endLine": 1,
+                "id": "<finding-1>",
+                "path": "demo.txt",
+                "priority": "P2",
+                "side": "new",
+                "startLine": 1,
+                "targetType": "line-range",
+                "title": "Review marker"
+              }
+            ],
+            "mode": "inline",
+            "schemaVersion": 1,
+            "scope": "local_changes",
+            "summary": "One issue.",
+            "type": "review.result",
+            "verdict": "needs_changes"
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "review.pass": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Please review my uncommitted changes."
+              }
+            ],
+            "model": "fixture-model",
+            "review": [
+              {
+                "manifest": {
+                  "changedFiles": [
+                    {
+                      "path": "demo.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "modified",
+                          "side": "old",
+                          "startLine": 1
+                        },
+                        {
+                          "endLine": 1,
+                          "kind": "modified",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "modified"
+                    },
+                    {
+                      "path": "staged.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "added",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "added"
+                    },
+                    {
+                      "path": "untracked.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "added",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "added"
+                    }
+                  ],
+                  "responseLanguage": "en",
+                  "reviewRunId": "<reviewRunId>",
+                  "revisionStatus": "available"
+                },
+                "role": "user"
+              }
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "review.md": "Reviewed the changes."
+        },
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": {
+            "findings": [],
+            "schemaVersion": 1,
+            "scope": "local_changes",
+            "summary": "Reviewed the changes.",
+            "type": "review.result",
+            "verdict": "pass"
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "review.ranges": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Please review my uncommitted changes."
+              }
+            ],
+            "model": "fixture-model",
+            "review": [
+              {
+                "manifest": {
+                  "changedFiles": [
+                    {
+                      "path": "demo.txt",
+                      "ranges": [
+                        {
+                          "endLine": 2,
+                          "kind": "modified",
+                          "side": "old",
+                          "startLine": 2
+                        },
+                        {
+                          "endLine": 3,
+                          "kind": "modified",
+                          "side": "new",
+                          "startLine": 2
+                        },
+                        {
+                          "endLine": 4,
+                          "kind": "deleted",
+                          "side": "old",
+                          "startLine": 4
+                        }
+                      ],
+                      "status": "modified"
+                    },
+                    {
+                      "path": "removed.txt",
+                      "ranges": [
+                        {
+                          "endLine": 2,
+                          "kind": "deleted",
+                          "side": "old",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "deleted"
+                    },
+                    {
+                      "path": "staged.txt",
+                      "ranges": [
+                        {
+                          "endLine": 1,
+                          "kind": "added",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "added"
+                    },
+                    {
+                      "path": "untracked.txt",
+                      "ranges": [
+                        {
+                          "endLine": 3,
+                          "kind": "added",
+                          "side": "new",
+                          "startLine": 1
+                        }
+                      ],
+                      "status": "added"
+                    }
+                  ],
+                  "responseLanguage": "en",
+                  "reviewRunId": "<reviewRunId>",
+                  "revisionStatus": "available"
+                },
+                "role": "user"
+              }
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": {
+            "findings": [],
+            "schemaVersion": 1,
+            "scope": "local_changes",
+            "summary": "Reviewed the changes.",
+            "type": "review.result",
+            "verdict": "pass"
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "schema.file": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Return an object"
+              }
+            ],
+            "model": "fixture-model",
+            "response_format": {
+              "json_schema": {
+                "name": "mcode_output",
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "structuredOutputMode": "native_strict",
+            "variant": ""
+          },
+          "output": {
+            "ok": false
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "schema.inline": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Return an object"
+              }
+            ],
+            "model": "fixture-model",
+            "response_format": {
+              "json_schema": {
+                "name": "mcode_output",
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "result.json": "{\"ok\":true}"
+        },
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "structuredOutputMode": "native_strict",
+            "variant": ""
+          },
+          "output": {
+            "ok": true
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "schema.malformed": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Return an object"
+              }
+            ],
+            "model": "fixture-model",
+            "response_format": {
+              "json_schema": {
+                "name": "mcode_output",
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 4,
+        "files": {},
+        "stderr": "mcode exec failed: The run failed: Structured output was not valid JSON.. Retry after the connection recovers.\n",
+        "stdout": {
+          "durationMs": "<duration>",
+          "error": {
+            "category": "runtime",
+            "code": "STRUCTURED_OUTPUT_INVALID",
+            "message": "Structured output was not valid JSON.",
+            "retryable": true
+          },
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "structuredOutputMode": "native_strict",
+            "variant": ""
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "failed",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "schema.mismatch": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Return an object"
+              }
+            ],
+            "model": "fixture-model",
+            "response_format": {
+              "json_schema": {
+                "name": "mcode_output",
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 4,
+        "files": {},
+        "stderr": "mcode exec failed: The run failed: Structured output did not match --output-schema: data/ok must be boolean. Retry after the connection recovers.\n",
+        "stdout": {
+          "durationMs": "<duration>",
+          "error": {
+            "category": "runtime",
+            "code": "STRUCTURED_OUTPUT_INVALID",
+            "message": "Structured output did not match --output-schema: data/ok must be boolean",
+            "retryable": true
+          },
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "structuredOutputMode": "native_strict",
+            "variant": ""
+          },
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "failed",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "session.no-latest": [
+      {
+        "calls": [],
+        "exit": 4,
+        "files": {},
+        "stderr": "mcode exec failed: The run failed: No active Session exists for workspace <scratch>/workspace.. Retry after the connection recovers.\n",
+        "stdout": ""
+      }
+    ],
+    "session.resume": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Remember FIRST_TURN_MARKER"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "FIRST_REPLY",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      },
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Remember FIRST_TURN_MARKER"
+              },
+              {
+                "role": "assistant",
+                "text": "FIRST_REPLY"
+              },
+              {
+                "role": "user",
+                "text": "Remember SECOND_TURN_MARKER"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": [
+          {
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 1,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "exec.started"
+          },
+          {
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 2,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "session.resumed"
+          },
+          {
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 3,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "turn.started"
+          },
+          {
+            "item": {
+              "contentDelta": "SECOND_REPLY",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 4,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "item.started"
+          },
+          {
+            "item": {
+              "content": "SECOND_REPLY",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 5,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "item.completed"
+          },
+          {
+            "durationMs": "<duration>",
+            "model": {
+              "modelId": "fixture-model",
+              "protocol": "openai-completions",
+              "providerId": "custom_provider:fixture",
+              "providerKind": "custom",
+              "providerSource": "custom_provider",
+              "variant": ""
+            },
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 6,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "turn.completed",
+            "usage": {
+              "cacheReadTokens": 3,
+              "inputTokens": 8,
+              "outputTokens": 4,
+              "totalTokens": 15
+            },
+            "usageIncomplete": false,
+            "usageSource": "completed_responses",
+            "usageTotalIncludesCacheRead": true
+          },
+          {
+            "result": {
+              "durationMs": "<duration>",
+              "model": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "output": "SECOND_REPLY",
+              "requestedModel": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "runId": "<runId-2>",
+              "schemaVersion": 1,
+              "sessionId": "<sessionId-1>",
+              "status": "succeeded",
+              "turnId": "<turnId-2>",
+              "type": "exec.result",
+              "usage": {
+                "cacheReadTokens": 3,
+                "inputTokens": 8,
+                "outputTokens": 4,
+                "totalTokens": 15
+              },
+              "usageIncomplete": false,
+              "usageSource": "completed_responses",
+              "usageTotalIncludesCacheRead": true
+            },
+            "runId": "<runId-2>",
+            "schemaVersion": 1,
+            "sequence": 7,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-2>",
+            "type": "exec.completed"
+          }
+        ]
+      },
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Remember FIRST_TURN_MARKER"
+              },
+              {
+                "role": "assistant",
+                "text": "FIRST_REPLY"
+              },
+              {
+                "role": "user",
+                "text": "Remember SECOND_TURN_MARKER"
+              },
+              {
+                "role": "assistant",
+                "text": "SECOND_REPLY"
+              },
+              {
+                "role": "user",
+                "text": "Repeat the markers"
+              }
+            ],
+            "model": "fixture-model",
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-3>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-3>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "session.unknown": [
+      {
+        "calls": [],
+        "exit": 4,
+        "files": {},
+        "stderr": "mcode exec failed: The run failed: Session not found: missing. Retry after the connection recovers.\n",
+        "stdout": ""
+      }
+    ],
+    "tool.bash": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use bash"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "command"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use bash"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "command": "printf 'PARITY_COMMAND_OK\\n'"
+                    },
+                    "id": "call_bash",
+                    "name": "bash",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "PARITY_COMMAND_OK\n",
+                "toolCallId": "call_bash"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "command"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 6,
+            "inputTokens": 16,
+            "outputTokens": 8,
+            "totalTokens": 30
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "tool.edit": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use edit"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "file_path",
+              "new_string",
+              "old_string"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use edit"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "file_path": "<scratch>/workspace/demo.txt",
+                      "new_string": "EDITED",
+                      "old_string": "LOCAL_READ_MARKER"
+                    },
+                    "id": "call_edit",
+                    "name": "edit",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "Successfully replaced 1 block(s) in <scratch>/workspace/demo.txt.",
+                "toolCallId": "call_edit"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "file_path",
+              "new_string",
+              "old_string"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "demo.txt": "EDITED\n"
+        },
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 6,
+            "inputTokens": 16,
+            "outputTokens": 8,
+            "totalTokens": 30
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "tool.glob": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use glob"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "pattern"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use glob"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "pattern": "*.txt"
+                    },
+                    "id": "call_glob",
+                    "name": "glob",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "demo.txt",
+                "toolCallId": "call_glob"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "pattern"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 6,
+            "inputTokens": 16,
+            "outputTokens": 8,
+            "totalTokens": 30
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "tool.grep": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use grep"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "pattern"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use grep"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "path": "<scratch>/workspace",
+                      "pattern": "LOCAL_READ_MARKER"
+                    },
+                    "id": "call_grep",
+                    "name": "grep",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "Found 1 files\ndemo.txt",
+                "toolCallId": "call_grep"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "pattern"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 6,
+            "inputTokens": 16,
+            "outputTokens": 8,
+            "totalTokens": 30
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "tool.lightweight": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "No tools"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": false,
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "This request needs tools, which are unavailable in lightweight mode. Start a new standard Session with `mcode --mode standard`; standard is also the default when `--mode` is omitted.",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 3,
+            "inputTokens": 8,
+            "outputTokens": 4,
+            "totalTokens": 15
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "tool.limit": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Read the file"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Read the file"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "path": "<scratch>/workspace/demo.txt"
+                    },
+                    "id": "call_read",
+                    "name": "read",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "     1→LOCAL_READ_MARKER\n",
+                "toolCallId": "call_read"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 7,
+        "files": {},
+        "stderr": "mcode exec limit_exceeded: The run reached its step limit. Increase --max-steps or narrow the task.\n",
+        "stdout": [
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 1,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "exec.started"
+          },
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 2,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "session.started"
+          },
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 3,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "turn.started"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "name": "read",
+                "status": 4
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 4,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.started"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "name": "read",
+                "status": 4
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 5,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "name": "read",
+                "status": 5
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 6,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "input": {
+                  "path": "<scratch>/workspace/demo.txt"
+                },
+                "name": "read",
+                "status": 1
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 7,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "input": {
+                  "path": "<scratch>/workspace/demo.txt"
+                },
+                "name": "read",
+                "output": {
+                  "content": [
+                    {
+                      "text": "     1→LOCAL_READ_MARKER\n",
+                      "type": "text"
+                    }
+                  ],
+                  "details": {
+                    "textFile": {
+                      "numLines": 1,
+                      "path": "<scratch>/workspace/demo.txt",
+                      "startLine": 1,
+                      "totalLines": 2,
+                      "truncatedByOutputLimit": false,
+                      "wholeFileAutoTruncated": false
+                    }
+                  }
+                },
+                "status": 2
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 8,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "input": {
+                  "path": "<scratch>/workspace/demo.txt"
+                },
+                "name": "read",
+                "output": {
+                  "content": [
+                    {
+                      "text": "     1→LOCAL_READ_MARKER\n",
+                      "type": "text"
+                    }
+                  ],
+                  "details": {
+                    "textFile": {
+                      "numLines": 1,
+                      "path": "<scratch>/workspace/demo.txt",
+                      "startLine": 1,
+                      "totalLines": 2,
+                      "truncatedByOutputLimit": false,
+                      "wholeFileAutoTruncated": false
+                    }
+                  }
+                },
+                "status": 2
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 9,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.completed"
+          },
+          {
+            "item": {
+              "contentDelta": "Parity reply ✓",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 10,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.started"
+          },
+          {
+            "durationMs": "<duration>",
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 11,
+            "sessionId": "<sessionId-1>",
+            "status": "limit_exceeded",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "turn.failed"
+          },
+          {
+            "result": {
+              "durationMs": "<duration>",
+              "model": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "requestedModel": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "runId": "<runId-1>",
+              "schemaVersion": 1,
+              "sessionId": "<sessionId-1>",
+              "status": "limit_exceeded",
+              "turnId": "<turnId-1>",
+              "type": "exec.result",
+              "usage": {
+                "cacheReadTokens": 6,
+                "inputTokens": 16,
+                "outputTokens": 8,
+                "totalTokens": 30
+              },
+              "usageIncomplete": true,
+              "usageSource": "completed_responses",
+              "usageTotalIncludesCacheRead": true
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 12,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "exec.completed"
+          }
+        ]
+      }
+    ],
+    "tool.read": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use read"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use read"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "path": "<scratch>/workspace/demo.txt"
+                    },
+                    "id": "call_read",
+                    "name": "read",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "     1→LOCAL_READ_MARKER\n",
+                "toolCallId": "call_read"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 6,
+            "inputTokens": 16,
+            "outputTokens": 8,
+            "totalTokens": 30
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "tool.stream": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Read the file"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Read the file"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "path": "<scratch>/workspace/demo.txt"
+                    },
+                    "id": "call_read",
+                    "name": "read",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "     1→LOCAL_READ_MARKER\n",
+                "toolCallId": "call_read"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": [
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 1,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "exec.started"
+          },
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 2,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "session.started"
+          },
+          {
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 3,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "turn.started"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "name": "read",
+                "status": 4
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 4,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.started"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "name": "read",
+                "status": 4
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 5,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "name": "read",
+                "status": 5
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 6,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "input": {
+                  "path": "<scratch>/workspace/demo.txt"
+                },
+                "name": "read",
+                "status": 1
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 7,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "input": {
+                  "path": "<scratch>/workspace/demo.txt"
+                },
+                "name": "read",
+                "output": {
+                  "content": [
+                    {
+                      "text": "     1→LOCAL_READ_MARKER\n",
+                      "type": "text"
+                    }
+                  ],
+                  "details": {
+                    "textFile": {
+                      "numLines": 1,
+                      "path": "<scratch>/workspace/demo.txt",
+                      "startLine": 1,
+                      "totalLines": 2,
+                      "truncatedByOutputLimit": false,
+                      "wholeFileAutoTruncated": false
+                    }
+                  }
+                },
+                "status": 2
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 8,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.updated"
+          },
+          {
+            "item": {
+              "id": "call_read",
+              "toolCall": {
+                "id": "call_read",
+                "input": {
+                  "path": "<scratch>/workspace/demo.txt"
+                },
+                "name": "read",
+                "output": {
+                  "content": [
+                    {
+                      "text": "     1→LOCAL_READ_MARKER\n",
+                      "type": "text"
+                    }
+                  ],
+                  "details": {
+                    "textFile": {
+                      "numLines": 1,
+                      "path": "<scratch>/workspace/demo.txt",
+                      "startLine": 1,
+                      "totalLines": 2,
+                      "truncatedByOutputLimit": false,
+                      "wholeFileAutoTruncated": false
+                    }
+                  }
+                },
+                "status": 2
+              },
+              "type": "tool_call"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 9,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.completed"
+          },
+          {
+            "item": {
+              "contentDelta": "Parity reply ✓",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 10,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.started"
+          },
+          {
+            "item": {
+              "content": "Parity reply ✓",
+              "id": "<item-1>",
+              "type": "agent_message"
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 11,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "item.completed"
+          },
+          {
+            "durationMs": "<duration>",
+            "model": {
+              "modelId": "fixture-model",
+              "protocol": "openai-completions",
+              "providerId": "custom_provider:fixture",
+              "providerKind": "custom",
+              "providerSource": "custom_provider",
+              "variant": ""
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 12,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "turn.completed",
+            "usage": {
+              "cacheReadTokens": 6,
+              "inputTokens": 16,
+              "outputTokens": 8,
+              "totalTokens": 30
+            },
+            "usageIncomplete": false,
+            "usageSource": "completed_responses",
+            "usageTotalIncludesCacheRead": true
+          },
+          {
+            "result": {
+              "durationMs": "<duration>",
+              "model": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "output": "Parity reply ✓",
+              "requestedModel": {
+                "modelId": "fixture-model",
+                "protocol": "openai-completions",
+                "providerId": "custom_provider:fixture",
+                "providerKind": "custom",
+                "providerSource": "custom_provider",
+                "variant": ""
+              },
+              "runId": "<runId-1>",
+              "schemaVersion": 1,
+              "sessionId": "<sessionId-1>",
+              "status": "succeeded",
+              "turnId": "<turnId-1>",
+              "type": "exec.result",
+              "usage": {
+                "cacheReadTokens": 6,
+                "inputTokens": 16,
+                "outputTokens": 8,
+                "totalTokens": 30
+              },
+              "usageIncomplete": false,
+              "usageSource": "completed_responses",
+              "usageTotalIncludesCacheRead": true
+            },
+            "runId": "<runId-1>",
+            "schemaVersion": 1,
+            "sequence": 13,
+            "sessionId": "<sessionId-1>",
+            "timestampMs": "<timestamp>",
+            "turnId": "<turnId-1>",
+            "type": "exec.completed"
+          }
+        ]
+      }
+    ],
+    "tool.write": [
+      {
+        "calls": [
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use write"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "content",
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          {
+            "auth": "fixture-bearer",
+            "context": [],
+            "maxTokens": 2048,
+            "messages": [
+              {
+                "role": "user",
+                "text": "Use write"
+              },
+              {
+                "role": "assistant",
+                "text": "",
+                "toolCalls": [
+                  {
+                    "arguments": {
+                      "content": "LOCAL_WRITE_MARKER\n",
+                      "path": "<scratch>/workspace/generated.txt"
+                    },
+                    "id": "call_write",
+                    "name": "write",
+                    "type": "function"
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "text": "Successfully wrote 19 bytes to <scratch>/workspace/generated.txt",
+                "toolCallId": "call_write"
+              }
+            ],
+            "model": "fixture-model",
+            "offered": true,
+            "required": [
+              "content",
+              "path"
+            ],
+            "route": "POST /v1/chat/completions",
+            "store": false,
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          }
+        ],
+        "exit": 0,
+        "files": {
+          "generated.txt": "LOCAL_WRITE_MARKER\n"
+        },
+        "stderr": "",
+        "stdout": {
+          "durationMs": "<duration>",
+          "model": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "output": "Parity reply ✓",
+          "requestedModel": {
+            "modelId": "fixture-model",
+            "protocol": "openai-completions",
+            "providerId": "custom_provider:fixture",
+            "providerKind": "custom",
+            "providerSource": "custom_provider",
+            "variant": ""
+          },
+          "runId": "<runId-1>",
+          "schemaVersion": 1,
+          "sessionId": "<sessionId-1>",
+          "status": "succeeded",
+          "turnId": "<turnId-1>",
+          "type": "exec.result",
+          "usage": {
+            "cacheReadTokens": 6,
+            "inputTokens": 16,
+            "outputTokens": 8,
+            "totalTokens": 30
+          },
+          "usageIncomplete": false,
+          "usageSource": "completed_responses",
+          "usageTotalIncludesCacheRead": true
+        }
+      }
+    ],
+    "version": [
+      {
+        "calls": [],
+        "exit": 0,
+        "files": {},
+        "stderr": "",
+        "stdout": "0.9.4\n"
+      }
+    ]
+  },
+  "metadata": {
+    "fixtureSha256": "eedf22eb0613bfd211072071037746d506d8c5421d64fdd4cb87ab9101038cf7",
+    "format": 2,
+    "reference": {
+      "bundleSha256": "e9d5977b58e776d3c26745bc3312360cea7ecb835e786608d3ba9c49ae20f419",
+      "npmIntegrity": "sha512-ASwKem3krSEiuPq9wKhhZObj88pC8tm8Hj/IRC4YwXruG3v9pdgh2ieeX4AxqX40W7R/BGfJFrmyA8jLSN6EDg==",
+      "package": "@minimax-ai/code@0.9.4",
+      "repository": "https://github.com/MiniMax-AI/minimax-code",
+      "sourceReference": "17405ed74dc78f592f16e0e486ec6330f31879fc"
+    }
+  }
+}

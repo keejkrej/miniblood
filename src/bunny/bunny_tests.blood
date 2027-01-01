@@ -1,0 +1,197 @@
+namespace mcode.bunny
+
+priv fn test_opts(root: str) -> std.json.Value {
+    mcode.j.fields([
+        ("cwd", .Str("/workspace")), ("dataDir", .Str(root.clone())), ("session", .Str("test-conversation")),
+        ("bunny", .Bool(true)),
+    ])
+}
+
+priv fn invoke(opts: std.json.Value, tool_name: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let output = execute(tool_name, args, opts)
+    mcode.j.parse(mcode.j.text(output, "content"))
+}
+
+priv fn space_op(opts: std.json.Value, operation: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    mcode.j.get(invoke(opts, "bunny_task_space_$operation", args), "response")
+}
+
+priv fn create(opts: std.json.Value, name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let value = space_op(opts, "create", mcode.j.fields([("name", .Str(name.clone()))]))
+    mcode.j.text(mcode.j.get(value, "space"), "id")
+}
+
+priv fn id_args(id: str) -> std.json.Value {
+    mcode.j.fields([("space_id", .Str(id.clone()))])
+}
+
+priv fn working(opts: std.json.Value, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    invoke(opts, "working_state", args)
+}
+
+priv fn entries(opts: std.json.Value, filter: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    working(opts, mcode.j.put(filter, "action", .Str("list")))
+}
+
+priv fn error_code(value: std.json.Value) -> str { mcode.j.text(mcode.j.get(value, "error"), "code") }
+
+test "strict schemas, coordinator gate and empty reads have no filesystem side effects" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let ordinary = mcode.j.put(opts, "bunny", .Bool(false))
+        assert context(ordinary).is_empty()
+        assert !mcode.j.flag(command(mut ordinary, "/space"), "handled")
+        let create_args = mcode.j.parse(r#"{"name":"never"}"#)
+        assert mcode.j.flag(execute("bunny_task_space_create", create_args, ordinary), "isError")
+        assert mcode.j.flag(execute("bunny_task_space_create", create_args, mcode.j.put(opts, "session", .Str(""))), "isError")
+        assert mcode.j.flag(execute("bunny_task_fake", create_args, opts), "isError")
+        assert schemas().len() == 9
+        for schema in schemas() {
+            assert mcode.j.text(schema, "type") == "function"
+            let defn = mcode.j.get(schema, "function")
+            assert policy(mcode.j.text(defn, "name"), mcode.j.obj()) != "unknown"
+            assert mcode.j.get(mcode.j.get(defn, "parameters"), "additionalProperties") == .Bool(false)
+        }
+        for raw in [
+            "[]", "{}", r#"{"name":0}"#, r#"{"name":" "}"#, r#"{"name":"ok","projects":[null]}"#,
+            r#"{"name":"ok","projects":[""]}"#, r#"{"name":"ok","goal":null}"#, r#"{"name":"A","extra":false}"#,
+        ] {
+            assert mcode.j.flag(execute("bunny_task_space_create", mcode.j.parse(raw), opts), "isError")
+        }
+        assert mcode.j.get(space_op(opts, "list", mcode.j.obj()), "spaces").len() == 0
+        assert mcode.j.num(entries(opts, mcode.j.obj()), "revision") == 0
+        assert mcode.j.text(command(mut opts, "/space missing"), "message").contains("not found")
+        assert !mcode.j.flag(command(mut opts, "/spaces"), "handled")
+        assert !mcode.j.flag(command(mut opts, "/library"), "handled")
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+test "space selection prefers exact ID, never fuzzy matches, survives reset, and excludes archived spaces" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let id = create(opts, "发布 Testing")
+        assert !id.is_empty()
+        let other = create(opts, id)
+        assert !other.is_empty() && other != id
+        assert create(opts, "发布 Testing").is_empty()
+        assert mcode.j.flag(command(mut opts, "/space $id"), "handled")
+        assert mcode.j.text(opts, "spaceId") == id
+        assert mcode.j.text(command(mut opts, "/space 发布"), "message").contains("not found")
+        assert mcode.j.text(opts, "spaceId") == id
+        let reset = command(mut opts, "/new-bunny   follow up")
+        assert mcode.j.flag(reset, "reset")
+        assert mcode.j.text(reset, "prompt") == "follow up"
+        assert mcode.j.text(opts, "spaceId") == id
+        assert context(opts).contains("发布 Testing")
+        assert mcode.j.text(command(mut opts, "/space CLEAR"), "message").contains("cleared")
+        assert mcode.j.text(opts, "spaceId").is_empty()
+        assert mcode.j.flag(command(mut opts, "/space 发布 Testing"), "handled")
+        assert mcode.j.text(opts, "spaceId") == id
+        let archived = space_op(opts, "delete", id_args(id))
+        assert mcode.j.text(archived, "deletedSpaceId") == id
+        assert space_op(opts, "get", id_args(id)).is_null()
+        assert !context(opts).contains("发布 Testing")
+        assert !mcode.j.text(command(mut opts, "/space"), "message").contains("发布 Testing")
+        assert mcode.j.text(opts, "spaceId").is_empty()
+        assert !create(opts, "发布 Testing").is_empty()
+        let found = mcode.j.get(space_op(opts, "list", mcode.j.obj()), "spaces")
+        assert found.len() == 2
+    }
+}
+
+test "space edits preserve omitted metadata, bind text literally and paginate per space" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let args = mcode.j.parse(r#"{"name":"O'Brien","goal":"a'); DROP TABLE entries; --","projects":["../metadata"]}"#)
+        let first = mcode.j.get(space_op(opts, "create", args), "space")
+        let id = mcode.j.text(first, "id")
+        assert !id.is_empty()
+        let changed = space_op(opts, "update", mcode.j.put(id_args(id), "name", .Str("Other name")))
+        assert mcode.j.text(mcode.j.get(changed, "space"), "goal") == mcode.j.text(args, "goal")
+        assert mcode.j.get(mcode.j.get(changed, "space"), "projects") == mcode.j.get(args, "projects")
+        assert space_op(opts, "update", mcode.j.put(id_args(id), "instructions", .Str("old"))).is_null()
+        let page1 = space_op(opts, "ledger_read", mcode.j.put(id_args(id), "limit", mcode.j.n(1)))
+        assert mcode.j.flag(page1, "hasMore")
+        assert mcode.j.text(mcode.j.list(mcode.j.get(page1, "entries"))[0], "action") == "space.updated"
+        let next = mcode.j.put(id_args(id), "cursor", mcode.j.get(page1, "nextCursor"))
+        let page2 = space_op(opts, "ledger_read", next)
+        assert !mcode.j.flag(page2, "hasMore")
+        assert mcode.j.text(mcode.j.list(mcode.j.get(page2, "entries"))[0], "action") == "space.created"
+        let second = create(opts, "Next")
+        assert space_op(opts, "ledger_read", mcode.j.put(next, "space_id", .Str(second))).is_null()
+        assert space_op(opts, "ledger_read", mcode.j.put(next, "cursor", .Str("!"))).is_null()
+        assert space_op(opts, "ledger_read", mcode.j.put(next, "limit", mcode.j.n(101))).is_null()
+        assert mcode.j.get(space_op(opts, "get", id_args(id)), "recentLedger").len() == 2
+    }
+}
+
+test "context write checks revisions, supports no-op and section updates, and measures UTF-16" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let id = create(opts, "Release")
+        let read = space_op(opts, "context_read", id_args(id))
+        let base = mcode.j.put(id_args(id), "revision", mcode.j.get(read, "revision"))
+        let first = mcode.j.put(base, "summary", .Str("hello"))
+        let saved = space_op(opts, "context_write", first)
+        assert mcode.j.flag(saved, "changed")
+        assert mcode.j.text(saved, "revision") == "2cf24dba5fb0"
+        let stale = invoke(opts, "bunny_task_space_context_write", mcode.j.put(first, "summary", .Str("stale")))
+        assert error_code(stale) == "SPACE_CONTEXT_CONFLICT"
+        assert mcode.j.text(mcode.j.get(mcode.j.get(stale, "error"), "details"), "current_summary") == "hello"
+        let fresh = mcode.j.put(base, "revision", mcode.j.get(saved, "revision"))
+        let same = space_op(opts, "context_write", mcode.j.put(fresh, "summary", .Str("hello")))
+        assert same.is_object() && !mcode.j.flag(same, "changed")
+        let section = mcode.j.arr([mcode.j.fields([("heading", .Str("## Decisions")), ("content", .Str("Ship"))])])
+        let update = mcode.j.put(fresh, "sections", section)
+        let result = execute("bunny_task_space_context_write", mcode.j.put(update, "end_turn", .Bool(true)), opts)
+        assert !mcode.j.flag(result, "isError") && mcode.j.flag(result, "endTurn")
+        assert mcode.j.text(space_op(opts, "context_read", id_args(id)), "summary") == "hello\n\n## Decisions\n\nShip"
+        let next = mcode.j.put(base, "revision", mcode.j.get(space_op(opts, "context_read", id_args(id)), "revision"))
+        assert space_op(opts, "context_write", mcode.j.put(next, "summary", .Str("</summary>"))).is_null()
+        assert space_op(opts, "context_write", mcode.j.put(next, "summary", .Str(std.text.repeat("🐇", 16001)))).is_null()
+        assert space_op(opts, "context_write", mcode.j.put(next, "summary", .Str(std.text.repeat("🐇", 16000)))).is_object()
+        assert units(mcode.j.text(mcode.j.get(space_op(opts, "get", id_args(id)), "context"), "summary")) == 32000
+    }
+}
+
+test "section matching skips code, replaces nested subsections, collapses aliases and orders panel headings" {
+    let initial = "Intro\n\n~~~md\n## Decisions\n~~~\n    ## Decisions\n\n## Decisions\n\nOld\n### Sub\nText\n## Other\nKeep\n## 已定事项\nOld"
+    let changed = edit_section(initial, "## Decisions", "New")
+    assert changed == "Intro\n\n~~~md\n## Decisions\n~~~\n    ## Decisions\n\n## Decisions\n\nNew\n\n## Other\nKeep"
+    let final_text = edit_section(changed, "## Decisions", "")
+    assert final_text.ends_with("## Other\nKeep")
+    assert !final_text.contains("New")
+    let next = edit_section("## Progress\nNotes", "## 推进建议", "Go")
+    let panel = edit_section(next, "## Latest Progress", "Done")
+    assert panel == "## Latest Progress\n\nDone\n\n## 推进建议\n\nGo\n\n## Progress\nNotes"
+}
+
+test "a section stops at headings separated by ideographic or other Unicode whitespace" {
+    let source = "## A\nOld\n##\u{3000}B\nKeep\n## C\nMore"
+    assert edit_section(source, "## A", "New") == "## A\n\nNew\n\n##\u{3000}B\nKeep\n## C\nMore"
+    assert edit_section(source, "##\u{3000}B", "") == "## A\nOld\n\n## C\nMore"
+    assert edit_section("## A\nOld\n##\u{a0}Next\nKeep", "## A", "") == "##\u{a0}Next\nKeep"
+    assert level("##\u{feff}Title") == 2 && level("##\u{85}Title") == 7
+    assert level("##\u{3000}\t") == 7
+}
+
+test "spaces followed by a tab mark code and cannot open or close section boundaries or fences" {
+    let source = "## A\nOld\n  \t## Example\nStill A\n## B\nKeep"
+    assert edit_section(source, "## A", "New") == "## A\n\nNew\n\n## B\nKeep"
+    let mixed = "Intro\n \t## A\nExample\n## A\nOld\n   ## B\nKeep"
+    assert edit_section(mixed, "## A", "New") == "Intro\n \t## A\nExample\n\n## A\n\nNew\n\n   ## B\nKeep"
+    assert edit_section("## A\n   \t~~~\n## B\nKeep", "## A", "") == "## B\nKeep"
+}

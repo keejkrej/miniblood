@@ -1,0 +1,104 @@
+namespace mcode.skills
+
+priv const DIRECTORY_LIMIT: u64 = 1024
+
+// Open each component relative to the preceding handle. No component of a
+// path supplied by discovery can redirect the traversal through a symlink.
+priv fn directory(path: str, profile: str = "") -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.path.is_abs(path) || path != std.path.normalize(path) ||
+        (!profile.is_empty() && (profile == "/" || (path != profile && !path.starts_with("$profile/")))) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let parts = path.split("/")
+    let check_from = if profile.is_empty() { parts.len() } else { profile.split("/").len() - 1 }
+    let first = std.os.DirFd.open_dir_nofollow("/")?
+    loop (dir = move first, i: u64 = 0) {
+        if i >= parts.len() { break move dir }
+        if parts[i].is_empty() { continue(move dir, i + 1) }
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            e => {
+                dir.close_quiet()
+                fail e
+            },
+        }
+        dir.close_quiet()
+        if i >= check_from {
+            let .Ok(info) = try next.borrow().fstat() else {
+                next.close_quiet()
+                fail std.os.Errno { code: std.os.EACCES }
+            }
+            if !owned(info) {
+                next.close_quiet()
+                fail std.os.Errno { code: std.os.EACCES }
+            }
+        }
+        continue(move next, i + 1)
+    }
+}
+
+priv fn owned(info: std.sys.CStat) -> bool {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    std.sys.stat_uid(info) == uid && (std.sys.stat_mode(info) & 0o022) == 0
+}
+
+// Automatic profile discovery is a trust boundary. Explicit --plugin
+// directories remain selected by the user, with the same no-links policy.
+priv fn trusted_entry(data: str, path: str, is_directory: bool) -> bool
+    needs { std.sys.Fs, std.os.Libc } {
+    if !plain_path(path) || data.is_empty() || data == "/" || !path.starts_with("$data/") { return false }
+    if !std.sys.allows_native_watch() { return true }
+    let parent = if is_directory { path.clone() } else { std.path.parent(path) ?? "" }
+    let .Ok(dir) = try directory(parent, data) else { return false }
+    defer dir.close_quiet()
+    if is_directory { return true }
+    let name = std.path.file_name(path) ?? ""
+    let .Ok(raw) = try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) else { return false }
+    let info = std.sys.stat_meta(raw)
+    owned(raw) && info.kind is .File && info.nlink == 1
+}
+
+priv fn child(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\")
+}
+
+// Do not call SystemFs.list here. That API reads and sorts the entire
+// directory. Refuse an overfull root instead of picking an arbitrary prefix.
+priv fn native_children(path: str, mut remaining: u64) -> Option<Vec<str>>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = directory(path)?
+    defer dir.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let chunk = std.bytes.Bytes.new()
+    let folders: Vec<str> = []
+    let count: u64 = 0
+    loop {
+        let .Some(item) = cursor.next(dir, mut chunk, 16_384)? else { break }
+        if remaining == 0 { return .None }
+        remaining -= 1
+        count += 1
+        if count > DIRECTORY_LIMIT { return .None }
+        let name = chunk.to_str_range(item.name_off, item.name_off + item.name_len) ?? ""
+        if !child(name) { continue }
+        let .Ok(info) = try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) else { continue }
+        if std.sys.stat_meta(info).kind is .Dir { folders.push(name) }
+    }
+    folders.sort()
+    .Some(folders)
+}
+
+priv fn children(path: str, mut remaining: u64) -> Option<Vec<str>>
+    needs { std.sys.Fs, std.os.Libc } {
+    if remaining == 0 || !plain_dir(path) { return .None }
+    // Virtual filesystems never pass their paths or descriptors to the OS.
+    if std.sys.allows_native_watch() { return native_children(path, mut remaining) ?? .None }
+    let entries = std.sys.Fs.list(path) ?? []
+    let budget = std.num.min(DIRECTORY_LIMIT, remaining)
+    remaining -= std.num.min(remaining, std.num.min(entries.len(), DIRECTORY_LIMIT + 1))
+    if entries.len() > budget { return .None }
+    let folders: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .Dir && child(entry.name) { folders.push(entry.name.clone()) }
+    }
+    folders.sort()
+    .Some(folders)
+}

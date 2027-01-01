@@ -1,0 +1,65 @@
+namespace mcode.config
+
+test "config revisions use the upstream sorted scrypt representation" {
+    let v = mcode.j.parse(r#"{"z":{"b":3,"a":2},"a":["a",0]}"#)
+    assert revision(v) == "sha256:494fe8605d9445244427f05b4cfad15c2ca96ec9fe7efab0ac2e52d47475f996"
+    provide { std.sys.Env.Test } {
+        let config = document("""
+custom_provider:
+  demo:
+    api: openai-completions
+    options: {baseURL: "https://fixture.invalid/v1/chat/completions", apiKey: the-test-key}
+    models:
+      sample: {reasoning: true, modalities: {input: [text]}}
+""")
+        let digest = connection_revision(config, "custom_provider:demo/sample")
+        assert digest == "sha256:f8b6e5d9c798bd8f96d3c92c541d8a721aa2e5e5b7831411f8ca913c80824f2a"
+    }
+}
+
+test "model test status is scoped to the matching connection and saved privately" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let opts = mcode.j.fields([("dataDir", .Str("/settings"))])
+        std.sys.Fs.make_dir_all("/settings")?
+        let profile = "/settings/config.yaml"
+        let raw = """
+custom_provider:
+  demo:
+    api: openai-completions
+    options: {baseURL: "https://fixture.invalid/v1", apiKey: long-test-secret-key}
+    models:
+      sample: {reasoning: true}
+"""
+        std.sys.write_text(profile, raw)?
+        let root = load(opts)?.root
+        let view = snapshot(opts)
+        let reference = "custom_provider:demo/sample"
+        let status = mcode.j.fields([
+            ("state", .Str("available")), ("lastTestedAt", mcode.j.n(12345)),
+            ("lastErrorMessage", .Str("untrusted private detail")),
+        ])
+        remember_status(profile, root, reference, status)
+        let path = status_path(profile, true)
+        let cache = std.sys.Fs.read_text(path)?
+        assert !cache.contains("long-test-secret-key") && !cache.contains("private detail")
+        assert std.sys.Fs.read_text(profile)? == raw
+        let visible = std.json.encode(provider_listing(view, root, profile))
+        assert visible.contains("long****-key") && visible.contains("configRevision")
+        assert visible.contains("lastTestedAt") && visible.contains("available")
+        assert !visible.contains("private detail") && !visible.contains("long-test-secret-key")
+        assert !std.json.encode(view).contains("long****-key")
+        let changed = document(raw.replace("long-test-secret-key", "another-fake-value"))
+        let changed_view = provider_listing(catalog(changed, opts)?, changed, profile)
+        assert !std.json.encode(changed_view).contains("lastTestedAt")
+        remember_status(profile, root, "custom_provider:demo/", .Null)
+        assert !std.json.encode(provider_listing(view, root, profile)).contains("lastTestedAt")
+    }
+}
+
+test "provider key hints withhold short or unsafe credentials" {
+    for value in ["", "short", "123456789012345", "1234567890123456\n", "αβγδεζηθι"] {
+        assert masked_key(value) == "****"
+    }
+    assert masked_key("1234567890123456") == "1234****3456"
+    assert masked_key(r"${SAMPLE_NAME}") == r"${SAMPLE_NAME}"
+}

@@ -1,0 +1,154 @@
+namespace mcode.hooks
+
+priv struct Decision {
+    blocked: bool = false
+    reason: str = ""
+    context: str = ""
+    message: str = ""
+}
+
+priv fn guard_event(event: str) -> bool {
+    event == "PreToolUse" || event == "UserPromptSubmit"
+}
+
+priv fn clean(text: str, limit: u64) -> str {
+    let output = ""
+    for c in text.chars() {
+        if output.len() >= limit { break }
+        if c == 9 || c == 10 || (c >= 32 && (c < 127 || c > 159)
+            && !(c >= 8234 && c <= 8238) && !(c >= 8294 && c <= 8297)) {
+            std.text.push_char(mut output, c)
+        }
+    }
+    output[0..output.floor_char_boundary(std.num.min(limit, output.len()))].trim().clone()
+}
+
+priv fn include(mut target: str, part: str, limit: u64) {
+    if part.is_empty() || target.len() >= limit { return }
+    if !target.is_empty() { target.push("\n") }
+    let count = std.num.min(part.len(), limit - target.len())
+    target.push(part[0..part.floor_char_boundary(count)])
+}
+
+priv fn failed(event: str, reason: str) -> Decision {
+    if guard_event(event) {
+        return Decision { blocked: true, reason: "The $event hook $reason. The operation was blocked." }
+    }
+    Decision {}
+}
+
+priv fn deny(event: str, reason: str) -> Decision {
+    let text = clean(reason, 4096)
+    if text.is_empty() { text = "Blocked by the $event hook." }
+    if guard_event(event) { return Decision { blocked: true, reason: text } }
+    if event == "PostToolUse" || event == "Stop" { return Decision { context: text } }
+    Decision {}
+}
+
+// Check the complete decision before reading any reason or display text.
+// Otherwise a misspelled or mistyped veto could silently allow an operation.
+priv fn valid_controls(value: std.json.Value, event: str, nested: bool) -> bool {
+    let .Object { keys, values } = value else { return false }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !seen.insert(key.clone()) { return false }
+        let field = values.get(i)
+        let valid = match key {
+            "continue" | "suppressOutput" => !nested && field.is_bool()
+            "stopReason" | "systemMessage" => !nested && field.is_str()
+            "additionalContext" => field.is_str()
+            "hookSpecificOutput" => !nested && field.is_object()
+            "hookEventName" => nested && mcode.j.strval(field) == event
+            "decision" => !nested && (field == .Str("block") || (event == "PreToolUse" && field == .Str("approve")))
+            "reason" => !nested && !mcode.j.strval(field).trim().is_empty()
+            "permissionDecision" => event == "PreToolUse" && (field == .Str("allow") || field == .Str("deny"))
+            "permissionDecisionReason" => event == "PreToolUse" && value.get_view("permissionDecision").is_some()
+                && !mcode.j.strval(field).trim().is_empty()
+            "updatedInput" => event == "PreToolUse" && field.is_object()
+            _ => false
+        }
+        if !valid { return false }
+    }
+    true
+}
+
+// Only a denial can change authorization. Suggestions to grant access,
+// replace tool arguments, or substitute tool results are never applied.
+priv fn decision(event: str, result: CommandOutput) -> Decision {
+    if !result.failure.is_empty() { return failed(event, result.failure) }
+    if result.code == 2 { return deny(event, result.stderr) }
+    if result.code != 0 { return failed(event, "failed") }
+    let raw = result.stdout.trim()
+    if raw.is_empty() { return Decision {} }
+    if !raw.starts_with("{") && !raw.starts_with("[") {
+        if event == "SessionStart" || event == "UserPromptSubmit" {
+            return Decision { context: clean(raw, OUTPUT_LIMIT) }
+        }
+        return Decision {}
+    }
+    let doc = mcode.j.parse(raw)
+    if !doc.is_object() { return failed(event, "returned malformed JSON") }
+    let specific = doc.get("hookSpecificOutput") ?? mcode.j.obj()
+    if !valid_controls(doc, event, false) || !valid_controls(specific, event, true) {
+        return failed(event, "returned an invalid decision")
+    }
+    let top = mcode.j.text(doc, "permissionDecision")
+    let nested = mcode.j.text(specific, "permissionDecision")
+    let blocked = mcode.j.text(doc, "decision") == "block" ||
+        (doc.get_view("continue") is .Some(.Bool(false))) ||
+        (event == "PreToolUse" && (top == "deny" || nested == "deny"))
+    let answer = Decision {}
+    if blocked {
+        let reason = mcode.j.text(doc, "reason")
+        if reason.is_empty() { reason = mcode.j.text(specific, "permissionDecisionReason") }
+        if reason.is_empty() { reason = mcode.j.text(doc, "permissionDecisionReason") }
+        if reason.is_empty() { reason = mcode.j.text(doc, "stopReason") }
+        answer = deny(event, reason)
+    }
+    if !answer.blocked {
+        let extra = specific.get("additionalContext") ?? mcode.j.get(doc, "additionalContext")
+        include(mut answer.context, clean(mcode.j.strval(extra), OUTPUT_LIMIT), OUTPUT_LIMIT)
+    }
+    answer.message = clean(mcode.j.text(doc, "systemMessage"), 4096)
+    answer
+}
+
+priv fn as_json(answer: Decision) -> std.json.Value {
+    mcode.j.fields([
+        ("blocked", .Bool(answer.blocked)), ("reason", .Str(answer.reason.clone())),
+        ("additionalContext", .Str(answer.context.clone())), ("systemMessage", .Str(answer.message.clone()))
+    ])
+}
+
+/// Deliver one JSON line per matching handler, in profile order. Stop after
+/// the first veto. The caller decides where to display systemMessage.
+pub fn dispatch(hooks: std.json.Value, event: str, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let timer = std.time.Timer.start()
+    let root = mcode.j.text(hooks, "cwd")
+    let answer = Decision {}
+    let input = ""
+    let budget = std.num.min(EVENT_MS, mcode.j.get(payload, "remainingMs").as_u64() ?? EVENT_MS)
+    for handler in mcode.j.list(mcode.j.get(hooks, "handlers")) {
+        if !matches(handler, event, payload) { continue }
+        if input.is_empty() {
+            input = event_input(event, root, payload)
+            if input.len() > INPUT_LIMIT { return as_json(failed(event, "input exceeded the size limit")) }
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= budget || std.tasks.scope_cancelled() { return as_json(failed(event, "could not finish in time")) }
+        let ms = std.num.min(budget - elapsed, mcode.j.num(handler, "timeout") * 1000)
+        let result = run_command(handler, hooks, input, ms)
+        let next = decision(event, result)
+        include(mut answer.message, next.message, 4096)
+        if next.blocked {
+            answer.blocked = true
+            answer.reason = next.reason
+            answer.context = ""
+            break
+        }
+        include(mut answer.context, next.context, OUTPUT_LIMIT)
+    }
+    as_json(answer)
+}

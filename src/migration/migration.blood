@@ -1,0 +1,119 @@
+namespace mcode.migration
+
+priv const HELP: str = "Usage: mcode session import <path-to-messages.jsonl> [--json]\n\nCopy one trusted MiniMax Code v2 conversation into a new native session in the selected workspace and profile. No tools or model requests run during import."
+priv const WARNING: str = "The source workspace is unverified. Resuming the new session sends its history to the selected provider as usual."
+priv const FILE_LIMIT: u64 = 32 * 1024 * 1024
+priv const LINE_LIMIT: u64 = 8 * 1024 * 1024
+priv const ROW_LIMIT: u64 = 10_000
+
+priv struct Invalid { message: str }
+priv fn invalid(message: str) -> Invalid { Invalid { message: message.clone() } }
+
+// Walk the original components. Resolving the path first would allow a link
+// in any parent directory to redirect the read, including before a "..".
+priv fn parent(parts: Vec<str>) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let root = std.os.DirFd.open_dir_nofollow("/")?
+    loop (dir = move root, i: u64 = 0) {
+        if i + 1 >= parts.len() { break move dir }
+        if parts[i] == "" || parts[i] == "." { continue(move dir, i + 1) }
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            e => { dir.close_quiet(); fail e },
+        }
+        dir.close_quiet()
+        continue(move next, i + 1)
+    }
+}
+
+priv fn unchanged(before: std.sys.Stat, after: std.sys.Stat) -> bool {
+    after.kind is .File && before.dev == after.dev && before.inode == after.inode &&
+        before.inode_hi == after.inode_hi && before.len == after.len &&
+        before.modified.ns == after.modified.ns && before.changed.ns == after.changed.ns
+}
+
+priv fn source(path: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.os.Errno, std.sys.IoError } {
+    if !path.starts_with("/") || path.len() > 4096 || path.ends_with("/") || path.contains("\x00") {
+        fail invalid("Invalid history file path.")
+    }
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1]
+    let dir = parent(parts)?
+    defer dir.close_quiet()
+    let before = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if !(before.kind is .File) { fail invalid("Expected a regular history file without symlinks.") }
+    if before.len > FILE_LIMIT { fail invalid("History exceeds the 32 MiB import limit.") }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(name, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    if !unchanged(before, std.sys.Fs.stat_fd(fd)?) { fail invalid("History changed before import.") }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, before.len)?
+    if data.len() != before.len || !unchanged(before, std.sys.Fs.stat_fd(fd)?) ||
+        !unchanged(before, std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)) {
+        fail invalid("History changed during import.")
+    }
+    data
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mcode session import: $message")
+    1
+}
+
+priv fn publish(opts: std.json.Value, messages: Vec<std.json.Value>, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let cwd = mcode.j.text(opts, "cwd")
+    let session = mcode.sessions.fresh(cwd)
+    let id = mcode.j.text(session, "id")
+    if id.is_empty() { return report("Could not create a new session.") }
+    session = mcode.j.put(session, "messages", mcode.j.arr(messages))
+    let error = mcode.sessions.checkpoint(mut session, opts)
+    if !error.is_empty() {
+        if mcode.j.num(session, "revision") > 0 { return report("Session $id was published. $error") }
+        return report(error)
+    }
+    let count = messages.len()
+    let output = if json {
+        mcode.j.fields([
+            ("sessionId", .Str(id.clone())), ("cwd", .Str(cwd)), ("title", mcode.j.get(session, "title")),
+            ("messageCount", mcode.j.n(count)), ("warning", .Str(WARNING)),
+        ]).encode()
+    } else {
+        "Imported $count messages into new session $id.\n$WARNING\nResume in the selected workspace and profile with mcode --session $id"
+    }
+    std.sys.Stdio.write_out("$output\n") catch {
+        std.sys.IoError { .. } => return report("Session $id was saved but the receipt could not be written."),
+    }
+    0
+}
+
+/// Explicit one-way import. No provider, prompt, hook, or tool initialization.
+pub fn command(opts: std.json.Value, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if args.contains("--help") || args.contains("-h") || (args.get(0) ?? "") == "help" {
+        std.sys.Stdio.write_out("$HELP\n$WARNING\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let path = ""
+    let json = false
+    for i in 1..args.len() {
+        let word = args[i]
+        if word == "--json" && !json { json = true; continue }
+        if !path.is_empty() || word.is_empty() || word.starts_with("-") {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        path = word.clone()
+    }
+    if (args.get(0) ?? "") != "import" || path.is_empty() || mcode.j.text(opts, "mode") == "lightweight" {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    if !std.path.is_abs(path) { path = "${mcode.j.text(opts, "cwd")}/$path" }
+    let bytes = source(path) catch {
+        Invalid { message } => return report(message),
+        std.os.Errno { .. } => return report("Cannot open history. Check the path, permissions and symlinks."),
+        std.sys.IoError { .. } => return report("Cannot read a stable regular history file."),
+    }
+    let messages = history(bytes.view_of()) catch { Invalid { message } => return report(message) }
+    publish(opts, messages, json || mcode.j.text(opts, "outputFormat") == "json")
+}

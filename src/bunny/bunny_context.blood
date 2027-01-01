@@ -1,0 +1,214 @@
+namespace mcode.bunny
+
+priv const SUMMARY_LIMIT: u64 = 32000
+priv const NEW_SUMMARY: str = "## Latest Progress\n\n## Suggested Next Steps\n\n## Conventions\n\n## Decisions\n\n## Progress\n\n## Open Questions\n\n## Next Steps"
+
+priv fn revision(summary: str) -> str {
+    let full = digest(summary)
+    full[0..12].clone()
+}
+
+// These names refer to the same section across the two upstream locales.
+priv fn heading_key(heading: str) -> str {
+    match heading {
+        "## 最新进展" | "## Latest progress" => "## Latest Progress",
+        "## 推进建议" | "## Next suggestions" => "## Suggested Next Steps",
+        "## 约定" | "## Agreements" => "## Conventions",
+        "## 已定事项" => "## Decisions",
+        "## 进展" => "## Progress",
+        "## 待定问题" => "## Open Questions",
+        "## 下一步" => "## Next Steps",
+        _ => heading.clone(),
+    }
+}
+
+// ECMAScript whitespace includes the BOM and excludes U+0085. Blood's
+// str.trim() covers ASCII only. Use the same rule for headings and fences.
+priv fn section_space(c: std.text.Char) -> bool {
+    c == 65279 || (c != 133 && std.text.is_whitespace(c))
+}
+
+priv fn trim_section(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let ch = std.text.decode_char(text, start)
+        if !section_space(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let at = std.text.char_start_before(text, end)
+        if !section_space(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    text[start..end].clone()
+}
+
+// A heading has one to six hashes, whitespace and a non-whitespace title.
+priv fn level(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == '#' { i += 1 }
+    if i == 0 || i > 6 { return 7 }
+    let next = i
+    while next < line.len() {
+        let ch = std.text.decode_char(line, next)
+        if !section_space(ch.c) { return if next > i { i } else { 7 } }
+        next += ch.len
+    }
+    7
+}
+
+// Only zero to three literal spaces may precede a structural line. A tab
+// after any of those spaces still makes it indented code.
+priv fn structural_start(line: str) -> bool {
+    let i: u64 = 0
+    while i < 3 && i < line.len() && line.byte(i) == ' ' { i += 1 }
+    i < line.len() && !section_space(std.text.decode_char(line, i).c)
+}
+
+priv fn fence_marker(text: str) -> str {
+    if text.len() < 3 || (text.byte(0) != 96 && text.byte(0) != '~') { return "" }
+    let i: u64 = 1
+    while i < text.len() && text.byte(i) == text.byte(0) { i += 1 }
+    if i >= 3 { text[0..i].clone() } else { "" }
+}
+
+// Keep line offsets stable. Indented and fenced code cannot interrupt a
+// section, even when it contains a Markdown example or another info string.
+priv fn structural(lines: Vec<str>) -> Vec<str> {
+    let result: Vec<str> = []
+    let fence = ""
+    for line in lines {
+        let key = ""
+        if structural_start(line) {
+            let text = trim_section(line)
+            let mark = fence_marker(text)
+            if !fence.is_empty() {
+                if mark.starts_with(fence) && text == mark { fence = "" }
+            } else if !mark.is_empty() {
+                fence = mark.clone()
+            } else {
+                key = heading_key(text)
+            }
+        }
+        result.push(move key)
+    }
+    result
+}
+
+priv fn section_end(keys: Vec<str>, start: u64) -> u64 {
+    let boundary = level(keys[start])
+    let end = start + 1
+    while end < keys.len() {
+        let depth = level(keys[end])
+        if depth <= 6 && depth <= boundary { break }
+        end += 1
+    }
+    end
+}
+
+priv fn append_block(mut dst: Vec<str>, source: Vec<str>, start: u64, end: u64) {
+    let a = start
+    let b = end
+    while a < b && trim_section(source[a]).is_empty() { a += 1 }
+    while b > a && trim_section(source[b - 1]).is_empty() { b -= 1 }
+    if a == b { return }
+    if !dst.is_empty() { dst.push("") }
+    for k in a..b { dst.push(source[k].clone()) }
+}
+
+priv fn panel_slot(lines: Vec<str>, key: str) -> u64 {
+    let keys = structural(lines)
+    let first = keys.len()
+    for i in 0..keys.len() {
+        if key == "## Suggested Next Steps" && keys[i] == "## Latest Progress" {
+            return section_end(keys, i)
+        }
+        if first == keys.len() && level(keys[i]) == 2 { first = i }
+    }
+    first
+}
+
+priv fn edit_section(current: str, heading: str, content: str) -> str {
+    let lines = current.replace("\r\n", "\n").split("\n")
+    let keys = structural(lines)
+    let key = heading_key(heading)
+    let kept: Vec<str> = []
+    let at = std.u64.MAX
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if keys[i] != key { i += 1; continue }
+        append_block(mut kept, lines, start, i)
+        if at == std.u64.MAX { at = kept.len() }
+        i = section_end(keys, i)
+        start = i
+    }
+    append_block(mut kept, lines, start, lines.len())
+    if key == "## Latest Progress" || key == "## Suggested Next Steps" {
+        at = panel_slot(kept, key)
+    }
+    at = std.num.min(at, kept.len())
+    let out: Vec<str> = []
+    append_block(mut out, kept, 0, at)
+    if !content.is_empty() {
+        if !out.is_empty() { out.push("") }
+        out.push("$heading\n\n$content")
+    }
+    append_block(mut out, kept, at, kept.len())
+    trim_section(std.text.join(out, "\n"))
+}
+
+priv fn conflict(summary: str, args: std.json.Value) -> Problem {
+    let details = std.json.object()
+    details.push("provided_revision", mcode.j.get(args, "revision"))
+    details.push("current_revision", .Str(revision(summary)))
+    let truncated = false
+    if args.get_view("summary").is_some() {
+        details.push("current_summary", .Str(summary.clone()))
+    } else {
+        let lines = summary.replace("\r\n", "\n").split("\n")
+        let keys = structural(lines)
+        let sections: Vec<std.json.Value> = []
+        let used: u64 = 0
+        for item in mcode.j.list(mcode.j.get(args, "sections")) {
+            let heading = trim_section(mcode.j.text(item, "heading"))
+            let wanted = heading_key(heading)
+            let matching: Vec<str> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != wanted { i += 1; continue }
+                let end = section_end(keys, i)
+                append_block(mut matching, lines, i, end)
+                i = end
+            }
+            let content = std.text.join(matching, "\n")
+            used += units(content)
+            if used > SUMMARY_LIMIT { truncated = true; break }
+            sections.push(mcode.j.fields([("heading", .Str(heading.clone())), ("content", .Str(content))]))
+        }
+        details.push("current_sections", mcode.j.arr(sections))
+    }
+    details.push("current_content_truncated", .Bool(truncated))
+    details.push("next_step", .Str("Read current context, merge your changes and write with the current revision."))
+    Problem {
+        code: "SPACE_CONTEXT_CONFLICT", kind: "local_runtime", details: details.finish(),
+        message: "Stale space context revision. Nothing was written.",
+    }
+}
+
+priv fn replace_summary(current: str, args: std.json.Value) -> str fails { Problem } {
+    if mcode.j.text(args, "revision") != revision(current) { fail conflict(current, args) }
+    let summary = mcode.j.text(args, "summary")
+    if args.get_view("sections").is_some() {
+        summary = current.clone()
+        for item in mcode.j.list(mcode.j.get(args, "sections")) {
+            let heading = trim_section(mcode.j.text(item, "heading"))
+            if heading.is_empty() || heading.contains("\n") || heading.contains("\r") { fail invalid("A heading must be one nonempty line.") }
+            summary = edit_section(summary, heading, trim_section(mcode.j.text(item, "content")))
+        }
+    }
+    if units(summary) > SUMMARY_LIMIT { fail invalid("The resulting summary exceeds 32000 characters.") }
+    if summary.contains("</summary>") { fail invalid("Do not include the closing summary tag.") }
+    trim_section(summary)
+}

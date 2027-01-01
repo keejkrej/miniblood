@@ -1,0 +1,225 @@
+{
+  "metadata": {
+    "extraArtifacts": {
+      "emscripten-module.wasm": "0c031dd404df00f2d1ed9491a6590d014e88a50424996e5fd70feff1c931c045",
+      "mcode-tools.js": "b7abc1c58e3010369deec3b991993401889d6b9b31148df500114564e7221d2c",
+      "quickjs-worker.js": "aa55b7cc46c4b17daf2e7f8bce7b3fd9e4ff50b3a21a496ddb9b86ab30ae031c"
+    },
+    "probeSha256": "d2c05613966897ae6853ffaceb7c569c4845d6c4d6bebc168246ea62b348e537",
+    "reference": {
+      "bundleSha256": "e9d5977b58e776d3c26745bc3312360cea7ecb835e786608d3ba9c49ae20f419",
+      "npmIntegrity": "sha512-ASwKem3krSEiuPq9wKhhZObj88pC8tm8Hj/IRC4YwXruG3v9pdgh2ieeX4AxqX40W7R/BGfJFrmyA8jLSN6EDg==",
+      "package": "@minimax-ai/code@0.9.4",
+      "repository": "https://github.com/MiniMax-AI/minimax-code",
+      "sourceReference": "17405ed74dc78f592f16e0e486ec6330f31879fc"
+    }
+  },
+  "observations": {
+    "catalog.guest": [
+      "read",
+      "glob",
+      "grep",
+      "write",
+      "bash",
+      "run_code"
+    ],
+    "catalog.host": [
+      "run_code",
+      "skill",
+      "task",
+      "task_append",
+      "tool_search"
+    ],
+    "console": {
+      "prefix": "<ptc_console>\nhey {\"check\":1}\nhello fixture-✓\n</ptc_console>",
+      "value": {
+        "answer": "fixture-✓",
+        "check": true,
+        "numbers": [
+          1,
+          2
+        ]
+      }
+    },
+    "empty": "<ptc_console>\nlog 42\n</ptc_console>\nNo return value.",
+    "failed.read": {
+      "prefix": "PTC child read (<child-id>) finished with failed; do not assume its side effect completed.\nPTC child read (<child-id>) failed with PTC_TOOL_EXECUTION_FAILED; tool message: \"ENOENT: no such file or directory, access '<workspace>/missing.txt'\".",
+      "value": {
+        "data": {
+          "kind": "text"
+        },
+        "error": {
+          "code": "PTC_TOOL_EXECUTION_FAILED",
+          "message": "ENOENT: no such file or directory, access '<workspace>/missing.txt'",
+          "toolCallId": "<child-id>"
+        },
+        "isError": true,
+        "output": "ENOENT: no such file or directory, access '<workspace>/missing.txt'",
+        "status": "failed",
+        "truncation": {
+          "truncated": "unknown"
+        }
+      }
+    },
+    "globals": [
+      "undefined",
+      "undefined",
+      "undefined",
+      true,
+      true
+    ],
+    "missing.tool": "<ptc_error code=\"guest_error\">not a function\n    at <anonymous> (run_code.js:1)\n</ptc_error>",
+    "page": [
+      {
+        "data": {
+          "content": "first",
+          "kind": "text",
+          "lineCount": 1,
+          "startLine": 1,
+          "totalLines": 3
+        },
+        "isError": false,
+        "output": "     1→first\n\n[2 more lines in file. Use offset=2 to continue.]",
+        "status": "complete",
+        "truncation": {
+          "hasMore": true,
+          "nextOffset": 2,
+          "offsetUnit": "line",
+          "truncated": false
+        }
+      },
+      {
+        "data": {
+          "content": "needle Ω\n",
+          "kind": "text",
+          "lineCount": 1,
+          "startLine": 2,
+          "totalLines": 3
+        },
+        "isError": false,
+        "output": "     2→needle Ω\n",
+        "status": "complete",
+        "truncation": {
+          "truncated": false
+        }
+      }
+    ],
+    "read.grep": [
+      {
+        "data": {
+          "content": "first\nneedle Ω\n",
+          "kind": "text",
+          "lineCount": 2,
+          "startLine": 1,
+          "totalLines": 3
+        },
+        "isError": false,
+        "output": "     1→first\n     2→needle Ω\n",
+        "status": "complete",
+        "truncation": {
+          "truncated": false
+        }
+      },
+      {
+        "data": {
+          "matches": [
+            {
+              "line": 2,
+              "path": "demo.txt",
+              "text": "needle Ω"
+            }
+          ]
+        },
+        "isError": false,
+        "output": "demo.txt:2:needle Ω",
+        "status": "complete",
+        "truncation": {
+          "truncated": false
+        }
+      }
+    ],
+    "reset": "undefined",
+    "result": {
+      "durationMs": "<duration>",
+      "model": {
+        "modelId": "workflow-model",
+        "protocol": "openai-completions",
+        "providerId": "custom_provider:workflow",
+        "providerKind": "custom",
+        "providerSource": "custom_provider",
+        "variant": ""
+      },
+      "output": "checked",
+      "requestedModel": {
+        "modelId": "workflow-model",
+        "protocol": "openai-completions",
+        "providerId": "custom_provider:workflow",
+        "providerKind": "custom",
+        "providerSource": "custom_provider",
+        "variant": ""
+      },
+      "runId": "<runId-1>",
+      "schemaVersion": 1,
+      "sessionId": "<sessionId-1>",
+      "status": "succeeded",
+      "turnId": "<turnId-1>",
+      "type": "exec.result",
+      "usage": {
+        "inputTokens": 39,
+        "outputTokens": 26,
+        "totalTokens": 65
+      },
+      "usageIncomplete": false,
+      "usageSource": "completed_responses",
+      "usageTotalIncludesCacheRead": true
+    },
+    "schema": {
+      "properties": {
+        "code": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "description": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "inputs": {
+          "additionalProperties": true,
+          "properties": {},
+          "type": "object"
+        },
+        "timeout_ms": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "code",
+        "description"
+      ],
+      "type": "object"
+    },
+    "search": [
+      {
+        "paths": [
+          "demo.txt"
+        ]
+      },
+      {
+        "counts": [
+          {
+            "count": 1,
+            "path": "demo.txt"
+          }
+        ]
+      },
+      {
+        "files": [
+          "demo.txt"
+        ]
+      }
+    ],
+    "syntax": "<ptc_error code=\"guest_error\">SyntaxError: unexpected token in expression: ';'\n    at run_code.js:1\n\n> 1 | return 1 + ;</ptc_error>",
+    "thrown": "<ptc_error code=\"guest_error\">marker oops\n    at <anonymous> (run_code.js:1)\n</ptc_error>"
+  }
+}

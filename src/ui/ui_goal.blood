@@ -1,0 +1,175 @@
+namespace mcode.ui
+
+// Goal continuation is opt-in. The snapshot can describe an objective but
+// never authorizes a new request. Only /goal <text> and /goal resume do so.
+priv const GOAL_TURNS: u64 = 3
+priv const GOAL_INSTRUCTIONS: str = "The user has explicitly selected goal mode. Use only the requested scope and existing permissions. Give a concrete progress report. Finish with one separate line containing [GOAL_COMPLETE] when verified, [GOAL_BLOCKED] if anything needs a user decision, or [GOAL_CONTINUE] only if you made progress and have a specific remaining step you can take without further authorization."
+
+priv struct GoalTarget {
+    objective: str,
+    budget: Option<u64> = .None,
+}
+
+// Parse decimal K/M suffixes without rounding a floating-point value or
+// wrapping on a very large input. A zero budget removes the token threshold.
+priv fn goal_budget(raw: str) -> Option<u64> {
+    let value = std.text.ascii_lower_str(raw)
+    if value == "clear" || value == "off" || value == "none" || value == "null" || value == "0" {
+        return .Some(0)
+    }
+    let places: u64 = if value.ends_with("k") { 3 } else if value.ends_with("m") { 6 } else { 0 }
+    let end = if places > 0 { value.len() - 1 } else { value.len() }
+    let number = value[0..end].clone()
+    let digits = ""
+    let dot = number.find(".") ?? end
+    if dot < end {
+        let extra = end - dot - 1
+        if dot == 0 || extra == 0 || extra > places { return .None }
+        digits = "${number[0..dot]}${number[dot + 1..end]}"
+        places -= extra
+    } else { digits = number.clone() }
+    if digits.is_empty() || digits.len() > 20 { return .None }
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None } }
+    for _i in 0..places { digits.push("0") }
+    let count = std.num.parse_u64(digits) ?? 0
+    if count > 0 && count <= 9_007_199_254_740_991 { .Some(count) } else { .None }
+}
+
+priv fn goal_target(body: str) -> Option<GoalTarget> {
+    let target = GoalTarget { objective: body.clone() }
+    let at: u64 = 0
+    while at < body.len() {
+        if std.bytes.is_space(body.byte(at)) { at += 1; continue }
+        let start = at
+        while at < body.len() && !std.bytes.is_space(body.byte(at)) { at += 1 }
+        let word = body[start..at].clone()
+        if !std.text.ascii_lower_str(word).starts_with("budget=") { continue }
+        if target.budget.is_some() || start != 0 && at != body.len() { return .None }
+        let .Some(count) = goal_budget(word[7..word.len()]) else { return .None }
+        target.budget = .Some(count)
+        target.objective = if start == 0 { body[at..body.len()].trim() } else { body[0..start].trim() }
+    }
+    .Some(target)
+}
+
+priv fn goal_status(goal: std.json.Value) needs { std.sys.Stdio } {
+    let text = mcode.j.text(goal, "objective")
+    if text.is_empty() { info("No goal. Use /goal <objective> [budget=50K]."); return }
+    let status = mcode.j.text(goal, "status")
+    let used = mcode.j.num(goal, "usedTokens")
+    let limit = mcode.j.num(goal, "tokenBudget")
+    let meter = if limit == 0 { "$used tokens" } else { "$used / $limit tokens" }
+    info("Goal $status  ·  ${mcode.j.num(goal, "turns")} turn(s)  ·  $meter\n$text")
+}
+
+priv fn goal_full(goal: std.json.Value) -> bool {
+    let limit = mcode.j.num(goal, "tokenBudget")
+    limit > 0 && mcode.j.num(goal, "usedTokens") >= limit
+}
+
+priv fn goal_output(text: str) -> (str, str) {
+    let content = text.trim()
+    for marker in ["[GOAL_CONTINUE]", "[GOAL_COMPLETE]", "[GOAL_BLOCKED]"] {
+        if content.ends_with("\n$marker") {
+            return (content[0..content.len() - marker.len()].trim(), marker.clone())
+        }
+    }
+    (content, "")
+}
+
+priv fn goal_advance(mut shell: Shell, mut result: std.json.Value) -> bool needs { std.sys.Stdio } {
+    let goal = mcode.j.get(shell.session, "goal")
+    let used = mcode.j.num(goal, "usedTokens")
+    let spent = mcode.j.num(mcode.j.get(result, "usage"), "totalTokens")
+    goal = mcode.j.put(goal, "usedTokens", mcode.j.n(used.saturating_add(spent)))
+    goal = mcode.j.put(goal, "turns", mcode.j.n(mcode.j.num(goal, "turns").saturating_add(1)))
+    let (text, marker) = goal_output(mcode.j.text(result, "output"))
+    let ok = mcode.j.num(result, "exitCode") == 0
+    let status = if ok && marker == "[GOAL_COMPLETE]" { "complete" }
+        else if ok && marker == "[GOAL_BLOCKED]" { "blocked" } else { "paused" }
+    goal = mcode.j.put(goal, "status", .Str(status.clone()))
+    shell.session = mcode.j.put(shell.session, "goal", goal)
+    if !ok || marker.is_empty() { return false }
+    result = mcode.j.put(result, "output", .Str(text.clone()))
+    let history = mcode.j.list(mcode.j.get(shell.session, "messages"))
+    let repeated = false
+    if !history.is_empty() {
+        let last = history.len() - 1
+        if mcode.j.text(history[last], "role") == "assistant" {
+            let cleaned = mcode.j.put(history[last], "content", .Str(text.clone()))
+            history.set(last, cleaned) catch { std.NotFound { .. } => return false }
+            shell.session = mcode.j.put(shell.session, "messages", mcode.j.arr(history))
+        }
+        let at = last
+        while at > 0 {
+            at -= 1
+            if mcode.j.text(history[at], "role") == "assistant" {
+                repeated = mcode.j.text(history[at], "content").trim() == text
+                break
+            }
+        }
+    }
+    if marker != "[GOAL_CONTINUE]" || goal_full(goal) { return false }
+    if repeated || text.is_empty() { warn("Goal paused because progress repeated."); return false }
+    if mcode.j.num(goal, "tokenBudget") > 0 && (spent == 0 || mcode.j.flag(result, "usageIncomplete")) {
+        warn("Goal paused because complete token counts were unavailable.")
+        return false
+    }
+    true
+}
+
+priv fn goal_command(pool: mcode.jobs.Pool, mut shell: Shell, arg: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let goal = mcode.j.get(shell.session, "goal")
+    let old = mcode.j.text(goal, "objective")
+    if arg.is_empty() || arg == "status" { goal_status(goal); return }
+    if arg == "help" || arg == "?" {
+        info("/goal <objective> [budget=50K]   Start up to $GOAL_TURNS turns\n/goal pause, resume, edit, clear   Manage the objective\n/goal budget=50K or budget=clear   Set or remove the token threshold\nToken usage is checked between turns. Ctrl+C interrupts a running turn.")
+        return
+    }
+    if mcode.j.text(shell.opts, "mode") == "lightweight" {
+        warn("Goals require a standard session with history.")
+        return
+    }
+    if arg == "clear" || arg == "cancel" || arg == "delete" {
+        let next = mcode.j.put(shell.session, "goal", .Null)
+        if replace_history(mut shell, next) { info("Goal cleared.") }
+        return
+    }
+    if arg == "budget" { warn("Use /goal budget=50K or /goal budget=clear."); return }
+    let .Some(target) = goal_target(arg) else {
+        warn("Use one valid budget at the start or end, such as /goal <objective> budget=50K.")
+        return
+    }
+    let resume = target.objective == "resume"
+    let edit = target.objective == "edit"
+    let update = target.objective.is_empty() || target.objective == "pause"
+    if (edit || resume || update) && old.is_empty() { goal_status(goal); return }
+    if edit {
+        let budget = mcode.j.num(goal, "tokenBudget")
+        let tail = if budget > 0 { " budget=$budget" } else { "" }
+        shell.input.draft = "/goal $old$tail"
+        if !shell.raw { info(shell.input.draft) }
+        return
+    }
+    if !resume && !update {
+        goal = mcode.j.fields([("objective", .Str(target.objective.clone()))])
+    }
+    if target.budget is .Some(count) { goal = mcode.j.put(goal, "tokenBudget", mcode.j.n(count)) }
+    goal = mcode.j.put(goal, "status", .Str("paused"))
+    let next = mcode.j.put(shell.session, "goal", goal)
+    if !replace_history(mut shell, next) { return }
+    if !update && !goal_full(goal) {
+        let text = mcode.j.text(goal, "objective")
+        for i in 0..GOAL_TURNS {
+            let prompt = if i == 0 && !resume { "Work toward this goal:\n$text" }
+                else { "Continue the goal from the last recorded result. Preserve completed work.\n$text" }
+            if !step(pool, mut shell, prompt, false, true) { break }
+        }
+    }
+    let current = mcode.j.get(shell.session, "goal")
+    goal_status(current)
+    if goal_full(current) && mcode.j.text(current, "status") != "complete" {
+        info("Token threshold reached. Use /goal budget=<amount> before resuming.")
+    }
+}

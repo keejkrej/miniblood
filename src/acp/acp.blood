@@ -1,0 +1,312 @@
+namespace mcode.acp
+
+// The dispatcher owns all session state. The reader can answer an overloaded
+// request while the dispatcher is streaming, so serialize complete JSON lines.
+priv layer ProtocolStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    let gate: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex(())
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let result = std.sync.Shared.with_mutex(gate) { mut _ => try std.sys.Stdio.write_out(bytes) }
+        if result is .Err(err) { fail err }
+    }
+    ..
+}
+
+priv const MAX_QUEUED: u64 = 32
+
+priv struct Pending {
+    sequence: u64
+    session: str
+    cancelled: bool = false
+}
+
+priv struct Frame {
+    sequence: u64
+    value: std.json.Value = .Null
+    error: str = ""
+}
+
+priv struct Inbox {
+    requests: std.sync.Channel<Frame>
+    prompts: std.sync.Mutex<Vec<Pending>>
+    changed: std.sync.Channel<()>
+    permission: std.sync.Mutex<Permission>
+    answered: std.sync.Channel<()>
+}
+
+priv fn inbox_new() -> Inbox {
+    Inbox {
+        requests: std.sync.Channel.new(MAX_QUEUED),
+        prompts: std.sync.Mutex.new([]),
+        changed: std.sync.Channel.new(1),
+        permission: std.sync.Mutex.new(Permission {}),
+        answered: std.sync.Channel.new(1),
+    }
+}
+
+priv fn inbox_release(move inbox: Inbox) {
+    let Inbox { requests, prompts, changed, permission, answered } = move inbox
+    requests.release()
+    let _ = prompts.into_inner()
+    changed.release()
+    let _ = permission.into_inner()
+    answered.release()
+}
+
+priv fn Inbox.cancel(inbox: Inbox, session: str) {
+    if session.is_empty() { return }
+    inbox.prompts.with { mut pending =>
+        for prompt in mut pending {
+            if prompt.session == session { prompt.cancelled = true }
+        }
+    }
+    let _ = inbox.changed.try_send(())
+}
+
+// Once the dispatcher removes a ticket, a late cancellation cannot affect
+// this turn's result or another turn that reuses the same JSON-RPC id.
+priv fn finish_ticket(inbox: Inbox, sequence: u64) -> bool {
+    let cancelled = inbox.prompts.with { mut pending =>
+        for i in 0..pending.len() {
+            if pending[i].sequence == sequence {
+                let item = pending.swap_remove(i) ?? break false
+                break item.cancelled
+            }
+        } else { false }
+    }
+    let _ = inbox.changed.try_send(())
+    cancelled
+}
+
+priv fn ticket_status(inbox: Inbox, sequence: u64) -> Option<bool> {
+    inbox.prompts.with { mut pending =>
+        for item in pending {
+            if item.sequence == sequence { break Option.Some(item.cancelled) }
+        } else { .None }
+    }
+}
+
+priv fn watch_prompt(inbox: Inbox, sequence: u64, token: std.tasks.CancelToken)
+    needs { std.tasks.Tasks } {
+    loop {
+        let .Some(cancelled) = ticket_status(inbox, sequence) else { break }
+        if cancelled {
+            token.cancel()
+            break
+        }
+        inbox.changed.recv() ?? break
+    }
+}
+
+priv fn valid_id(id: std.json.Value) -> bool {
+    id.is_str() || id.is_number() || id.is_null()
+}
+
+priv fn decode_frame(sequence: u64, bytes: [u8], oversized: bool) -> Frame {
+    if oversized { return Frame { sequence, error: "ACP request exceeds the 4 MiB limit." } }
+    let value = std.json.Value.parse_bytes(bytes) ?? return Frame { sequence, error: "Parse error" }
+    Frame { sequence, value }
+}
+
+priv fn envelope_fault(frame: Frame) -> Option<Fault> {
+    if !frame.error.is_empty() { return .Some(Fault { code: -32700, message: frame.error.clone() }) }
+    if mcode.j.text(frame.value, "jsonrpc") != "2.0" || !valid_id(mcode.j.get(frame.value, "id")) ||
+        mcode.j.text(frame.value, "method").is_empty() {
+        return .Some(Fault { code: -32600, message: "Invalid Request" })
+    }
+    .None
+}
+
+priv fn reject_busy(frame: Frame) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if envelope_fault(frame) is .Some(fault) {
+        write(failure(.Null, fault))?
+        return
+    }
+    let id = mcode.j.get(frame.value, "id")
+    let result = failure(id, internal("Too many ACP requests are already queued."))
+    let data = mcode.j.parse(r#"{"code":"local_session_busy","retryable":true,"reason":"runtime-busy"}"#)
+    let error = mcode.j.put(mcode.j.get(result, "error"), "data", data)
+    write(mcode.j.put(result, "error", error))?
+}
+
+priv fn enqueue(inbox: Inbox, mut sequence: u64, bytes: [u8], oversized: bool) -> bool needs { std.sys.Stdio } {
+    if !oversized && std.bytes.trim_ascii(bytes).is_empty() { return true }
+    sequence += 1
+    let frame = decode_frame(sequence, bytes, oversized)
+    let request = frame.value
+    if request.get_view("id").is_some() && request.get_view("method").is_none() &&
+        (request.get_view("result").is_some() || request.get_view("error").is_some()) {
+        receive_permission(inbox, request)
+        return true
+    }
+    let closing = ""
+    if envelope_fault(frame).is_none() {
+        let method = mcode.j.text(request, "method")
+        let has_id = request.get_view("id").is_some()
+        if method == "session/cancel" && !has_id {
+            inbox.cancel(mcode.j.text(mcode.j.get(request, "params"), "sessionId"))
+        }
+        if !has_id { return true }
+        if method == "session/cancel" || method == "session/close" {
+            closing = mcode.j.text(mcode.j.get(request, "params"), "sessionId")
+        } else if method == "session/prompt" || is_aside(method) {
+            let session = mcode.j.text(mcode.j.get(request, "params"), "sessionId")
+            inbox.prompts.with { mut pending =>
+                pending.push(Pending { sequence, session: session.clone() })
+            }
+        }
+    }
+    // Never block the only reader behind a prompt that is awaiting a client
+    // decision or a cancellation. A full queue rejects only this request.
+    match inbox.requests.try_send(move frame) {
+        .Ok(_) => {
+            if !closing.is_empty() { inbox.cancel(closing) }
+            true
+        }
+        .Err(.Closed { .. }) => false
+        .Err(.Full { item }) => {
+            let _ = finish_ticket(inbox, item.sequence)
+            (try reject_busy(item)).is_ok()
+        }
+    }
+}
+
+priv const MAX_LINE: u64 = 4 * 1024 * 1024
+
+// Split bytes before attempting UTF-8 decoding. A multibyte character may
+// straddle two reads, and a single read may contain several full requests.
+priv fn read_input(inbox: Inbox) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    defer inbox.requests.close()
+    defer inbox.answered.close()
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let oversized = false
+    let sequence: u64 = 0
+    while !inbox.requests.is_closed() {
+        // A broken stdout must also release a reader blocked on an open stdin.
+        let fds = std.os.poll_batch(0, 1)
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 200) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return 1
+            }
+        }
+        if ready == 0 { continue }
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) ?? return 1
+        if n == 0 {
+            let _ = enqueue(inbox, mut sequence, line.view_of(), oversized)
+            break
+        }
+        let bytes = chunk.view_of()
+        let start: u64 = 0
+        while start < n {
+            let end = std.bytes.find_byte(bytes, start, n, '\n')
+            if end - start > MAX_LINE - line.len() { oversized = true }
+            if !oversized { line.push_bytes(bytes[start..end]) }
+            if end == n { break }
+            if !enqueue(inbox, mut sequence, line.view_of(), oversized) { return 0 }
+            line.clear()
+            oversized = false
+            start = end + 1
+        }
+    }
+    0
+}
+
+priv struct Fault {
+    code: i64
+    message: str
+}
+
+priv fn invalid(message: str) -> Fault {
+    Fault { code: -32602, message: message.clone() }
+}
+
+priv fn missing() -> Fault {
+    Fault { code: -32002, message: "Session not found in this workspace." }
+}
+
+priv fn internal(message: str) -> Fault {
+    Fault { code: -32603, message: message.clone() }
+}
+
+priv fn response(id: std.json.Value, value: std.json.Value) -> std.json.Value {
+    mcode.j.fields([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("result", value.clone())])
+}
+
+priv fn failure(id: std.json.Value, fault: Fault) -> std.json.Value {
+    let error = mcode.j.fields([
+        ("code", std.json.Value.from_i64(fault.code)), ("message", .Str(fault.message.clone())),
+    ])
+    mcode.j.fields([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("error", error)])
+}
+
+priv fn write(value: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = value.encode()
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn notify(session: str, update: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let params = mcode.j.fields([("sessionId", .Str(session.clone())), ("update", update.clone())])
+    write(mcode.j.fields([
+        ("jsonrpc", .Str("2.0")), ("method", .Str("session/update")), ("params", params),
+    ]))?
+}
+
+priv fn process(mut server: Server, inbox: Inbox, frame: Frame)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    if envelope_fault(frame) is .Some(fault) {
+        write(failure(.Null, fault))?
+        return
+    }
+    let request = frame.value
+    let id = mcode.j.get(request, "id")
+    let method = mcode.j.text(request, "method")
+    let params = request.get("params") ?? mcode.j.obj()
+    if !params.is_object() {
+        write(failure(id, invalid("Expected an object for params.")))?
+        return
+    }
+    let result = dispatch(mut server, inbox, frame.sequence, method, params) catch {
+        Fault { code, message } => {
+            write(failure(id, Fault { code, message }))?
+            return
+        }
+        _ => ?
+    }
+    write(response(id, result))?
+    if method == "session/new" || method == "session/fork" || method == "session/load" || method == "session/resume" {
+        let sid = if result.get_view("sessionId").is_some() { mcode.j.text(result, "sessionId") } else { mcode.j.text(params, "sessionId") }
+        if server.attached.get_view(sid) is .Some(active) {
+            advertise(sid, active.opts)?
+        }
+    }
+}
+
+pub fn run(opts: std.json.Value) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
+    let inbox = inbox_new()
+    let server = server_new(opts)
+    let code = provide { ProtocolStdio } {
+        scope {
+            let reader = fork { read_input(inbox) }
+            let result: u8 = 0
+            loop {
+                let frame = inbox.requests.recv() ?? break
+                let handled = try process(mut server, inbox, frame)
+                let _ = finish_ticket(inbox, frame.sequence)
+                if handled is .Err(err) {
+                    result = if err.kind is .BrokenPipe { 141 } else { 1 }
+                    break
+                }
+            }
+            inbox.requests.close()
+            let status = reader.join_ok()
+            if result == 0 { status } else { result }
+        }
+    }
+    inbox_release(move inbox)
+    code
+}

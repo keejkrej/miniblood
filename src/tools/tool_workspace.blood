@@ -1,0 +1,274 @@
+namespace mcode.tools
+
+// All model-supplied paths enter through relative_path. Open each directory
+// relative to its already-open parent, refusing symlinks even when a path is
+// replaced between validation and use. The shell is separately authorized.
+priv struct Problem {
+    message: str
+}
+
+priv const MAX_FILE_BYTES: u64 = 8_388_608
+
+pub fn sensitive(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    if n == ".env.example" { return false }
+    match n {
+        ".git" | ".svn" | ".hg" | ".bzr" | ".jj" | ".sl" | ".env" | ".ssh" | ".aws" |
+        ".kube" | ".npmrc" | ".netrc" | ".gnupg" | "id_rsa" | "id_dsa" | "id_ecdsa" |
+        "id_ed25519" | ".minimax" => true,
+        _ => n.starts_with(".env.") || n.starts_with(".minimax-") ||
+            n.ends_with(".key") || n.ends_with(".pem") || n.ends_with(".p12") || n.ends_with(".pfx"),
+    }
+}
+
+priv fn relative_path(root: str, input: str) -> str fails { Problem } {
+    if input.trim().is_empty() || input.len() > 4096 || input.contains("\0") {
+        fail Problem { message: "Expected a non-empty workspace path of at most 4096 bytes." }
+    }
+    let raw = if input.starts_with("/") {
+        if input == root { return "" }
+        let prefix = if root == "/" { "/" } else { "$root/" }
+        if !input.starts_with(prefix) { fail Problem { message: "Path is outside the workspace: $input" } }
+        input[prefix.len()..input.len()].clone()
+    } else {
+        input.clone()
+    }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { fail Problem { message: "Parent traversal is not allowed in a workspace path." } }
+        if sensitive(part) { fail Problem { message: "Access to protected path '$part' is denied." } }
+        if parts.len() >= 128 { fail Problem { message: "Workspace path is too deep." } }
+        parts.push(part.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn child_dir(dir: std.os.DirFd, part: str, create: Option<Deadline>,
+                  root: str, parent: str, identity: str) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Problem } {
+    dir.open_dir_at_nofollow(part) catch {
+        std.os.Errno { code } => {
+            let .Some(budget) = create else { fail std.os.Errno { code } }
+            if code != std.os.ENOENT { fail std.os.Errno { code } }
+            verify_parent(dir, root, parent, identity)?
+            within_budget(budget)?
+            dir.mkdir_at_bytes(part, 493)?
+            dir.open_dir_at_nofollow(part)?
+        },
+    }
+}
+
+priv fn workspace_key(stat: std.sys.Stat) -> str {
+    "${stat.dev}:${stat.inode}:${stat.inode_hi}"
+}
+
+/// Match hard links to the active configuration without denying ordinary
+/// project files that have more than one name.
+pub fn config_alias(identity: str, stat: std.sys.Stat) -> bool {
+    !identity.is_empty() && workspace_key(stat) == identity
+}
+
+// Compare the opened directory with the identity approved before the model
+// request. All later traversal uses this descriptor, never the path string.
+priv fn open_dir(root: str, relative: str, create: Option<Deadline>, expected: str) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Problem } {
+    let parts = relative.split("/")
+    let first = std.os.DirFd.open_dir_nofollow(root)?
+    if !expected.is_empty() {
+        errdefer first.close_quiet()
+        let key = workspace_key(std.sys.stat_meta(first.borrow().fstat()?))
+        if key != expected { fail Problem { message: "The workspace directory changed before access." } }
+    }
+    let parent = ""
+    loop (i: u64 = 0, dir = move first) {
+        if i >= parts.len() { break move dir }
+        if parts[i] == "" || parts[i] == "." { continue(i + 1, move dir) }
+        let next = child_dir(dir, parts[i], create, root, parent, expected) catch {
+            Problem { message } => { dir.close_quiet(); fail Problem { message } },
+            std.os.Errno { code } => {
+                dir.close_quiet()
+                fail std.os.Errno { code }
+            },
+        }
+        dir.close_quiet()
+        if create.is_some() {
+            if !parent.is_empty() { parent.push("/") }
+            parent.push(parts[i])
+        }
+        continue(i + 1, move next)
+    }
+}
+
+// A descriptor can remain valid after another process moves its directory
+// outside the workspace. Reopen the approved chain without creating anything
+// and compare both identities before mutation.
+priv fn verify_parent(dir: std.os.DirFd, root: str, parent: str, identity: str)
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Problem } {
+    if identity.is_empty() { return }
+    let fresh = open_dir(root, parent, .None, identity)?
+    defer fresh.close_quiet()
+    let approved = workspace_key(std.sys.stat_meta(fresh.borrow().fstat()?))
+    if approved != workspace_key(std.sys.stat_meta(dir.borrow().fstat()?)) {
+        fail Problem { message: "The workspace directory changed before publication." }
+    }
+}
+
+priv fn stat_at(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(std.sys.stat_meta(raw))
+}
+
+priv fn load_text(dir: std.os.DirFd, name: str, max_bytes: u64, config_identity: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, Problem } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = dir.open_at_bytes(name, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { fail Problem { message: "Expected a regular file: $name" } }
+    if config_alias(config_identity, stat) { fail Problem { message: "Access to the active profile is denied." } }
+    if stat.len > max_bytes { fail Problem { message: "File exceeds the $max_bytes byte limit: $name" } }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail Problem { message: "Cannot read '$name' as UTF-8 text." },
+    }
+    if text.contains("\0") { fail Problem { message: "Cannot read binary file as text: $name" } }
+    text
+}
+
+priv fn fingerprint(text: str) -> str {
+    std.enc.hex_32(std.hash.blake3(text))
+}
+
+// Stage the complete replacement in the same directory. Newly-created files
+// use linkat for no-clobber semantics if another writer races the create.
+priv fn save_text(dir: std.os.DirFd, name: str, content: str, previous: Option<std.sys.Stat>,
+                  root: str, parent: str, identity: str, budget: Deadline) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.os.Errno, std.sys.IoError, Problem } {
+    verify_parent(dir, root, parent, identity)?
+    within_budget(budget)?
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let tmp = ".mcode-$pid-$seed.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(tmp, flags, 384)?
+    errdefer { let _ = try dir.unlink_at(tmp, 0) }
+    let staged = {
+        errdefer std.os.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, content)?
+        if previous is .Some(mode) { std.sys.set_file_mode(fd, mode.mode.to_u32() & 511)? }
+        workspace_key(std.sys.Fs.stat_fd(fd)?)
+    }
+    std.os.close(move fd)?
+    if previous is .Some(old) {
+        // Lock the inode being replaced while revalidating and publishing.
+        // Another cooperating writer either observes the lock or a new inode.
+        let lock_flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+        let target = dir.open_at_bytes(name, lock_flags, 0)?
+        defer std.os.close_quiet(move target)
+        std.os.flock(target, .ExclusiveNonBlocking) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { fail Problem { message: "Another write is in progress. Read the file again." } }
+                fail std.os.Errno { code }
+            },
+        }
+        let .Some(latest) = stat_at(dir, name)? else { fail Problem { message: "File disappeared before saving. Read it again." } }
+        if !(latest.kind is .File) || workspace_key(latest) != workspace_key(old) ||
+            latest.changed.ns != old.changed.ns || latest.modified.ns != old.modified.ns || latest.len != old.len {
+            fail Problem { message: "File changed before saving. Read it again." }
+        }
+        verify_parent(dir, root, parent, identity)?
+        within_budget(budget)?
+        dir.rename_at_bytes(tmp, dir, name)?
+    } else {
+        verify_parent(dir, root, parent, identity)?
+        within_budget(budget)?
+        dir.link_at_bytes(tmp, dir, name, 0)?
+        dir.unlink_at(tmp, 0)?
+    }
+    // A concurrent replacement after publication must never grant a future
+    // overwrite of the replacement. Discard our version if it moved on.
+    if (stat_at(dir, name) ?? .None) is .Some(saved) && workspace_key(saved) == staged {
+        return version(saved, content)
+    }
+    ""
+}
+
+priv fn is_private(paths: Vec<str>, candidate: str) -> bool {
+    for path in paths {
+        if candidate == path || candidate.starts_with("$path/") { return true }
+    }
+    false
+}
+
+/// Capture the active profile and explicit config before any model calls.
+/// Conventional profile names are also denied independently by sensitive().
+pub fn configure_privacy(mut state: State, root: str, opts: std.json.Value)
+    needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.Fs.resolve(root) ?? std.path.normalize(root)
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    if home.is_empty() { home = (std.sys.Env.var("USERPROFILE") ?? "").trim() }
+    state.private_paths.clear()
+    state.observed.clear()
+    state.read_order.clear()
+    state.workspace_root = base.clone()
+    state.workspace_identity = mcode.j.text(opts, "workspaceIdentity")
+    if state.workspace_identity.is_empty() {
+        state.workspace_identity = match try std.sys.Fs.stat(base) {
+            .Ok(stat) => workspace_key(stat),
+            .Err(_) => "unavailable",
+        }
+    }
+    state.sandbox = mcode.j.text(opts, "sandbox")
+    state.data_dir = mcode.j.text(opts, "dataDir").trim()
+    state.config_path = ""
+    state.config_identity = ""
+    for field in ["dataDir", "config"] {
+        let path = mcode.j.text(opts, field).trim()
+        if path.is_empty() { continue }
+        // Match config_path's expansion and profile override lookup. A
+        // relative MINIMAX_DATA_DIR is relative to the process directory.
+        if field == "config" && (path.starts_with("~/") || path.starts_with("~\\")) && !home.is_empty() {
+            path = std.path.join(home, path[2..path.len()].clone())
+        } else if !std.path.is_abs(path) {
+            let process = if field == "dataDir" { std.sys.Fs.resolve(".") ?? "" } else { "" }
+            path = std.path.join(if process.is_empty() { base } else { process }, path)
+        }
+        let resolved = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+        if field == "dataDir" { state.data_dir = resolved.clone() }
+        else { state.config_path = resolved.clone() }
+        if base == resolved && field == "dataDir" {
+            for file in ["config.yaml", "config.yml", "config.json", "settings.json", "hooks.json",
+                         "mcp.json", "auth.json", "miniblood", "sessions", "credentials",
+                         "miniblood-model-cache.json", "model-cache.json"] {
+                state.private_paths.push(std.path.join(base, file))
+            }
+        } else if resolved.starts_with("$base/") || base == "/" {
+            state.private_paths.push(resolved)
+        }
+    }
+    let active_file = state.config_path.clone()
+    if active_file.is_empty() && !state.data_dir.is_empty() {
+        for name in ["config.yaml", "config.yml", "config.json", "settings.json"] {
+            let path = std.path.join(state.data_dir, name)
+            if std.sys.Fs.exists(path) ?? true { active_file = path; break }
+        }
+    }
+    if !active_file.is_empty() {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(active_file))) is .Ok(meta) {
+            state.config_identity = workspace_key(meta)
+        }
+    }
+}
+
+/// Check a lexical Git path against the same privacy policy as file tools.
+/// Actual filesystem reads still require descriptor-relative, no-follow opens.
+pub fn readable_path(state: State, root: str, path: str) -> bool {
+    let relative = relative_path(root, path) catch { Problem { .. } => return false }
+    !relative.is_empty() && !is_private(state.private_paths, std.path.join(root, relative))
+}

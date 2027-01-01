@@ -1,0 +1,184 @@
+namespace mcode.tools
+
+// Full or individually approved shell access inherits a small allowlist
+// of environment variables. Provider credentials and startup hooks stay out.
+// An explicitly selected Linux sandbox is mandatory for every such command.
+priv fn shell_env() -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = ["TERM=dumb", "GIT_TERMINAL_PROMPT=0", "PAGER=cat"]
+    let names = ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL",
+                 "LC_CTYPE", "TZ", "VIRTUAL_ENV", "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME",
+                 "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "BLOOD_CC", "BLOOD_CPU"]
+    for key in names {
+        if std.sys.Env.var(key) is .Some(value) { vars.push("$key=$value") }
+    }
+    vars
+}
+
+// A byte stream can split a UTF-8 scalar across any two reads. Hold only
+// the incomplete suffix until more bytes arrive or the child terminates.
+priv fn complete_prefix(bytes: [u8]) -> u64 {
+    let end = bytes.len
+    if end == 0 { return 0 }
+    let start = end - 1
+    while start > 0 && end - start < 4 && (bytes[start] & 192) == 128 { start -= 1 }
+    let first = bytes[start]
+    let width: u64 = if first >= 240 && first < 245 { 4 } else if first >= 224 && first < 240 { 3 }
+        else if first >= 194 && first < 224 { 2 } else { 1 }
+    if end - start < width { start } else { end }
+}
+
+// Wait in short slices so a command that exits while a background descendant
+// still holds stdout cannot pin the turn. Always abort/reap the command group,
+// including when cancellation interrupts a read or a wait.
+priv fn capture(cmd: std.sys.Command, streaming: bool, cancelled: () -> bool, publish: str -> ()) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    active()?
+    if cancelled() { fail Problem { message: "Command cancelled." } }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    defer child.abort()
+    let bytes = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let timed_out = false
+    let truncated = false
+    let eof = false
+    let status: std.sys.Exit = .Unknown
+    loop {
+        if std.tasks.scope_cancelled() || cancelled() { fail Problem { message: "Command cancelled." } }
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= cmd.timeout_ns { timed_out = true; break }
+        let slice = std.num.min<u64>(50_000_000, cmd.timeout_ns - elapsed)
+        if eof {
+            let done = child.wait_within(slice) catch {
+                std.sys.IoError { kind, path } => {
+                    if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }
+                    timed_out = true
+                    .None
+                },
+            }
+            if done is .Some(exit) { status = exit; break }
+            if timed_out { break }
+            continue
+        }
+        let amount = child.read_stdout_within(mut bytes, slice) catch {
+            std.sys.IoError { kind, path } => {
+                if std.tasks.scope_cancelled() || cancelled() { fail Problem { message: "Command cancelled." } }
+                if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }
+                if child.try_wait()? is .Some(exit) { status = exit; break }
+                continue
+            },
+        }
+        if streaming && bytes.len() > sent {
+            let end = std.num.min<u64>(1_048_576, bytes.len())
+            let complete = sent + complete_prefix(bytes.view_range(sent, end))
+            if complete > sent {
+                publish(std.text.from_utf8_lossy(bytes.view_range(sent, complete)))
+                sent = complete
+            }
+        }
+        if bytes.len() > 1_048_576 { truncated = true; break }
+        if amount == 0 { eof = true }
+    }
+    if streaming && !truncated && sent < bytes.len() {
+        publish(std.text.from_utf8_lossy(bytes.view_range(sent, bytes.len())))
+    }
+    std.sys.BytesOutput {
+        status, stdout: std.bytes.Bytes.into_vec(move bytes), truncated, timed_out,
+        elapsed_ms: timer.elapsed_ms(),
+    }
+}
+
+priv fn launch(base: str, state: State, cmd: std.sys.Command, streaming: bool, cancelled: () -> bool, publish: str -> ()) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError, std.os.Errno } {
+    if state.sandbox.is_empty() || state.sandbox == "off" {
+        let workspace = open_dir(base, "", .None, state.workspace_identity)?
+        defer workspace.close_quiet()
+        let pinned = cmd.clone()
+        if std.os.target_os() == 0 { pinned.cwd = "/proc/${std.os.current_pid()}/fd/${workspace.raw_fd()}" }
+        return capture(pinned, false, cancelled, publish)?
+    }
+    let prepared = mcode.sandbox.prepare(base, state.sandbox, state.private_paths, state.data_dir, cmd) catch {
+        mcode.sandbox.Failure { message } => fail Problem { message },
+    }
+    defer mcode.sandbox.close(move prepared)
+    if mcode.sandbox.workspace_identity(prepared) != state.workspace_identity {
+        fail Problem { message: "The sandbox workspace directory changed before launch." }
+    }
+    capture(prepared.cmd, streaming, cancelled, publish)?
+}
+
+priv fn shell_timeout(args: std.json.Value, budget_ms: u64, background: bool) -> u64 fails { Problem } {
+    let command = string_arg(args, "command")?
+    if command.trim().is_empty() || command.contains("\0") || command.len() > 120_000 {
+        fail Problem { message: "Expected a non-empty shell command of at most 120000 bytes." }
+    }
+    let _ = optional_text(args, "description", "")?
+    if flag_arg(args, "run_in_background")? != background { fail Problem { message: "Background execution is unavailable in this turn." } }
+    let requested = number_arg(args, "timeout_ms", 120_000)?
+    if requested == 0 { fail Problem { message: "timeout_ms must be positive." } }
+    let cap: u64 = if budget_ms > 0 { std.num.min(budget_ms, 300_000) } else { 300_000 }
+    std.num.min(requested, cap)
+}
+
+// Calls from the job worker always require an explicitly configured sandbox.
+// There is no unsandboxed fallback, even if a previously checked path changes.
+pub fn background_timeout(state: State, args: std.json.Value, permission: str) -> u64 {
+    if permission != "full" || (state.sandbox != "workspace-write" && state.sandbox != "read-only") ||
+       state.workspace_identity.is_empty() || state.workspace_root.is_empty() { return 0 }
+    check_fields("bash", args) catch { Problem { .. } => return 0 }
+    shell_timeout(args, state.timeout_ms, true) ?? 0
+}
+
+pub fn background_shell(state: State, args: std.json.Value, cancelled: () -> bool, publish: str -> ()) -> std.json.Value
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if background_timeout(state, args, "full") == 0 { return failure("Invalid or unsandboxed background command.") }
+    shell(state.workspace_root, args, state, true, cancelled, publish) catch {
+        Problem { message } => failure(message),
+        std.sys.IoError { kind, .. } => failure("Background command: ${kind.message()}"),
+        std.os.Errno { .. } => failure("Could not verify the sandbox workspace."),
+    }
+}
+
+priv fn shell(base: str, args: std.json.Value, state: State, background: bool, cancelled: () -> bool, publish: str -> ()) -> std.json.Value
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError, std.os.Errno } {
+    let timeout = shell_timeout(args, state.timeout_ms, background)?
+    let requested = number_arg(args, "timeout_ms", 120_000)?
+    let command = string_arg(args, "command")?
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["--noprofile", "--norc", "-c", command]
+    cmd.env = .Some(shell_env())
+    cmd.cwd = base.clone()
+    cmd.timeout_ns = timeout * 1_000_000
+    let outcome = launch(base, state, cmd, background, cancelled, publish) catch {
+        Problem { message } => fail Problem { message },
+        std.os.Errno { code } => fail std.os.Errno { code },
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut { return failure("Command timed out after ${timeout}ms.") }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let code: u64 = match outcome.status {
+        .Code(exit) => exit.to_u64(),
+        .Signal(number) => 128 + number.to_u64(),
+        .Unknown => 255,
+    }
+    let output = std.sys.decode_utf8_lossy(outcome.stdout)
+    if output.len() > RESULT_BYTES {
+        let start = output.floor_char_boundary(output.len() - RESULT_BYTES)
+        output = "[Earlier output truncated]\n${output[start..output.len()]}"
+    }
+    if outcome.timed_out { output.push("\n[Command timed out after ${timeout}ms.]") }
+    if outcome.truncated { output.push("\n[Command stopped after exceeding 1 MiB of output.]") }
+    if !outcome.timed_out && !outcome.truncated && (code != 0 || output.is_empty()) {
+        output.push("\n[Exit code $code]")
+    }
+    if timeout != requested { output.push("\n[Timeout limited to ${timeout}ms.]") }
+    let answer = result(output, code != 0 || outcome.timed_out || outcome.truncated)
+    let details = mcode.j.fields([
+        ("exitCode", mcode.j.n(code)), ("timedOut", .Bool(outcome.timed_out)),
+        ("truncated", .Bool(outcome.truncated)), ("durationMs", mcode.j.n(outcome.elapsed_ms)),
+    ])
+    mcode.j.put(mcode.j.put(answer, "exitCode", mcode.j.n(code)), "details", details)
+}

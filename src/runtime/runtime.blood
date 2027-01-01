@@ -1,0 +1,439 @@
+namespace mcode.runtime
+
+// The provider boundary is a Blood service. Tests replace it while exercising
+// the same permissions, transcript transitions, deadlines and event projection.
+priv service Model {
+    fn complete(config: std.json.Value, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>, delta: str -> ()) -> std.json.Value
+}
+
+priv layer Model.Live: Model needs { std.sys.Process, std.sys.Clock } {
+    fn complete(config: std.json.Value, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>, delta: str -> ()) -> std.json.Value {
+        mcode.providers.complete_stream(config, messages, tools) { piece => delta(piece) }
+    }
+}
+
+// A conversation owns its in-memory versions separately from the replayable
+// transcript. Never hydrate reads or approvals from a saved session.
+pub struct ReadLedger {
+    priv owner: str = ""
+    priv reads: std.json.Value = .Null
+}
+
+pub fn ReadLedger.empty() -> ReadLedger { ReadLedger {} }
+
+pub fn run(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value, prompt: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    run_with_permission(mut session, opts, config, prompt) { _, _, _, _ => false }
+}
+
+// The terminal and ACP hosts each supply a single-use approval callback.
+// The runtime checks the requested mode, tool, deadline and cancellation.
+pub fn run_with_permission(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value,
+    prompt: str, approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let ledger = ReadLedger.empty()
+    run_with_ledger(mut session, opts, config, prompt, mut ledger, approve)
+}
+
+pub fn run_with_ledger(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value,
+    prompt: str, mut ledger: ReadLedger, approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let jobs = mcode.jobs.Pool.inactive()
+    defer jobs.release()
+    run_with_session(mut session, opts, config, prompt, jobs, mut ledger, approve)
+}
+
+// Only an owning UI session or headless execution can pass a live job pool.
+// Plain callers, ACP clients and delegated children start with no workers.
+pub fn run_with_jobs(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value,
+    prompt: str, jobs: mcode.jobs.Pool, approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let ledger = ReadLedger.empty()
+    run_with_session(mut session, opts, config, prompt, jobs, mut ledger, approve)
+}
+
+pub fn run_with_session(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value,
+    prompt: str, jobs: mcode.jobs.Pool, mut ledger: ReadLedger,
+    approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    provide { Model.Live } {
+        drive_with_jobs(mut session, opts, config, prompt, jobs, mut ledger, true, approve)
+    }
+}
+
+priv fn drive_with_jobs(mut session: std.json.Value, opts: std.json.Value, config: std.json.Value, prompt: str,
+    jobs: mcode.jobs.Pool, mut ledger: ReadLedger, live_fd: bool, approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { Model, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let events = start(session, opts, live_fd)
+    let carry = !mcode.j.flag(opts, "sideConversation") && !mcode.j.flag(opts, "child") &&
+        (!mcode.j.flag(opts, "noDelegation") || is_acp(opts) || mcode.j.flag(opts, "foregroundTask")) &&
+        mcode.j.text(opts, "mode") != "lightweight"
+    if carry && ledger.owner != events.session { ledger = ReadLedger.empty() }
+    let meter = Meter {}
+    if events.io_error != 0 || events.drain.code != 0 {
+        let problem = io_failure(events)
+        return finish(mut events, problem, config, meter)
+    }
+    if !mcode.j.text(config, "error").is_empty() {
+        let problem = failure("failed", 3, mcode.j.text(config, "code"), mcode.j.text(config, "error"), false)
+        return finish(mut events, problem, config, meter)
+    }
+    let schema = mcode.j.get(opts, "outputSchema")
+    if !schema.is_null() {
+        let issue = check_schema(schema)
+        if !issue.is_empty() {
+            let problem = failure("failed", 2, "INVALID_OUTPUT_SCHEMA", issue, false)
+            return finish(mut events, problem, config, meter)
+        }
+    }
+    let root = mcode.j.text(opts, "cwd")
+    let todos = mcode.j.get(session, "todos")
+    let requested = mcode.j.num(opts, "maxSteps")
+    let budget = Budget { timer: events.timer, timeout: mcode.j.num(opts, "timeoutMs") }
+    let identity = mcode.j.text(opts, "workspaceIdentity")
+    if !identity.is_empty() && identity != workspace_id(root) {
+        if carry { ledger = ReadLedger.empty() }
+        return finish(mut events, workspace_changed(), config, meter)
+    }
+    let hooks = load_hooks(opts, config, events, session)
+    let hook_root = mcode.j.text(hooks.catalog, "workspaceIdentity")
+    if !hook_root.is_empty() && !identity.is_empty() && identity != hook_root {
+        if carry { ledger = ReadLedger.empty() }
+        return finish(mut events, workspace_changed(), config, meter)
+    }
+    let decision = prompt_hooks(hooks, prompt, budget)
+    if std.tasks.scope_cancelled() { return finish(mut events, stopped("cancelled", 130), config, meter) }
+    if expired(budget) { return finish(mut events, stopped("timeout", 6), config, meter) }
+    if mcode.j.flag(decision, "blocked") {
+        let problem = failure("failed", 4, "HOOK_BLOCKED", mcode.j.text(decision, "reason"), false)
+        return finish(mut events, problem, config, meter)
+    }
+    // A SessionStart or UserPromptSubmit command can rename the directory.
+    // Keep file tools bound to the workspace from before the first handler.
+    let guarded = mcode.j.flag(hooks.catalog, "preToolUse")
+    let tools = if hook_root.is_empty() {
+        setup_tools(root, opts, todos, events, guarded, jobs.enabled(opts))
+    } else {
+        if hook_root != workspace_id(root) {
+            if carry { ledger = ReadLedger.empty() }
+            return finish(mut events, workspace_changed(), config, meter)
+        }
+        let pinned = mcode.j.put(opts, "workspaceIdentity", .Str(hook_root))
+        setup_tools(root, pinned, todos, events, guarded, jobs.enabled(opts))
+    }
+    if carry && ledger.owner == events.session {
+        mcode.tools.restore_reads(mut tools.state, ledger.reads)
+    }
+    let turn = Turn { tools, budget, hooks, limit: if requested == 0 { 100 } else { requested } }
+    let history = conversation(session, opts, prompt, turn.tools, mcode.j.text(decision, "additionalContext"))
+    let settings = if schema.is_object() { mcode.j.put(config, "outputSchema", schema) } else { config.clone() }
+    let outcome = advance(mut history, mut events, mut turn, opts, settings, jobs, approve)
+    if events.io_error != 0 || events.drain.code != 0 { outcome = io_failure(events) }
+    if carry {
+        ledger = ReadLedger { owner: events.session.clone(), reads: mcode.tools.capture_reads(turn.tools.state) }
+    }
+    // Save only replayable chat messages. The generated system prompt and
+    // credentials are request-local, and are never copied into session state.
+    if turn.meter.usage.is_object() {
+        let account = merge_usage(mcode.j.get(session, "usage"), turn.meter.usage)
+        session = mcode.j.put(session, "usage", account)
+    }
+    if turn.tools.state.todos.is_array() { session = mcode.j.put(session, "todos", turn.tools.state.todos) }
+    if mcode.j.flag(opts, "noDelegation") {
+        session = mcode.j.put(session, "observedSteps", mcode.j.n(turn.steps))
+        session = mcode.j.put(session, "observedFiles", mcode.j.parse(std.json.encode(turn.tools.state.changed_files)))
+    }
+    let provider = mcode.j.text(config, "providerId")
+    if provider.is_empty() { provider = mcode.j.text(config, "provider") }
+    let model = mcode.j.text(config, "model")
+    let variant = mcode.j.text(config, "variant")
+    let selection = mcode.j.text(config, "sessionModel")
+    if selection.is_empty() && !provider.is_empty() && !model.is_empty() {
+        selection = if variant.is_empty() { "$provider/$model" } else { "$provider/$model#$variant" }
+    }
+    if !selection.is_empty() && !mcode.j.flag(opts, "temporaryModel") {
+        session = mcode.j.put(session, "model", .Str(selection))
+    }
+    if mcode.j.text(session, "id").is_empty() { session = mcode.j.put(session, "id", .Str(events.session.clone())) }
+    let _ = history.try_remove(0)
+    if mcode.j.flag(opts, "review") { retain_review_calls(mut history, turn.meter.calls) }
+    session = mcode.j.put(session, "messages", mcode.j.arr(history))
+    let result = finish(mut events, outcome, settings, turn.meter)
+    if events.interactive {
+        result = mcode.j.put(result, "historyChanged", .Bool(true))
+        result = mcode.j.put(result, "toolProgress", .Bool(turn.meter.calls != 0))
+    }
+    result
+}
+
+// Signed thinking blocks may be needed to finish a tool round trip. Once the
+// review ends, retain only the paired calls from this turn, never draft text,
+// reasoning or provider-specific copies of unvalidated candidates.
+priv fn retain_review_calls(mut history: Vec<std.json.Value>, count: u64) {
+    let remaining = count
+    let at = history.len()
+    while at > 0 && remaining > 0 {
+        at -= 1
+        let calls = mcode.j.get(history[at], "tool_calls")
+        if calls.len() == 0 || mcode.j.text(history[at], "role") != "assistant" { continue }
+        remaining -= std.num.min(remaining, calls.len())
+        history[at] = mcode.j.put(chat("assistant", .Null), "tool_calls", calls)
+    }
+}
+
+priv fn conversation(session: std.json.Value, opts: std.json.Value, prompt: str, tools: Toolbox, extra: str) -> Vec<std.json.Value>
+    needs { std.sys.Fs } {
+    let instructions = system_prompt(opts, tools.root, tools.state)
+    if !tools.skills.is_empty() {
+        instructions.push("\n\nUse the skill tool to load relevant local skills by name.")
+    }
+    if !tools.bunny_context.is_empty() { instructions.push("\n\n${tools.bunny_context}") }
+    if !extra.is_empty() { instructions.push("\n\n[Hook context]\n$extra") }
+    let history: Vec<std.json.Value> = [chat("system", .Str(instructions))]
+    for message in mcode.j.list(mcode.j.get(session, "messages")) {
+        // Lightweight conversations live in memory. Carry chat and attachments
+        // between turns without replaying workspace tools or tool output.
+        if !tools.access.enabled {
+            let role = mcode.j.text(message, "role")
+            if role != "user" && role != "assistant" { continue }
+            if mcode.j.get(message, "tool_calls").len() != 0 { continue }
+        }
+        history.push(message.clone())
+    }
+    let content = mcode.j.get(opts, "userContent")
+    if content.is_array() && content.len() > 0 {
+        history.push(chat("user", content))
+    } else {
+        let expanded = if tools.skills.is_empty() { prompt.clone() } else { mcode.skills.expand(tools.skills, prompt) }
+        history.push(chat("user", .Str(expanded)))
+    }
+    history
+}
+
+priv fn compact_if_needed(mut history: Vec<std.json.Value>, config: std.json.Value) {
+    let context = mcode.j.num(config, "contextLimit")
+    if context == 0 || history.len() < 5 || estimate(history) < context - context / 5 { return }
+    let shorter = compact(history.slice(1, history.len()))
+    if shorter.len() + 1 >= history.len() { return }
+    let reduced: Vec<std.json.Value> = [history[0].clone()]
+    for message in shorter { reduced.push(message.clone()) }
+    history = move reduced
+}
+
+priv fn workspace_changed() -> Outcome {
+    failure("failed", 4, "WORKSPACE_CHANGED", "The workspace directory changed. Start a new session before continuing.", false)
+}
+
+priv fn stopped(status: str, code: u64) -> Outcome {
+    Outcome { status: status.clone(), exit_code: code }
+}
+
+priv fn bounded_settings(settings: std.json.Value, budget: Budget) -> std.json.Value needs { std.sys.Clock } {
+    if budget.timeout == 0 { return settings.clone() }
+    let time = remaining(budget)
+    let provider = mcode.j.num(settings, "timeoutMs")
+    let cap = if provider == 0 { time } else { std.num.min(time, provider) }
+    mcode.j.put(settings, "timeoutMs", mcode.j.n(cap))
+}
+
+priv fn answer(text: str, opts: std.json.Value) -> Outcome needs { std.sys.Fs, std.sys.Env } {
+    if mcode.j.flag(opts, "review") {
+        let report = mcode.cli.parse_review_with_context(text, mcode.j.get(opts, "reviewContext"))
+        if report.is_null() {
+            return failure("failed", 4, "REVIEW_RESULT_INVALID", "Runtime returned an invalid code review result.", true)
+        }
+        return Outcome { status: "succeeded", exit_code: 0, output: report }
+    }
+    let schema = mcode.j.get(opts, "outputSchema")
+    if schema.is_object() {
+        if text.trim().is_empty() {
+            return failure("failed", 4, "STRUCTURED_OUTPUT_INVALID", "Structured output was empty.", true)
+        }
+        let value = std.json.Value.parse(text) catch {
+            std.json.Bad { .. } => return failure("failed", 4, "STRUCTURED_OUTPUT_INVALID", "Structured output was not valid JSON.", true)
+        }
+        let issue = validate(schema, value)
+        if !issue.is_empty() {
+            return failure("failed", 4, "STRUCTURED_OUTPUT_INVALID", "Structured output did not match --output-schema: $issue", true)
+        }
+        return Outcome { status: "succeeded", exit_code: 0, output: value }
+    }
+    if text.trim().is_empty() {
+        return failure("failed", 4, "EMPTY_RESPONSE", "Runtime completed without a final assistant response.", true)
+    }
+    Outcome { status: "succeeded", exit_code: 0, output: .Str(text.clone()) }
+}
+
+priv fn provider_failure(response: std.json.Value, config: std.json.Value) -> Outcome {
+    let code = mcode.j.text(response, "code")
+    if code == "timeout" || code == "TIMEOUT" { return stopped("timeout", 6) }
+    if code == "cancelled" { return stopped("cancelled", 130) }
+    let description = mcode.j.text(response, "error")
+    let provider = mcode.j.text(config, "providerId")
+    if !provider.is_empty() && mcode.j.num(response, "status") != 0 && description.starts_with("Provider HTTP ") {
+        description = "Provider ${quoted(provider)} returned ${description[9..description.len()]}"
+    }
+    failure("failed", 4, code, description, mcode.j.flag(response, "retryable"))
+}
+
+// Validate the whole group before invoking any tool. A missing/duplicated ID
+// would make the next model request ambiguous, even for an otherwise valid call.
+priv fn valid_group(calls: Vec<std.json.Value>) -> bool {
+    if calls.len() > 128 { return false }
+    let ids: Vec<str> = []
+    for call in calls {
+        let id = mcode.j.text(call, "id")
+        let function = mcode.j.get(call, "function")
+        let args = mcode.j.get(function, "arguments")
+        if id.is_empty() || ids.contains(id) || mcode.j.text(function, "name").is_empty() { return false }
+        if !args.is_object() && !mcode.j.parse(mcode.j.strval(args)).is_object() { return false }
+        ids.push(move id)
+    }
+    true
+}
+
+priv fn call_signature(calls: Vec<std.json.Value>) -> str {
+    let signature = ""
+    for call in calls {
+        signature.push(mcode.j.get(call, "function").encode())
+        signature.push("\n")
+    }
+    signature
+}
+
+priv struct Turn {
+    tools: Toolbox
+    budget: Budget
+    hooks: Hooks = Hooks {}
+    meter: Meter = Meter {}
+    limit: u64
+    steps: u64 = 0
+    children: u64 = 0
+    agents: mcode.delegation.Registry = mcode.delegation.Registry.empty()
+    end_turn: bool = false
+}
+
+priv fn advance(mut history: Vec<std.json.Value>, mut events: Timeline, mut turn: Turn,
+    opts: std.json.Value, config: std.json.Value, jobs: mcode.jobs.Pool,
+    approve: (str, str, std.json.Value, u64) -> bool) -> Outcome
+    needs { Model, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let budget = turn.budget
+    let review = mcode.j.flag(opts, "review")
+    let previous = ""
+    let previous_output = ""
+    let repeats: u64 = 0
+    while turn.steps < turn.limit {
+        if std.tasks.scope_cancelled() { return stopped("cancelled", 130) }
+        if events.io_error != 0 || events.drain.code != 0 { return io_failure(events) }
+        if expired(budget) { return stopped("timeout", 6) }
+        let prior = history.len()
+        compact_if_needed(mut history, config)
+        if history.len() < prior { turn.meter.incomplete = true }
+        let step = turn.steps
+        turn.steps += 1
+        let settings = bounded_settings(config, budget)
+        let id = "${events.turn}-$step"
+        let streamed = false
+        let response = Model.complete(settings, history, turn.tools.definitions) { piece =>
+            if !review && !piece.is_empty() {
+                if events.live_text { mcode.ui.live_delta(piece) }
+                delta_event(mut events, "$id:message", "agent_message", piece, !streamed)
+                streamed = true
+            }
+        }
+        if events.live_text && streamed { mcode.ui.live_delta("\n") }
+        if std.tasks.scope_cancelled() { return stopped("cancelled", 130) }
+        if events.io_error != 0 || events.drain.code != 0 { return io_failure(events) }
+        if expired(budget) { return stopped("timeout", 6) }
+        if !mcode.j.text(response, "error").is_empty() {
+            turn.meter.incomplete = true
+            return provider_failure(response, settings)
+        }
+        turn.meter.main_steps += 1
+        record(mut turn.meter, response)
+        let message = mcode.j.get(response, "message")
+        let content = mcode.j.text(message, "content")
+        let calls = mcode.j.list(mcode.j.get(message, "tool_calls"))
+        let thinking = mcode.j.text(message, "reasoning_content")
+        if !review { text_event(mut events, "$id:reasoning", "reasoning", thinking, false) }
+        if !calls.is_empty() && !turn.tools.access.enabled {
+            let notice = "This request needs tools, which are unavailable in lightweight mode. Start a new standard Session with `mcode --mode standard`; standard is also the default when `--mode` is omitted."
+            history.push(chat("assistant", .Str(notice.clone())))
+            text_event(mut events, "$id:message", "agent_message", notice, streamed)
+            return answer(notice, opts)
+        }
+        if !review { text_event(mut events, "$id:message", "agent_message", content, streamed) }
+        if calls.is_empty() {
+            if events.io_error != 0 || events.drain.code != 0 { return io_failure(events) }
+            let final = answer(content, opts)
+            if review {
+                // Review candidates are an internal wire format. Only validated
+                // annotations may reach the stream or replayable transcript.
+                if final.status == "succeeded" {
+                    let rendered = mcode.cli.render_review(final.output)
+                    text_event(mut events, "$id:message", "agent_message", rendered, false)
+                    history.push(chat("assistant", .Str(rendered)))
+                }
+                if events.io_error != 0 || events.drain.code != 0 { return io_failure(events) }
+                return final
+            }
+            if !content.is_empty() { history.push(message.clone()) }
+            if final.status == "succeeded" {
+                let more = stop_hook(turn, content)
+                if std.tasks.scope_cancelled() { return stopped("cancelled", 130) }
+                if expired(budget) { return stopped("timeout", 6) }
+                if !more.is_empty() {
+                    turn.hooks.stop_active = true
+                    history.push(chat("user", .Str("[Stop hook feedback]\n$more")))
+                    continue
+                }
+            }
+            events.displayed = events.live_text && streamed && !content.is_empty()
+            return final
+        }
+        if !valid_group(calls) {
+            return failure("failed", 4, "INVALID_TOOL_CALL", "Provider returned malformed tool calls.", true)
+        }
+        let signature = call_signature(calls)
+        repeats = if signature == previous { repeats + 1 } else { 1 }
+        if repeats > 3 {
+            return failure("failed", 4, "REPEATED_TOOL_CALLS", "The model repeated the same tool requests without making progress.", false)
+        }
+        previous = move signature
+        if review { message = mcode.j.put(message, "content", .Null) }
+        history.push(move message)
+        let progress = ""
+        let polling = turn.tools.background
+        for call in calls {
+            // Complete every tool-call group, including denied or timed-out calls,
+            // so that a later resumed session remains valid on every provider.
+            let reply = call_tool(mut turn, mut events, call, opts, config, history, jobs, approve)
+            if polling {
+                let name = mcode.j.text(mcode.j.get(call, "function"), "name")
+                polling = !mcode.j.flag(reply, "is_error") && (name == "task_output" || name == "task_query")
+                if polling { progress.push(mcode.j.text(reply, "content")) }
+            }
+            history.push(move reply)
+        }
+        // Polling a running job can legitimately repeat the same request.
+        // Retain the repetition limit when its output stops changing.
+        if polling && !progress.is_empty() && progress != previous_output { repeats = 1 }
+        previous_output = move progress
+        if events.io_error != 0 || events.drain.code != 0 { return io_failure(events) }
+        if std.tasks.scope_cancelled() { return stopped("cancelled", 130) }
+        if expired(budget) { return stopped("timeout", 6) }
+        if turn.end_turn {
+            // A successful explicit Bunny context write ends the batch. Keep
+            // all reply IDs paired without running any trailing actions.
+            let text = if content.trim().is_empty() { "Updated the task space context." } else { content.clone() }
+            if content.trim().is_empty() { history.push(chat("assistant", .Str(text.clone()))) }
+            events.displayed = events.live_text && streamed && !content.trim().is_empty()
+            let _ = stop_hook(turn, text)
+            if std.tasks.scope_cancelled() { return stopped("cancelled", 130) }
+            if expired(budget) { return stopped("timeout", 6) }
+            return answer(text, opts)
+        }
+    }
+    turn.meter.incomplete = true
+    stopped("limit_exceeded", 7)
+}

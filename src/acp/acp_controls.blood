@@ -1,0 +1,237 @@
+namespace mcode.acp
+
+priv struct Choice {
+    id: str
+    name: str
+    meta: std.json.Value
+    efforts: Vec<str>
+}
+
+priv struct Catalog {
+    models: Vec<Choice> = []
+    current: str = ""
+}
+
+// Do not advertise a provider option which the session store would discard.
+priv fn supported_effort(value: str) -> bool {
+    match value {
+        "default" | "none" | "none-thinking" | "off" | "disabled" | "on" | "thinking" |
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true
+        _ => false
+    }
+}
+
+// Construct a new public shape. Provider snapshots may contain endpoint
+// addresses and credential metadata that have no place in client controls.
+priv fn model_choice(prefix: str, model: str, provider: std.json.Value, item: std.json.Value) -> Choice {
+    let meta = std.json.object()
+    meta.push("providerId", .Str(prefix.clone()))
+    meta.push("providerName", mcode.j.get(provider, "name"))
+    meta.push("modelId", .Str(model.clone()))
+    if mcode.j.num(item, "contextLimit") > 0 { meta.push("contextLimit", mcode.j.get(item, "contextLimit")) }
+    let efforts: Vec<str> = []
+    for effort in mcode.j.list(mcode.j.get(item, "effortOptions")) {
+        let key = mcode.j.strval(effort)
+        if supported_effort(key) && !efforts.contains(key) { efforts.push(key) }
+    }
+    if !efforts.is_empty() {
+        let values: Vec<std.json.Value> = []
+        for key in efforts { values.push(.Str(key.clone())) }
+        meta.push("thinking", mcode.j.fields([("effortOptions", mcode.j.arr(values))]))
+    }
+    let display = mcode.j.text(item, "displayName")
+    Choice {
+        id: "$prefix/$model",
+        name: if display.is_empty() { model.clone() } else { display },
+        meta: mcode.j.fields([("minimax-code/model", meta.finish())]),
+        efforts,
+    }
+}
+
+priv fn model_catalog(snapshot: std.json.Value) -> Catalog {
+    let catalog = Catalog {}
+    let logical = mcode.j.text(snapshot, "logicalProviderId")
+    for provider in mcode.j.list(mcode.j.get(snapshot, "providers")) {
+        let route = mcode.j.text(provider, "providerId")
+        if route.is_empty() || !mcode.j.flag(provider, "enabled") { continue }
+        // The API key supplies the MiniMax catalog. Switching to another
+        // provider must not change its IDs or override a later source change.
+        let prefix = if route == "minimax_api" { "minimax" } else { route.clone() }
+        for item in mcode.j.list(mcode.j.get(provider, "models")) {
+            let model = mcode.j.text(item, "modelId")
+            if model.is_empty() { continue }
+            let choice = model_choice(prefix, model, provider, item)
+            if mcode.j.flag(item, "selected") {
+                if route == "minimax_api" && logical == route {
+                    // Preserve an explicitly pinned selection on echo without
+                    // offering the billing route for every other model.
+                    let direct = model_choice(route, model, provider, item)
+                    direct.name.push(" (API key)")
+                    catalog.current = direct.id.clone()
+                    catalog.models.push(direct)
+                } else {
+                    catalog.current = choice.id.clone()
+                }
+            }
+            catalog.models.push(choice)
+        }
+    }
+    catalog
+}
+
+priv fn modes(plan: bool, ask: bool) -> std.json.Value {
+    let description = if ask { "Ask before each write or edit." } else { "Work with read-only workspace tools." }
+    let choices = mcode.j.arr([
+        mcode.j.fields([("id", .Str("default")), ("name", .Str("Default")), ("description", .Str(description))]),
+        mcode.j.fields([
+            ("id", .Str("plan")), ("name", .Str("Plan")),
+            ("description", .Str("Research and prepare a read-only implementation plan.")),
+        ]),
+    ])
+    mcode.j.fields([
+        ("currentModeId", .Str(if plan { "plan" } else { "default" })),
+        ("availableModes", choices),
+    ])
+}
+
+priv fn select_option(id: str, name: str, choices: Vec<std.json.Value>, category: str, current: str) -> std.json.Value {
+    mcode.j.fields([
+        ("type", .Str("select")), ("id", .Str(id.clone())), ("name", .Str(name.clone())),
+        ("category", .Str(category.clone())), ("currentValue", .Str(current.clone())), ("options", mcode.j.arr(choices)),
+    ])
+}
+
+priv fn controls(active: Active) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let catalog = model_catalog(mcode.config.snapshot(active.opts))
+    let state = std.json.object()
+    state.push("modes", modes(mcode.j.flag(active.opts, "plan"), may_ask(active.opts)))
+    let options: Vec<std.json.Value> = []
+    if !catalog.current.is_empty() {
+        let models: Vec<std.json.Value> = []
+        let choices: Vec<std.json.Value> = []
+        let efforts: Vec<str> = []
+        for model in catalog.models {
+            let details = mcode.j.fields([("name", .Str(model.name.clone())), ("_meta", model.meta.clone())])
+            models.push(mcode.j.put(details, "modelId", .Str(model.id.clone())))
+            choices.push(mcode.j.put(details, "value", .Str(model.id.clone())))
+            if model.id == catalog.current { efforts = model.efforts.clone() }
+        }
+        state.push("models", mcode.j.fields([
+            ("currentModelId", .Str(catalog.current.clone())), ("availableModels", mcode.j.arr(models)),
+        ]))
+        options.push(select_option("model", "Model", choices, "model", catalog.current))
+        if !efforts.is_empty() {
+            let selected = mcode.j.text(active.opts, "effort")
+            let current = if efforts.contains(selected) { selected } else { "auto" }
+            let levels: Vec<std.json.Value> = [mcode.j.fields([("value", .Str("auto")), ("name", .Str("Model default"))])]
+            for effort in efforts {
+                levels.push(mcode.j.fields([("value", .Str(effort.clone())), ("name", .Str(effort.clone()))]))
+            }
+            options.push(select_option("thinkingEffort", "Thinking effort", levels, "thought_level", current))
+        }
+    }
+    state.push("configOptions", mcode.j.arr(options))
+    state.finish()
+}
+
+// A bare ID is the public selector. Preserve a variant already chosen for
+// that model, including an override inherited from the active profile.
+priv fn echoed_model(active: Active, id: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let previous = mcode.j.text(active.opts, "model")
+    if previous.starts_with("$id#") { return previous }
+    let saved = mcode.j.text(active.session, "model")
+    if saved.starts_with("$id#") { return saved }
+    if !previous.is_empty() && !previous.contains("#") { return id.clone() }
+    let probe = mcode.j.put(active.opts, "effort", .Str(""))
+    let effective = mcode.j.text(mcode.config.resolve(probe), "sessionModel")
+    if !effective.starts_with("$id#") { return id.clone() }
+    let bare = mcode.j.put(probe, "model", .Str(id.clone()))
+    if previous.contains("#") || effective.ends_with("#none-thinking") ||
+        effective != mcode.j.text(mcode.config.resolve(bare), "sessionModel") {
+        return effective
+    }
+    id.clone()
+}
+
+priv fn choose_model(mut active: Active, id: str) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let catalog = model_catalog(mcode.config.snapshot(active.opts))
+    let hash = std.text.rfind(id, "#") ?? id.len()
+    let base = id[0..hash].clone()
+    if !catalog.models.any({ model => model.id == base }) {
+        fail invalid("Select a modelId from availableModels.")
+    }
+    let target = id.clone()
+    if hash < id.len() {
+        let variant = id[hash + 1..id.len()]
+        if variant != "thinking" && variant != "none-thinking" { fail invalid("Unsupported model variant.") }
+        // Resolve without the old effort. Forced modes override a conflicting
+        // suffix, so require an exact match before changing the session.
+        let probe = mcode.j.put(mcode.j.put(active.opts, "model", .Str(id.clone())), "effort", .Str(""))
+        if mcode.j.text(mcode.config.resolve(probe), "sessionModel") != id {
+            fail invalid("This model does not support the requested variant.")
+        }
+    } else if id == catalog.current {
+        target = echoed_model(active, id)
+    }
+    if id != catalog.current && target != mcode.j.text(active.opts, "model") {
+        active.opts = mcode.j.put(active.opts, "effort", .Str(""))
+    }
+    active.opts = mcode.j.put(active.opts, "model", .Str(target.clone()))
+    active.session = mcode.j.put(active.session, "model", .Str(target))
+}
+
+priv fn choose_effort(mut active: Active, level: str) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let catalog = model_catalog(mcode.config.snapshot(active.opts))
+    for model in catalog.models {
+        if catalog.current == model.id && !model.efforts.is_empty() && (level == "auto" || model.efforts.contains(level)) {
+            active.opts = mcode.j.put(active.opts, "effort", .Str(if level == "auto" { "" } else { level.clone() }))
+            if level != "auto" {
+                // A control change can be saved before the next inference.
+                // Resume validates effort against this exact logical model and variant.
+                let key = mcode.j.text(mcode.config.resolve(active.opts), "sessionModel")
+                if key == model.id || key.starts_with("${model.id}#") {
+                    active.opts = mcode.j.put(active.opts, "model", .Str(key.clone()))
+                    active.session = mcode.j.put(active.session, "model", .Str(key))
+                }
+            }
+            return
+        }
+    }
+    fail invalid("Unsupported thinking effort for this model.")
+}
+
+priv fn control_update(active: Active, sid: str, include_models: bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let state = controls(active)
+    let result = mcode.j.fields([("configOptions", mcode.j.get(state, "configOptions"))])
+    notify(sid, mcode.j.put(result, "sessionUpdate", .Str("config_option_update")))?
+    if include_models && state.get_view("models").is_some() {
+        mcode.j.put(result, "models", mcode.j.get(state, "models"))
+    } else { result }
+}
+
+priv fn change_control(mut active: Active, method: str, sid: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    if method == "session/set_mode" {
+        let mode = mcode.j.text(params, "modeId")
+        if mode != "default" && mode != "plan" { fail invalid("Unsupported session mode.") }
+        let plan = mode == "plan"
+        active.opts = mcode.j.put(active.opts, "plan", .Bool(plan))
+        let transition = if mcode.j.flag(active.session, "plan") == plan { "settled" } else { "next_prompt" }
+        let meta = mcode.j.fields([("minimax-code/transition", .Str(transition))])
+        return mcode.j.fields([("_meta", meta)])
+    }
+    if method == "session/set_model" {
+        choose_model(mut active, mcode.j.text(params, "modelId"))?
+    } else {
+        let value = mcode.j.text(params, "value")
+        match mcode.j.text(params, "configId") {
+            "model" => choose_model(mut active, value)?
+            "thinkingEffort" => choose_effort(mut active, value)?
+            "permissionMode" => fail invalid("ACP workspace permissions are set when launching the agent.")
+            _ => fail invalid("Unsupported session configuration option.")
+        }
+    }
+    if mcode.j.num(active.session, "revision") > 0 { commit(mut active)? }
+    control_update(active, sid, method == "session/set_model")?
+}

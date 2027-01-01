@@ -1,0 +1,379 @@
+namespace mcode.ui
+
+// Input is edited as UTF-8. Cursor positions are byte boundaries, display
+// positions are terminal cells. Keep the two separate for wide text and emoji.
+priv const INPUT_LIMIT: u64 = 1048576
+
+priv struct Editor {
+    text: str = "",
+    cursor: u64 = 0,
+    draft: str = "",
+    recall: u64 = 0,
+    escape: str = "",
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pasting: bool = false,
+    too_long: bool = false,
+}
+
+@derive(Copy)
+priv enum Key {
+    More,
+    Submit,
+    Cancel,
+    Quit,
+    TogglePlan,
+    ToggleSide,
+    Retry,
+    ClearScreen,
+}
+
+priv fn safe_text(text: str) -> str {
+    let clean = ""
+    for c in text.chars() {
+        if c == 10 || c == 9 || c >= 32 && !(c >= 127 && c <= 159) {
+            std.text.push_char(mut clean, c)
+        }
+    }
+    clean
+}
+
+priv fn single_line(text: str) -> str {
+    safe_text(text).replace("\n", "↵").replace("\t", " ")
+}
+
+priv fn insert(mut ed: Editor, value: str) {
+    if ed.text.len() + value.len() > INPUT_LIMIT {
+        ed.too_long = true
+        return
+    }
+    if ed.cursor == ed.text.len() {
+        ed.text.push(value)
+    } else {
+        ed.text = "${ed.text[0..ed.cursor]}$value${ed.text[ed.cursor..ed.text.len()]}"
+    }
+    ed.cursor += value.len()
+}
+
+priv fn remove(mut ed: Editor, left: u64, right: u64) {
+    ed.text = "${ed.text[0..left]}${ed.text[right..ed.text.len()]}"
+    ed.cursor = left
+}
+
+priv fn set_line(mut ed: Editor, text: str) {
+    ed.text = text.clone()
+    ed.cursor = text.len()
+}
+
+priv fn recall(mut ed: Editor, history: Vec<str>, older: bool) {
+    if older && ed.recall < history.len() {
+        if ed.recall == 0 { ed.draft = ed.text.clone() }
+        ed.recall += 1
+    } else if !older && ed.recall > 0 {
+        ed.recall -= 1
+    } else { return }
+    let text = if ed.recall == 0 { ed.draft.clone() } else { history[history.len() - ed.recall].clone() }
+    set_line(mut ed, text)
+}
+
+priv fn left(text: str, cursor: u64) -> u64 {
+    if cursor == 0 { 0 } else { std.text.prev_grapheme(text, cursor) }
+}
+
+priv fn right(text: str, cursor: u64) -> u64 {
+    if cursor == text.len() { cursor } else { std.text.next_grapheme(text, cursor) }
+}
+
+priv fn word_left(text: str, cursor: u64) -> u64 {
+    let i = cursor
+    while i > 0 && std.bytes.is_space(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && !std.bytes.is_space(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn word_right(text: str, cursor: u64) -> u64 {
+    let i = cursor
+    while i < text.len() && std.bytes.is_space(text.byte(i)) { i += 1 }
+    while i < text.len() && !std.bytes.is_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn candidates(prefix: str, commands: Vec<str>) -> Vec<str> {
+    let matches: Vec<str> = []
+    if !prefix.starts_with("/") || prefix.contains(" ") { return matches }
+    for cmd in commands {
+        if cmd.starts_with(prefix) { matches.push(cmd.clone()) }
+    }
+    matches
+}
+
+priv fn complete(mut ed: Editor, commands: Vec<str>) {
+    let matches = candidates(ed.text, commands)
+    if matches.is_empty() { return }
+    if matches.len() == 1 { set_line(mut ed, "${matches[0]} "); return }
+    let end = matches[0].len()
+    for cmd in matches {
+        while end > ed.text.len() && !cmd.starts_with(matches[0][0..end]) {
+            end = matches[0].floor_char_boundary(end - 1)
+        }
+    }
+    set_line(mut ed, matches[0][0..end].clone())
+}
+
+priv fn special(mut ed: Editor, history: Vec<str>, sequence: str) -> Key {
+    match sequence {
+        "[A" | "OA" => recall(mut ed, history, true),
+        "[B" | "OB" => recall(mut ed, history, false),
+        "[C" | "OC" => ed.cursor = right(ed.text, ed.cursor),
+        "[D" | "OD" => ed.cursor = left(ed.text, ed.cursor),
+        "[1;5C" | "f" => ed.cursor = word_right(ed.text, ed.cursor),
+        "[1;5D" | "b" => ed.cursor = word_left(ed.text, ed.cursor),
+        "[H" | "OH" | "[1~" | "[7~" => ed.cursor = 0,
+        "[F" | "OF" | "[4~" | "[8~" => ed.cursor = ed.text.len(),
+        "[3~" => {
+            let at = ed.cursor
+            let end = right(ed.text, at)
+            remove(mut ed, at, end)
+        },
+        "[Z" => return .TogglePlan,
+        "[47;5u" | "[27;5;47~" => return .ToggleSide,
+        "[13;2u" | "[27;2;13~" => insert(mut ed, "\n"),
+        "[200~" => { ed.pasting = true; ed.bytes.clear() },
+        _ => {},
+    }
+    .More
+}
+
+// Bracketed paste treats embedded newlines as data. A pasted command is
+// never submitted automatically. Keep the terminator across read boundaries.
+priv fn paste_byte(mut ed: Editor, byte: u8) {
+    let end = "\x1b[201~"
+    if byte == 27 || !ed.escape.is_empty() {
+        if byte == end.byte(ed.escape.len()) {
+            ed.escape.push(std.text.from_scalar(byte.to_u32()))
+            if ed.escape == end {
+                ed.escape = ""
+                ed.pasting = false
+                let block = ed.bytes.to_str() ?? ""
+                ed.bytes.clear()
+                let normalized = block.replace("\r\n", "\n").replace("\r", "\n")
+                insert(mut ed, safe_text(normalized))
+            }
+            return
+        }
+        ed.escape = ""
+        if byte == 27 { ed.escape = "\x1b"; return }
+    }
+    if ed.bytes.len() < INPUT_LIMIT { ed.bytes.push_byte(byte) } else { ed.too_long = true }
+}
+
+priv fn keystroke(mut ed: Editor, byte: u8, history: Vec<str>, commands: Vec<str>) -> Key {
+    if ed.pasting { paste_byte(mut ed, byte); return .More }
+    if byte == 27 { ed.escape = "\x1b"; ed.bytes.clear(); return .More }
+    if !ed.escape.is_empty() {
+        if byte >= 32 && byte < 127 {
+            ed.escape.push(std.text.from_scalar(byte.to_u32()))
+            if ed.escape == "\x1b[" || ed.escape == "\x1bO" ||
+                ed.escape.len() < 24 && byte < 64 { return .More }
+            let seq = ed.escape[1..ed.escape.len()].clone()
+            ed.escape = ""
+            return special(mut ed, history, seq)
+        }
+        ed.escape = ""
+    }
+    if byte >= 32 && byte != 127 {
+        ed.bytes.push_byte(byte)
+        let chunk = ed.bytes.to_str() ?? ""
+        if !chunk.is_empty() || ed.bytes.len() >= 4 {
+            ed.bytes.clear()
+            insert(mut ed, safe_text(chunk))
+        }
+        return .More
+    }
+    ed.bytes.clear()
+    let at = ed.cursor
+    let size = ed.text.len()
+    let before = left(ed.text, at)
+    let after = right(ed.text, at)
+    match byte {
+        1 => ed.cursor = 0,
+        2 => ed.cursor = before,
+        3 => return .Cancel,
+        4 => {
+            if size == 0 { return .Quit }
+            remove(mut ed, at, after)
+        },
+        5 => ed.cursor = size,
+        6 => ed.cursor = after,
+        8 | 127 => remove(mut ed, before, at),
+        9 => complete(mut ed, commands),
+        10 => insert(mut ed, "\n"),
+        13 => return .Submit,
+        11 => remove(mut ed, at, size),
+        12 => return .ClearScreen,
+        14 => recall(mut ed, history, false),
+        16 => recall(mut ed, history, true),
+        18 => return .Retry,
+        31 => return .ToggleSide,
+        21 => remove(mut ed, 0, at),
+        23 => {
+            let start = word_left(ed.text, at)
+            remove(mut ed, start, at)
+        },
+        _ => {},
+    }
+    .More
+}
+
+priv fn fit(text: str, width: u64) -> str {
+    let at: u64 = 0
+    let cells: u64 = 0
+    while at < text.len() {
+        let next = right(text, at)
+        let w = std.text.grapheme_width(text[at..next])
+        if cells + w > width { break }
+        cells += w
+        at = next
+    }
+    text[0..at].clone()
+}
+
+priv fn redraw(ed: Editor, prompt: str, width: u64, commands: Vec<str>, color: bool) -> str {
+    // The prompt occupies two cells. Leave a guard cell to avoid autowrap.
+    let room = if width > 4 { width - 3 } else { 1 }
+    let start = ed.cursor
+    let cells: u64 = 0
+    while start > 0 {
+        let prior = left(ed.text, start)
+        let w = std.text.str_width(single_line(ed.text[prior..start]))
+        if cells + w > room { break }
+        cells += w
+        start = prior
+    }
+    let before = single_line(ed.text[start..ed.cursor])
+    let suffix = single_line(ed.text[ed.cursor..ed.text.len()])
+    let tail = fit(suffix, room - cells)
+    let used = std.text.str_width(tail)
+    let hint = ""
+    if ed.cursor == ed.text.len() && ed.text.starts_with("/") && cells + 3 < room {
+        let matches = candidates(ed.text, commands)
+        if matches.len() == 1 {
+            hint = matches[0][ed.text.len()..matches[0].len()].clone()
+        } else if !matches.is_empty() {
+            hint = "   ${std.text.join(matches, "  ")}"
+        }
+    }
+    hint = fit(hint, room - cells - used)
+    let retreat = used + std.text.str_width(hint)
+    let out = "\r\x1b[2K$prompt$before$tail"
+    if !hint.is_empty() {
+        if color { out.push("\x1b[2m$hint\x1b[0m") } else { out.push(hint) }
+    }
+    if retreat > 0 { out.push("\x1b[${retreat}D") }
+    out
+}
+
+priv struct Input {
+    side: bool = false,
+    retry: bool = false,
+    interrupted: bool = false,
+    history: Vec<str> = [],
+    draft: str = "",
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    lines: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: INPUT_LIMIT }),
+}
+
+priv fn remember(mut input: Input, text: str) {
+    if text.is_empty() || text.len() > 16384 { return }
+    let n = input.history.len()
+    if n > 0 && input.history[n - 1] == text { return }
+    if n >= 200 { input.history = input.history.slice(n - 199, n) }
+    input.history.push(text.clone())
+}
+
+priv fn search_history(mut ed: Editor, history: Vec<str>) {
+    if ed.recall == 0 { ed.draft = ed.text.clone() }
+    let query = std.text.ascii_lower_str(ed.draft)
+    let offset = ed.recall
+    while offset < history.len() {
+        offset += 1
+        let text = history[history.len() - offset]
+        if query.is_empty() || std.text.ascii_lower_str(text).contains(query) {
+            ed.recall = offset
+            set_line(mut ed, text)
+            return
+        }
+    }
+}
+
+priv fn raw_line(mut input: Input, prompt: str, commands: Vec<str>, color: bool) -> Option<str>
+    needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let saved = std.sys.Tty.raw_mode(fd)?
+    defer { let _ = try std.sys.Tty.restore(fd, saved) }
+    std.sys.Stdio.write_out("\x1b[?2004h")?
+    defer { let _ = try std.sys.Stdio.write_out("\x1b[?2004l") }
+    let ed = Editor {}
+    set_line(mut ed, input.draft)
+    input.draft = ""
+    loop {
+        if !ed.pasting {
+            let width = try { std.sys.Tty.winsize(fd)?.cols.to_u64() } catch { std.sys.IoError { .. } => 80 }
+            std.sys.Stdio.write_out(redraw(ed, prompt, width, commands, color))?
+        }
+        if input.pending.is_empty() && std.sys.Stdio.read_in(mut input.pending)? == 0 { return .None }
+        let count = input.pending.len()
+        for i in 0..count {
+            let key = keystroke(mut ed, input.pending.byte(i), input.history, commands)
+            if key is .More { continue }
+            if key is .ClearScreen { std.sys.Stdio.write_out("\x1b[2J\x1b[H")?; continue }
+            if key is .Retry && (!input.retry || !ed.text.is_empty()) {
+                search_history(mut ed, input.history)
+                continue
+            }
+            input.pending.consume(i + 1)
+            std.sys.Stdio.write_out("\r\x1b[2K")?
+            if key is .Quit { return .None }
+            if key is .Cancel {
+                input.pending.clear()
+                input.interrupted = ed.text.is_empty()
+                if input.side && ed.text.is_empty() { return .Some("/close-side") }
+                return .Some("")
+            }
+            if key is .ToggleSide {
+                input.draft = ed.text.clone()
+                return if input.side { .Some("/parent") } else { .Some("/btw") }
+            }
+            if key is .Retry { return .Some("/retry") }
+            if key is .TogglePlan {
+                input.draft = ed.text.clone()
+                return .Some("/plan")
+            }
+            if ed.too_long {
+                std.sys.Stdio.write_out("Input exceeds 1 MiB. Shorten it or use a file.\r\n")?
+                return .Some("")
+            }
+            std.sys.Stdio.write_out("$prompt${single_line(ed.text)}\r\n")?
+            return .Some(ed.text.clone())
+        }
+        input.pending.clear()
+    }
+}
+
+priv fn next_line(mut input: Input, prompt: str, commands: Vec<str>, raw: bool, color: bool) -> Option<str>
+    needs { std.sys.Stdio, std.sys.Tty } {
+    input.interrupted = false
+    if raw {
+        return raw_line(mut input, prompt, commands, color) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Terminal input failed (${kind.message()}).")
+                .None
+            },
+        }
+    }
+    input.lines.next_line() catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Input failed (${kind.message()})."); .None },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Input must be UTF-8."); .None },
+        std.io.TooLong { .. } => { std.sys.Stdio.eprintln("Input exceeds 1 MiB."); .None },
+    }
+}

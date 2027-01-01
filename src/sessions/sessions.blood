@@ -1,0 +1,414 @@
+namespace mcode.sessions
+
+// Versioned snapshots live separately from the TypeScript runtime's database.
+// The hash is a directory index only. We always compare the full workspace path.
+priv const MAX_BYTES: u64 = 64 * 1024 * 1024
+priv const FORMAT: u64 = 1
+
+priv fn problem(code: str, message: str) -> std.json.Value {
+    mcode.j.fields([("code", .Str(code.clone())), ("error", .Str(message.clone()))])
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { ns.to_u64() / 1000000 } else { 0 }
+}
+
+priv fn allowed_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 100 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+            c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn workspace(opts: std.json.Value) -> str {
+    let path = mcode.j.text(opts, "cwd")
+    if !std.path.is_abs(path) || path.contains("\x00") { return "" }
+    std.path.normalize(path)
+}
+
+priv fn ensure_dir(path: str, create: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if create {
+        std.sys.Fs.create_dir_mode(path, 0o700) catch {
+            std.sys.IoError { kind, path: at } => {
+                if !(kind is .Exists) { fail std.sys.io(kind, at) }
+            },
+        }
+    }
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    if std.os.target_os() < 2 && (st.mode & 0o022) != 0 { fail std.sys.io(.Denied, path) }
+}
+
+priv fn directory(opts: std.json.Value, create: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = mcode.j.text(opts, "dataDir")
+    let cwd = workspace(opts)
+    if root.is_empty() || root.contains("\x00") || cwd.is_empty() { fail std.sys.io(.Invalid, root) }
+    // Check components before descending, including links hidden by a final
+    // slash or dot. Only missing parents are ours to create or restrict.
+    let walk = std.path.resolve_start_in(std.path.host_flavor(), "", root)
+    while std.path.resolve_next(mut walk) is .Some(path) {
+        if path == root { break }
+        let st = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if !create || !(kind is .NotFound) { fail std.sys.io(kind, path) }
+                ensure_dir(path, true)?
+                continue
+            },
+        }
+        if !(st.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    }
+    ensure_dir(root, create)?
+    let app = std.path.join(root, "miniblood")
+    let store = std.path.join(app, "sessions")
+    let key = std.text.fmt_hex_u64(std.hash.fnv1a(cwd), 16)
+    let name = if mcode.j.flag(opts, "bunny") { "bunny-$key" } else { key.clone() }
+    let dir = std.path.join(store, name)
+    ensure_dir(app, create)?
+    ensure_dir(store, create)?
+    ensure_dir(dir, create)?
+    dir
+}
+
+pub fn fresh(cwd: str) -> std.json.Value needs { std.sys.Clock, std.sys.Random } {
+    let id = std.Uuid.v7() catch {
+        std.os.Errno { .. } => return problem("SESSION_CREATE_FAILED", "Could not generate a session ID."),
+    }
+    let ts = now()
+    mcode.j.fields([
+        ("version", mcode.j.n(FORMAT)), ("id", .Str(id.text())), ("cwd", .Str(cwd.clone())),
+        ("createdAt", mcode.j.n(ts)), ("updatedAt", mcode.j.n(ts)), ("revision", mcode.j.n(0)),
+        ("messages", mcode.j.arr([])), ("resumed", .Bool(false)),
+    ])
+}
+
+// The first line is used only as a label. Keep the unaltered text in messages.
+priv fn short_title(s: str) -> str {
+    let end = std.num.min(s.find("\n") ?? s.len(), 100)
+    let cut = s.floor_char_boundary(end)
+    let t = s[0..cut].trim()
+    if cut < s.len() { "${t}…" } else { t }
+}
+
+priv fn title(session: std.json.Value) -> str {
+    let explicit = mcode.j.text(session, "title")
+    if !explicit.is_empty() { return explicit }
+    for msg in mcode.j.list(mcode.j.get(session, "messages")) {
+        if mcode.j.text(msg, "role") == "user" {
+            let text = mcode.j.text(msg, "content").trim()
+            if !text.is_empty() { return short_title(text) }
+            for part in mcode.j.list(mcode.j.get(msg, "content")) {
+                let body = mcode.j.text(part, "text").trim()
+                if mcode.j.text(part, "type") == "text" && !body.is_empty() { return short_title(body) }
+            }
+        }
+    }
+    let objective = mcode.j.text(mcode.j.get(session, "goal"), "objective")
+    if !objective.is_empty() { return short_title(objective) }
+    "Untitled"
+}
+
+priv fn valid_record(record: std.json.Value, id: str, cwd: str) -> bool {
+    if mcode.j.num(record, "version") != FORMAT || mcode.j.num(record, "revision") == 0 ||
+        mcode.j.text(record, "id") != id || mcode.j.text(record, "cwd") != cwd ||
+        !mcode.j.get(record, "messages").is_array() { return false }
+    for msg in mcode.j.list(mcode.j.get(record, "messages")) {
+        let role = mcode.j.text(msg, "role")
+        if role != "user" && role != "assistant" && role != "tool" && role != "system" { return false }
+        let content = mcode.j.get(msg, "content")
+        if !content.is_str() && !content.is_array() && !(role == "assistant" &&
+            mcode.j.get(msg, "tool_calls").is_array()) { return false }
+    }
+    true
+}
+
+priv fn load(dir: str, id: str, cwd: str) -> std.json.Value needs { std.sys.Fs } {
+    if !allowed_id(id) { return problem("INVALID_SESSION", "Invalid session ID.") }
+    let path = std.path.join(dir, "${id}.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return problem("SESSION_NOT_FOUND", "Session $id was not found in this workspace.")
+            }
+            return problem("SESSION_READ_FAILED", "Cannot read session $id (${kind.message()}).")
+        },
+    }
+    let data = std.json.Value.parse_bytes(bytes) ?? .Null
+    if !valid_record(data, id, cwd) {
+        return problem("INVALID_SESSION", "Session $id is corrupt, unsupported, or belongs to a different workspace.")
+    }
+    let clean = snapshot(data, mcode.j.num(data, "revision"), mcode.j.num(data, "updatedAt"))
+    mcode.j.put(clean, "resumed", .Bool(true))
+}
+
+// Runtime metadata must not become an accidental second configuration store.
+// Only retain the model identity, including when reading older snapshots that
+// contain a provider object. User messages and tool transcripts remain intact.
+priv fn model_id(value: std.json.Value) -> str {
+    if value.is_str() { return mcode.j.strval(value) }
+    let provider = mcode.j.text(value, "providerId")
+    let model = mcode.j.text(value, "modelId")
+    if provider.is_empty() || model.is_empty() { return "" }
+    "$provider/$model"
+}
+
+// Keep model-advertised levels and aliases in the spelling the catalog
+// expects. Both loading a snapshot and forking a live session project the
+// scalar independently, so private configuration can never be copied here.
+priv fn effort_level(session: std.json.Value) -> str {
+    let level = mcode.j.text(session, "effort")
+    match level {
+        "default" | "none" | "none-thinking" | "off" | "disabled" | "on" | "thinking" |
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => level,
+        _ => "",
+    }
+}
+
+priv fn snapshot(session: std.json.Value, revision: u64, updated: u64) -> std.json.Value {
+    let record = std.json.object()
+    record.push("version", mcode.j.n(mcode.j.num(session, "version")))
+    record.push("createdAt", mcode.j.n(mcode.j.num(session, "createdAt")))
+    record.push("updatedAt", mcode.j.n(updated))
+    let fraction = mcode.j.num(session, "updatedSubMs")
+    if fraction > 0 && fraction < 1_000_000 { record.push("updatedSubMs", mcode.j.n(fraction)) }
+    record.push("revision", mcode.j.n(revision))
+    record.push("title", .Str(title(session)))
+    for key in ["id", "cwd", "parentId", "planText", "spaceId"] {
+        let v = mcode.j.text(session, key)
+        if !v.is_empty() { record.push(key, .Str(v.clone())) }
+    }
+    if mcode.j.get(session, "plan").is_bool() { record.push("plan", mcode.j.get(session, "plan")) }
+    let model = model_id(mcode.j.get(session, "model"))
+    if !model.is_empty() { record.push("model", .Str(model)) }
+    if mcode.j.flag(session, "archived") { record.push("archived", .Bool(true)) }
+    let effort = effort_level(session)
+    if !effort.is_empty() { record.push("effort", .Str(effort)) }
+    let usage = mcode.j.get(session, "usage")
+    if usage.is_object() {
+        let counts = std.json.object()
+        for key in ["inputTokens", "outputTokens", "reasoningTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"] {
+            if mcode.j.get(usage, key).as_u64() is .Some(n) { counts.push(key, mcode.j.n(n)) }
+        }
+        record.push("usage", counts.finish())
+    }
+    let goal = mcode.j.get(session, "goal")
+    let objective = mcode.j.text(goal, "objective")
+    if !objective.is_empty() {
+        let status = match mcode.j.text(goal, "status") {
+            "complete" => "complete", "blocked" => "blocked", _ => "paused",
+        }
+        let target = std.json.object()
+        target.push("objective", .Str(objective))
+        target.push("status", .Str(status))
+        for key in ["tokenBudget", "usedTokens", "turns"] {
+            target.push(key, mcode.j.n(mcode.j.num(goal, key)))
+        }
+        record.push("goal", target.finish())
+    }
+    let todos = mcode.j.get(session, "todos")
+    if todos.is_array() {
+        let items: Vec<std.json.Value> = []
+        for todo in mcode.j.list(todos) {
+            let item = std.json.object()
+            for key in ["content", "status", "priority"] {
+                item.push(key, .Str(mcode.j.text(todo, key)))
+            }
+            items.push(item.finish())
+        }
+        record.push("todos", mcode.j.arr(items))
+    }
+    record.push("messages", mcode.j.get(session, "messages"))
+    record.finish()
+}
+
+priv fn summary(session: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["id", "cwd", "createdAt", "updatedAt", "updatedSubMs", "model", "parentId", "revision"] {
+        let v = mcode.j.get(session, key)
+        if !v.is_null() { out.push(key, v) }
+    }
+    out.push("title", .Str(title(session)))
+    out.finish()
+}
+
+priv fn newest(a: std.json.Value, b: std.json.Value) -> Ordering {
+    let t1 = mcode.j.num(a, "updatedAt")
+    let t2 = mcode.j.num(b, "updatedAt")
+    if t1 > t2 { return .Less }
+    if t1 < t2 { return .Greater }
+    let n1 = mcode.j.num(a, "updatedSubMs")
+    let n2 = mcode.j.num(b, "updatedSubMs")
+    if n1 > n2 { return .Less }
+    if n1 < n2 { return .Greater }
+    let i1 = mcode.j.text(a, "id")
+    let i2 = mcode.j.text(b, "id")
+    if i1 > i2 { .Less } else if i1 < i2 { .Greater } else { .Equal }
+}
+
+priv fn scan(dir: str, cwd: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<std.json.Value> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let id = entry.name[0..entry.name.len() - 5]
+        let s = load(dir, id, cwd)
+        if mcode.j.text(s, "error").is_empty() && !mcode.j.flag(s, "archived") {
+            items.push(summary(s))
+        }
+    }
+    items.sort_by { a, b => newest(a, b) }
+    items
+}
+
+pub fn list(opts: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let dir = directory(opts, false) ?? ""
+    if dir.is_empty() { return [] }
+    scan(dir, workspace(opts)) ?? []
+}
+
+pub fn open(opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cwd = workspace(opts)
+    if cwd.is_empty() { return problem("INVALID_WORKSPACE", "Session workspace must be an absolute path.") }
+    let id = mcode.j.text(opts, "session")
+    let last = mcode.j.flag(opts, "continued")
+    if id.is_empty() && !last { return fresh(cwd) }
+    if !id.is_empty() && !allowed_id(id) { return problem("INVALID_SESSION", "Invalid session ID.") }
+    if !id.is_empty() && last { return problem("INVALID_SESSION", "Choose either --continue or --session.") }
+    if mcode.j.text(opts, "mode") == "lightweight" {
+        return problem("INVALID_SESSION", "Lightweight sessions do not use saved history.")
+    }
+    let missing = if last {
+        "No active session exists for this workspace. Omit --continue to start a new one."
+    } else {
+        "Session $id was not found in this workspace."
+    }
+    let dir = directory(opts, false) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return problem("SESSION_NOT_FOUND", missing) }
+            return problem("SESSION_READ_FAILED", "Cannot access the session directory (${kind.message()}).")
+        },
+    }
+    if last {
+        let all = scan(dir, cwd) catch {
+            std.sys.IoError { kind, .. } => return problem("SESSION_READ_FAILED", "Cannot list sessions (${kind.message()})."),
+        }
+        if all.is_empty() { return problem("SESSION_NOT_FOUND", missing) }
+        id = mcode.j.text(all[0], "id")
+    }
+    let result = load(dir, id, cwd)
+    if mcode.j.flag(result, "archived") { return problem("SESSION_ARCHIVED", "Session $id is archived.") }
+    result
+}
+
+priv struct Commit {
+    published: bool = false,
+    error: str = "",
+}
+
+priv fn write_atomic(path: str, raw: str) -> Commit needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    std.sys.AtomicFile.write_all(file, raw) catch {
+        std.sys.IoError { kind, path: source } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.io(kind, source)
+        },
+    }
+    std.sys.AtomicFile.commit_durable_staged(move file, .Stable) catch {
+        err => {
+            if err.is_published() {
+                return Commit { published: true, error: "Session was saved but the directory could not be synced to disk." }
+            }
+            fail std.sys.AtomicCommitError.into_io_error(move err)
+        },
+    }
+    Commit { published: true }
+}
+
+priv fn persist(dir: str, session: std.json.Value) -> Commit needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = mcode.j.text(session, "id")
+    let path = std.path.join(dir, "${id}.json")
+    let rev = mcode.j.num(session, "revision")
+    if std.sys.Fs.exists(path)? {
+        let before = load(dir, id, mcode.j.text(session, "cwd"))
+        if !mcode.j.text(before, "error").is_empty() { return Commit { error: mcode.j.text(before, "error") } }
+        if mcode.j.num(before, "revision") != rev - 1 {
+            return Commit { error: "Session $id changed in another process. Use /fork to keep this conversation separately." }
+        }
+    } else if rev != 1 {
+        return Commit { error: "Session $id disappeared during this turn. Use /fork to preserve the conversation." }
+    }
+    let raw = std.json.encode(session)
+    if raw.len() > MAX_BYTES { return Commit { error: "Session exceeds the 64 MiB snapshot limit. Use /compact and retry." } }
+    write_atomic(path, raw)?
+}
+
+// Lock only the compare-and-replace operation so two processes can run turns
+// concurrently, but one cannot silently overwrite a turn saved by the other.
+pub fn checkpoint(mut session: std.json.Value, opts: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if mcode.j.text(opts, "mode") == "lightweight" { return "" }
+    let id = mcode.j.text(session, "id")
+    let cwd = workspace(opts)
+    if !allowed_id(id) || cwd.is_empty() || cwd != mcode.j.text(session, "cwd") ||
+        mcode.j.num(session, "revision") == std.u64.MAX { return "Invalid session or workspace." }
+    let dir = directory(opts, true) catch {
+        std.sys.IoError { kind, .. } => return "Cannot create a private session directory (${kind.message()}).",
+    }
+    // Keep public timestamps in milliseconds, but distinguish quick
+    // successive writes for --continue even when an older UUID was saved last.
+    let ns = std.time.wall_ns()
+    let stamp = if ns > 0 { ns.to_u64() } else { 0 }
+    let next = snapshot(session, mcode.j.num(session, "revision") + 1, stamp / 1_000_000)
+    next = mcode.j.put(next, "updatedSubMs", mcode.j.n(stamp % 1_000_000))
+    if !valid_record(next, id, cwd) { return "Cannot save malformed history." }
+    let result = std.sys.Fs.with_lock(std.path.join(dir, ".lock"), .Exclusive) {
+        persist(dir, next)?
+    } catch {
+        std.sys.IoError { kind, .. } => return "Cannot save session $id (${kind.message()}).",
+    }
+    // A parent directory sync can fail after rename has made the next
+    // revision visible. Match that revision before returning the warning.
+    if result.published { session = mcode.j.put(next, "resumed", .Bool(true)) }
+    result.error.clone()
+}
+
+// One-shot API for headless CLI. Use checkpoint for multiple updates in a process.
+pub fn save(session: std.json.Value, opts: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let current = session.clone()
+    checkpoint(mut current, opts)
+}
+
+// A fork starts its own revision sequence and usage accounting. Referencing
+// the parent by ID keeps that snapshot independently resumable.
+pub fn branch(session: std.json.Value, label: str) -> std.json.Value needs { std.sys.Random, std.sys.Clock } {
+    let child = fresh(mcode.j.text(session, "cwd"))
+    if !mcode.j.text(child, "error").is_empty() { return child }
+    let effort = effort_level(session)
+    if !effort.is_empty() { child = mcode.j.put(child, "effort", .Str(effort)) }
+    let model = model_id(mcode.j.get(session, "model"))
+    if !model.is_empty() { child = mcode.j.put(child, "model", .Str(model)) }
+    for key in ["messages", "todos", "plan", "planText"] {
+        let v = mcode.j.get(session, key)
+        if !v.is_null() { child = mcode.j.put(child, key, v) }
+    }
+    child = mcode.j.put(child, "parentId", mcode.j.get(session, "id"))
+    let name = if label.is_empty() { "Fork of ${title(session)}" } else { label.clone() }
+    mcode.j.put(child, "title", .Str(short_title(name)))
+}
+
+// Slice at user turns so a tool call and its results always move together.
+pub fn rewind(session: std.json.Value, turns: u64) -> std.json.Value {
+    let messages = mcode.j.list(mcode.j.get(session, "messages"))
+    let index = messages.len()
+    let remaining = turns
+    while index > 0 && remaining > 0 {
+        index -= 1
+        if mcode.j.text(messages[index], "role") == "user" { remaining -= 1 }
+    }
+    if remaining != 0 || turns == 0 { return problem("INVALID_TURN", "No such turn in this session.") }
+    let next = mcode.j.put(session, "messages", mcode.j.arr(messages.slice(0, index)))
+    next = mcode.j.put(next, "todos", .Null)
+    mcode.j.put(next, "planText", .Null)
+}

@@ -1,0 +1,247 @@
+namespace mcode.mcp
+
+// An operation owns a fresh process, one outstanding request at a time, and
+// one deadline including startup, negotiation, pagination and invocation.
+priv const MAX_FRAME: u64 = 1_048_576
+priv const MAX_INPUT: u64 = 2_097_152
+priv const MAX_REQUEST: u64 = 131_072
+priv const MAX_LISTED: u64 = 256
+
+priv struct Wire {
+    end: u64,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    received: u64 = 0,
+    frames: u64 = 0,
+    next_id: u64 = 1,
+}
+
+priv struct Call {
+    name: str,
+    arguments: std.json.Value,
+    schema: std.json.Value,
+    binding: str,
+}
+
+priv struct Reply {
+    value: std.json.Value,
+    binding: str,
+}
+
+priv fn remaining(end: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    if std.tasks.scope_cancelled() { fail problem("MCP operation cancelled.") }
+    let now = std.sys.Clock.now()
+    if now >= end { fail problem("MCP server timed out.") }
+    end - now
+}
+
+priv fn io_problem(kind: std.sys.IoKind) -> Problem {
+    if kind is .TimedOut { return problem("MCP server timed out.") }
+    problem("MCP transport failed (${kind.message()}).")
+}
+
+priv fn send(mut child: std.sys.IoChild, message: std.json.Value, end: u64)
+    needs { std.sys.Clock } fails { Problem } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(std.json.encode(message))
+    frame.push_byte('\n')
+    if frame.len() > MAX_REQUEST { fail problem("MCP request exceeds 128 KiB.") }
+    let offset: u64 = 0
+    // write_all can buffer arbitrary stdout while waiting for the server to
+    // read stdin. A bounded nonblocking write avoids that hidden allocation.
+    while offset < frame.len() {
+        let left = remaining(end)?
+        let n = child.write_some(frame.view_range(offset, frame.len())) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 1_000_000).to_i64() })
+                    continue
+                }
+                fail io_problem(kind)
+            },
+        }
+        if n == 0 { fail problem("MCP server closed stdin.") }
+        offset += n
+    }
+}
+
+priv fn receive(mut child: std.sys.IoChild, mut wire: Wire) -> std.json.Value
+    needs { std.sys.Clock } fails { Problem } {
+    if wire.frames >= 128 { fail problem("Too many MCP messages in one operation.") }
+    wire.frames += 1
+    let start: u64 = 0
+    loop {
+        let left = remaining(wire.end)?
+        let len = wire.pending.len()
+        let at = std.bytes.find_byte(wire.pending.view_of(), start, len, '\n')
+        if at > MAX_FRAME { fail problem("MCP message exceeds 1 MiB.") }
+        if at < len {
+            let frame = std.json.Value.parse_bytes(wire.pending.view_range(0, at)) catch {
+                std.json.Bad { .. } => fail problem("Invalid JSON from MCP server."),
+            }
+            wire.pending.consume(at + 1)
+            if mcode.j.text(frame, "jsonrpc") != "2.0" { fail problem("Invalid MCP JSON-RPC envelope.") }
+            return frame
+        }
+        start = len
+        let n = child.read_stdout_within(mut wire.pending, left) catch {
+            std.sys.IoError { kind, .. } => fail io_problem(kind),
+        }
+        if n == 0 { fail problem("MCP server closed stdout before replying.") }
+        wire.received += n
+        if wire.received > MAX_INPUT { fail problem("MCP output exceeds 2 MiB.") }
+    }
+}
+
+priv fn answer_request(mut child: std.sys.IoChild, message: std.json.Value, end: u64)
+    needs { std.sys.Clock } fails { Problem } {
+    let method = mcode.j.text(message, "method")
+    if method.is_empty() || message.get_view("result").is_some() || message.get_view("error").is_some() {
+        fail problem("Invalid MCP server request.")
+    }
+    // Notifications have no ID and require no reply.
+    let .Some(id) = message.get_view("id") else { return }
+    if !id.is_number() && !id.is_str() { fail problem("Invalid MCP server request ID.") }
+    let reply = mcode.j.fields([("jsonrpc", .Str("2.0")), ("id", mcode.j.get(message, "id"))])
+    if method == "ping" {
+        reply = mcode.j.put(reply, "result", mcode.j.obj())
+    } else {
+        reply = mcode.j.put(reply, "error", mcode.j.parse(r#"{"code":-32601,"message":"Method not found"}"#))
+    }
+    send(mut child, reply, end)?
+}
+
+priv fn request(mut child: std.sys.IoChild, mut wire: Wire, method: str, params: std.json.Value)
+    -> std.json.Value needs { std.sys.Clock } fails { Problem } {
+    let id = wire.next_id
+    wire.next_id += 1
+    let message = mcode.j.fields([
+        ("jsonrpc", .Str("2.0")), ("id", mcode.j.n(id)),
+        ("method", .Str(method.clone())), ("params", params.clone()),
+    ])
+    send(mut child, message, wire.end)?
+    loop {
+        let frame = receive(mut child, mut wire)?
+        if frame.get_view("method").is_some() {
+            answer_request(mut child, frame, wire.end)?
+            continue
+        }
+        if mcode.j.get(frame, "id") != mcode.j.n(id) {
+            fail problem("MCP $method returned a mismatched response ID.")
+        }
+        if frame.get_view("error") is .Some(error) {
+            // Diagnostics may reach a model. A server's free-form error, raw
+            // stderr, and error.data can contain config and credentials.
+            if mcode.j.get(error, "code").as_i64() is .Some(code) {
+                fail problem("MCP $method failed with JSON-RPC error $code.")
+            }
+            fail problem("MCP $method returned an invalid JSON-RPC error.")
+        }
+        let result = mcode.j.get(frame, "result")
+        if !result.is_object() { fail problem("Invalid MCP $method response.") }
+        return result
+    }
+}
+
+priv fn initialize(mut child: std.sys.IoChild, mut wire: Wire) needs { std.sys.Clock } fails { Problem } {
+    let params = mcode.j.parse(r#"{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"mcode","version":"0.1.0"}}"#)
+    let reply = request(mut child, mut wire, "initialize", params)?
+    let version = mcode.j.text(reply, "protocolVersion")
+    if version != "2025-11-25" && version != "2025-06-18" && version != "2025-03-26" && version != "2024-11-05" {
+        fail problem("Unsupported MCP protocol version.")
+    }
+    if !mcode.j.get(reply, "capabilities").is_object() { fail problem("Missing MCP server capabilities.") }
+    let notification = mcode.j.parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    send(mut child, notification, wire.end)?
+}
+
+priv fn list_tools(mut child: std.sys.IoChild, mut wire: Wire) -> std.json.Value
+    needs { std.sys.Clock } fails { Problem } {
+    let listed: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    let cursors: Vec<str> = []
+    let params = mcode.j.obj()
+    for page in 0..16 {
+        let result = request(mut child, mut wire, "tools/list", params)?
+        let items = mcode.j.get(result, "tools")
+        if !items.is_array() { fail problem("Invalid MCP tools/list response.") }
+        if listed.len() + items.len() > MAX_LISTED { fail problem("MCP tools/list exceeds 256 tools.") }
+        for item in mcode.j.list(items) {
+            let name = mcode.j.text(item, "name")
+            if !valid_tool_name(name) || names.contains(name) { fail problem("Invalid or duplicate MCP tool name.") }
+            let schema = mcode.j.get(item, "inputSchema")
+            // Reject duplicate members before projecting a schema, including
+            // ambiguous name or inputSchema fields on the containing tool.
+            if !schema.is_object() || mcode.j.text(schema, "type") != "object" || !unique_members(item, 0) {
+                fail problem("Invalid MCP tool input schema.")
+            }
+            names.push(name)
+            listed.push(item.clone())
+        }
+        let .Some(cursor) = result.get_view("nextCursor") else { return mcode.j.arr(listed) }
+        let .Str(value) = cursor else { fail problem("Invalid MCP tools/list cursor.") }
+        if value.is_empty() || value.len() > 4096 || cursors.contains(value) {
+            fail problem("Invalid or repeated MCP tools/list cursor.")
+        }
+        cursors.push(value.clone())
+        params = mcode.j.fields([("cursor", .Str(value.clone()))])
+    }
+    fail problem("MCP tools/list exceeds 16 pages.")
+}
+
+// Both definitions were checked for unique members by list_tools. Object
+// order and numeric spelling can vary across launches. A comparison that
+// exceeds the shared JSON traversal budget must never authorize a call.
+priv fn same_schema(expected: std.json.Value, actual: std.json.Value) -> bool {
+    let fuel: u64 = 1_000_000
+    let before = mcode.j.semantic_key(expected, 0, mut fuel)
+    if fuel == 0 { return false }
+    let after = mcode.j.semantic_key(actual, 0, mut fuel)
+    fuel > 0 && before == after
+}
+
+priv fn run_server(server: Server, opts: std.json.Value, call: Option<Call>, deadline: u64)
+    -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let limit = remaining(deadline)?
+    if server.timeout_ms > 0 {
+        limit = std.num.min(limit, std.num.min(server.timeout_ms, 120_000) * 1_000_000)
+    }
+    let wire = Wire { end: std.num.min(deadline, std.sys.Clock.now() + limit) }
+    let cmd = child_command(server, opts)?
+    let binding = launch_binding(server, opts, cmd)?
+    if call is .Some(expected) {
+        if binding != expected.binding { fail problem("MCP server launch settings changed since discovery.") }
+    }
+    cmd.timeout_ns = remaining(wire.end)?
+    let options = std.sys.SpawnOptions.piped()
+    // Never mix server logs with protocol frames or buffer unbounded stderr.
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => fail problem("Could not start MCP server (${kind.message()})."),
+    }
+    // Also terminates descendants of a reaped leader in the owned process group.
+    defer std.sys.IoChild.abort(move child)
+    initialize(mut child, mut wire)?
+    let tools = list_tools(mut child, mut wire)?
+    let result = tools.clone()
+    if call is .Some(invocation) {
+        // Reconfirm the selected raw identity before every invocation. Do not
+        // infer a server or tool by splitting a provider-visible name.
+        let found = for item in mcode.j.list(tools) {
+            if mcode.j.text(item, "name") == invocation.name &&
+                same_schema(invocation.schema, mcode.j.get(item, "inputSchema")) {
+                break true
+            }
+        } else { false }
+        if !found { fail problem("MCP tool or input schema changed since discovery.") }
+        let params = mcode.j.fields([("name", .Str(invocation.name.clone())), ("arguments", invocation.arguments.clone())])
+        result = request(mut child, mut wire, "tools/call", params)?
+    }
+    child.close_stdin()
+    // Give well-behaved servers a short EOF shutdown window. try_wait does
+    // not drain unbounded extra output into a hidden buffer.
+    for i in 0..100 {
+        if std.sys.Clock.now() >= wire.end || (child.try_wait() ?? .None).is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    Reply { value: result, binding }
+}

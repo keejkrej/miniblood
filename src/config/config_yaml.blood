@@ -1,0 +1,80 @@
+namespace mcode.config
+
+// Resolve YAML using the core schema. Bound the expanded document as well as
+// the source, so a short sequence of aliases cannot build an unbounded tree.
+priv const INPUT_LIMIT: u64 = 8_388_608
+
+@derive(Copy)
+priv struct Budget {
+    aliases: u64 = 2_048,
+    nodes: u64 = 100_000,
+    bytes: u64 = 16_777_216,
+}
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId, mut budget: Budget) -> std.json.Value fails { std.Malformed } {
+    let len = doc.as_bytes(id).len()
+    if len > budget.bytes { fail std.Malformed { at: 0 } }
+    budget.bytes -= len
+    if doc.is_null(id) { return .Null }
+    if doc.as_bool(id) is .Some(b) { return .Bool(b) }
+    if doc.as_u64(id) is .Some(n) { return mcode.j.n(n) }
+    if doc.as_i64(id) is .Some(n) { return .Number(std.json.Number { text: std.text.show(n) }) }
+    if doc.as_f64(id) is .Some(n) {
+        if !std.f64.is_finite(n) { fail std.Malformed { at: 0 } }
+        return .Number(std.json.Number { text: std.json.encode(n) })
+    }
+    let .Some(s) = doc.as_str(id) else { fail std.Malformed { at: 0 } }
+    .Str(s)
+}
+
+priv fn yaml_value(doc: yaml.Doc, node: yaml.NodeId, depth: u64, mut budget: Budget) -> std.json.Value fails { std.Malformed } {
+    if depth > 64 || budget.nodes == 0 { fail std.Malformed { at: 0 } }
+    budget.nodes -= 1
+    let .Some(id) = doc.resolve_with_budget(node, mut budget.aliases) else { fail std.Malformed { at: 0 } }
+    let next = doc.first_child(id)
+    match doc.kind(id) {
+        .Scalar => scalar(doc, id, mut budget)?,
+        .Seq => {
+            let items: Vec<std.json.Value> = []
+            while next is .Some(child) {
+                items.push(yaml_value(doc, child, depth + 1, mut budget)?)
+                next = doc.next_child(id, child)
+            }
+            .List { items: items.items }
+        },
+        .Map => {
+            let obj = std.json.object()
+            let seen: Set<str> = Set.new()
+            while next is .Some(k) {
+                let .Some(key) = doc.as_str(k) else { fail std.Malformed { at: 0 } }
+                if key.len() > budget.bytes || !seen.insert(key.clone()) { fail std.Malformed { at: 0 } }
+                budget.bytes -= key.len()
+                let .Some(v) = doc.next_child(id, k) else { fail std.Malformed { at: 0 } }
+                obj.push(key, yaml_value(doc, v, depth + 1, mut budget)?)
+                next = doc.next_child(id, v)
+            }
+            obj.finish()
+        },
+        .Doc | .Alias => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn decode_document(text: str) -> std.json.Value fails { std.Malformed } {
+    let options = yaml.Options {
+        max_depth: 64,
+        max_nodes: 100_000,
+        max_input_bytes: INPUT_LIMIT,
+        max_decoded_bytes: INPUT_LIMIT,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+    }
+    let doc = yaml.parse_with(text, options) catch { yaml.Error { offset, .. } => fail std.Malformed { at: offset } }
+    let .Some(root) = doc.root_id() else { fail std.Malformed { at: 0 } }
+    let budget = Budget {}
+    yaml_value(doc, root, 0, mut budget)?
+}
+
+/// Parse one YAML or JSON document, returning null on malformed input.
+pub fn document(text: str) -> std.json.Value {
+    decode_document(text) ?? .Null
+}

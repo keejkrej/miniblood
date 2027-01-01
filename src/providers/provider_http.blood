@@ -1,0 +1,292 @@
+namespace mcode.providers
+
+// Transport is isolated here because the TLS implementation shipped with
+// Blood 0.0.22 is explicitly for testing. curl reads the complete request via
+// a private stdin pipe. Neither credentials nor prompts are process arguments.
+priv const BODY_LIMIT: u64 = 16_777_216
+priv const MAX_TIMEOUT_MS: u64 = 86_400_000
+
+@derive(Copy)
+priv struct RetryHints {
+    wait_ms: Option<u64> = .None
+    denied: bool = false
+}
+
+priv struct HttpReply {
+    status: u64 = 0
+    data: str = ""
+    retry: RetryHints = RetryHints {}
+    result: std.json.Value = .Null
+    emitted: bool = false
+    code: str = ""
+}
+
+priv fn strip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn endpoint(api: str, base: str, model: str, streaming: bool) -> str {
+    let url = std.url.parse(base) ?? return ""
+    if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() || !url.userinfo.is_empty() || url.fragment.is_some() {
+        return ""
+    }
+    let cut = base.find("?") ?? base.len()
+    let root = strip_slashes(base[0..cut])
+    let suffix = base[cut..base.len()].clone()
+    if api == "anthropic-messages" {
+        root = root.strip_suffix("/messages") ?? root
+        root = root.strip_suffix("/v1") ?? root
+        return "$root/v1/messages$suffix"
+    }
+    if api == "google-generative-ai" {
+        // Accept a base ending in a version, a models URL or a full method.
+        let path = strip_slashes(url.path)
+        if path.ends_with("/models") {
+            root = root.strip_suffix("/models") ?? root
+        } else if (try path.rfind("/models/")) is .Ok(i) && !path[i + 8..path.len()].contains("/") {
+            root = root.strip_suffix(path[i..path.len()]) ?? root
+        }
+        let base_url = std.url.parse(root) ?? return ""
+        if base_url.path == "/" || base_url.path == "" { root.push("/v1beta") }
+        let tuned = model.starts_with("tunedModels/")
+        let prefix = if tuned { "tunedModels/" } else { "models/" }
+        let name = model.strip_prefix(prefix) ?? model.clone()
+        if name.is_empty() || name == "." || name == ".." { return "" }
+        root.push("/$prefix")
+        std.url.encode_component(mut root, name)
+        if streaming { root.push(":streamGenerateContent?alt=sse") } else { root.push(":generateContent") }
+        return root
+    }
+    root = root.strip_suffix("/chat/completions") ?? root
+    root = root.strip_suffix("/responses") ?? root
+    if api == "openai-responses" { "$root/responses$suffix" } else { "$root/chat/completions$suffix" }
+}
+
+priv fn has_controls(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn header_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != '-' && ch != '_' && ch != '.' { return false }
+    }
+    true
+}
+
+priv fn request_headers(api: str, key: str, extras: std.json.Value) -> Option<Map<str, str>> {
+    if has_controls(key) { return .None }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    headers.insert("user-agent", "MiniMaxCode")
+    if api == "anthropic-messages" { headers.insert("anthropic-version", "2023-06-01") }
+    if !key.is_empty() {
+        match api {
+            "anthropic-messages" => headers.insert("x-api-key", key.clone())
+            "google-generative-ai" => headers.insert("x-goog-api-key", key.clone())
+            _ => headers.insert("authorization", "Bearer $key")
+        }
+    }
+    if extras is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.text.ascii_lower_str(keys.get(i))
+            let .Str(value) = values.get(i) else { return .None }
+            if !header_name(name) || has_controls(value) || name == "host" || name == "content-length" || name == "transfer-encoding" {
+                return .None
+            }
+            headers.insert(move name, value.clone())
+        }
+    } else if !extras.is_null() { return .None }
+    .Some(move headers)
+}
+
+// curl config has its own quoting rules. The payload is compact JSON and the
+// URL and headers have already been checked for control characters.
+priv fn curl_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn curl_input(url: str, headers: Map<str, str>, body: str) -> str {
+    let config = "url = ${curl_quote(url)}\n"
+    for name in headers.keys_view() {
+        let value = headers.get(name) ?? continue
+        let header = "$name: $value"
+        config.push("header = ${curl_quote(header)}\n")
+    }
+    if !body.is_empty() { config.push("data-raw = ${curl_quote(body)}\n") }
+    config
+}
+
+priv fn io_code(e: std.sys.IoError) -> str {
+    if std.tasks.scope_cancelled() { return "cancelled" }
+    match e.kind {
+        .TimedOut => "timeout"
+        .NotFound => "curl_missing"
+        _ => "transport"
+    }
+}
+
+priv fn curl_code(exit: u8) -> str {
+    match exit {
+        6 => "dns"
+        7 => "connect"
+        18 | 52 | 55 | 56 | 92 => "disconnected"
+        28 => "timeout"
+        35 | 51 | 58 | 60 | 77 => "tls"
+        63 => "response_too_large"
+        2 | 3 | 26 => "request"
+        _ => "transport"
+    }
+}
+
+// Normalize the standard IMF-fixdate spelling to UTC for the library's
+// checked calendar parser. Only the resulting delay uses the wall clock.
+// The request deadline and backoff sleeping remain monotonic.
+priv fn date_delay(value: str, now_ns: i64) -> Option<u64> {
+    if value.len() != 29 { return .None }
+    let parts = value.split(" ")
+    if parts.len() != 6 || parts[0].len() != 4 || parts[1].len() != 2 || parts[3].len() != 4 ||
+        parts[4].len() != 8 || parts[5] != "GMT" { return .None }
+    let month = match parts[2] {
+        "Jan" => "01", "Feb" => "02", "Mar" => "03", "Apr" => "04",
+        "May" => "05", "Jun" => "06", "Jul" => "07", "Aug" => "08",
+        "Sep" => "09", "Oct" => "10", "Nov" => "11", "Dec" => "12",
+        _ => return .None
+    }
+    let stamp = std.time.parse_rfc3339("${parts[3]}-$month-${parts[1]}T${parts[4]}Z") ?? return .None
+    let day = std.time.weekday_short(std.time.weekday(std.time.utc(stamp).date))
+    if parts[0] != "$day," { return .None }
+    let ms = stamp.ns / 1_000_000 - now_ns / 1_000_000
+    if ms <= 0 { return .Some(0) }
+    .Some(std.num.min(ms.to_u64(), MAX_TIMEOUT_MS))
+}
+
+priv fn backoff(headers: str, now_ns: i64) -> RetryHints {
+    let hints = RetryHints {}
+    let millis: Option<u64> = .None
+    for line in headers.lines() {
+        let .Ok(colon) = try line.find(":") else { continue }
+        let name = std.text.ascii_lower_str(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim()
+        if name == "x-should-retry" && std.text.ascii_lower_str(value) == "false" { hints.denied = true }
+        if name == "retry-after-ms" || name == "x-retry-after-ms" {
+            let ms = std.num.parse_u64(value) ?? continue
+            millis = .Some(std.num.min(ms, MAX_TIMEOUT_MS))
+        }
+        if name == "retry-after" {
+            if value.ends_with("GMT") {
+                if date_delay(value, now_ns) is .Some(delay) { hints.wait_ms = .Some(delay) }
+                continue
+            }
+            let seconds = std.num.parse_f64(value) ?? continue
+            if seconds >= 0.0 && seconds <= 86_400.0 { hints.wait_ms = .Some((seconds * 1000.0).to_u64()) }
+            if seconds > 86_400.0 { hints.wait_ms = .Some(MAX_TIMEOUT_MS) }
+        }
+    }
+    // A millisecond delay is more precise and wins regardless of header order.
+    if millis.is_some() { hints.wait_ms = millis }
+    hints
+}
+
+priv fn read_headers(bytes: std.bytes.Bytes, mut from: u64) -> HttpReply needs { std.sys.Clock } {
+    loop {
+        let end = std.bytes.find(bytes, from, bytes.len(), "\r\n\r\n")
+        if end - from > 131_072 { return HttpReply { code: "bad_http" } }
+        if end == bytes.len() { return HttpReply {} }
+        let headers = std.text.from_utf8_lossy(bytes.view_of()[from..end])
+        let first = headers[0..headers.find("\r\n") ?? headers.len()].clone()
+        if !first.starts_with("HTTP/") { return HttpReply { code: "bad_http" } }
+        let status = std.num.parse_u64(first.split(" ").get(1) ?? "") ?? 0
+        if status < 100 || status > 599 { return HttpReply { code: "bad_http" } }
+        from = end + 4
+        if status >= 200 { return HttpReply { status, retry: backoff(headers, std.time.wall_ns()) } }
+    }
+}
+
+priv fn receive(mut child: std.sys.IoChild, api: str, mut events: Events, delta: str -> ()) -> HttpReply needs { std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let reply = HttpReply {}
+    let body: u64 = 0
+    let line: u64 = 0
+    let scan: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { return HttpReply { code: "cancelled" } }
+        let count = child.read_stdout_some(mut bytes) catch { e => return HttpReply { code: io_code(e) } }
+        if count == 0 { break }
+        if bytes.len() > BODY_LIMIT + 131_072 { return HttpReply { code: "response_too_large" } }
+        if reply.status == 0 {
+            reply = read_headers(bytes, mut body)
+            if !reply.code.is_empty() { return reply }
+            if reply.status == 0 { continue }
+            line = body
+            scan = body
+        }
+        if !api.is_empty() && reply.status >= 200 && reply.status < 300 {
+            while scan < bytes.len() {
+                let end = std.bytes.find_byte(bytes, scan, bytes.len(), '\n')
+                if end == bytes.len() { scan = end; break }
+                let text = bytes.to_str_range(line, end) ?? return HttpReply { code: "bad_json" }
+                event_line(mut events, api, text, delta) catch { e => return HttpReply { code: e.code } }
+                line = end + 1
+                scan = line
+            }
+        }
+    }
+    if bytes.len() - body > BODY_LIMIT { return HttpReply { code: "response_too_large" } }
+    if !api.is_empty() && reply.status >= 200 && reply.status < 300 && line < bytes.len() {
+        let text = bytes.to_str_range(line, bytes.len()) ?? return HttpReply { code: "bad_json" }
+        event_line(mut events, api, text, delta) catch { e => return HttpReply { code: e.code } }
+    }
+    if !events.active { reply.data = bytes.to_str_range(body, bytes.len()) ?? "" }
+    reply
+}
+
+priv fn transfer(input: str, budget_ms: u64, api: str, sequence: u64, config: std.json.Value, delta: str -> ()) -> HttpReply needs { std.sys.Process, std.sys.Clock } {
+    let millis = std.num.clamp<u64>(budget_ms, 1, MAX_TIMEOUT_MS)
+    let fraction = ""
+    std.text.push_u64_pad_start(mut fraction, millis % 1000, 3, std.text.Char('0'))
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "--disable", "--silent", "--globoff", "--no-buffer", "--proto", "=http,https",
+        "--include", "--suppress-connect-headers", "--max-filesize", "$BODY_LIMIT",
+        "--max-time", "${millis / 1000}.$fraction", "--config", "-"
+    ]
+    std.sys.timeout(mut cmd, millis * 1_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => return HttpReply { code: io_code(e) } }
+    child.write_all(input) catch {
+        e => {
+            child.abort()
+            return HttpReply { code: io_code(e) }
+        }
+    }
+    child.close_stdin()
+    let compat = mcode.j.get(config, "compat")
+    let streaming = mcode.j.get(config, "stream").as_bool() ?? true
+    let implicit_zero = api == CHAT && streaming && mcode.j.get(compat, "supportsUsageInStreaming") == .Bool(false)
+    let events = Events { identity: replay_id(config), implicit_zero }
+    let reply = receive(mut child, api, mut events, delta)
+    reply.emitted = events.emitted
+    if !reply.code.is_empty() { child.abort(); return reply }
+    let status = child.wait() catch { e => return HttpReply { code: io_code(e), emitted: events.emitted } }
+    match status {
+        .Code(0) => {
+            if reply.status == 0 { reply.code = "bad_http" }
+            else if !api.is_empty() && reply.status < 300 {
+                reply.result = finish_events(mut events, api, reply.data, sequence, delta) catch {
+                    e => return HttpReply { code: e.code, emitted: events.emitted }
+                }
+            }
+        }
+        .Code(exit) => reply.code = curl_code(exit)
+        _ => reply.code = "transport"
+    }
+    reply
+}

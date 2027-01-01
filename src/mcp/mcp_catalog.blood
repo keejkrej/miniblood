@@ -1,0 +1,172 @@
+namespace mcode.mcp
+
+priv fn valid_tool_name(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 256 { return false }
+    for ch in name.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) || (ch >= 8234 && ch <= 8238) ||
+            (ch >= 8294 && ch <= 8297) { return false }
+    }
+    true
+}
+
+// Keep raw identities on the route. Only the public projection is shortened
+// and normalized to the provider's 64-byte function name alphabet.
+priv fn segment(name: str, kind: str, limit: u64) -> str {
+    let out = ""
+    let separator = false
+    let has_letter = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' {
+            if separator && !out.is_empty() {
+                if out.len() + 2 > limit { break }
+                out.push("_")
+            }
+            if out.len() == limit { break }
+            out.push(name[i..i + 1])
+            has_letter = has_letter || c != '-'
+            separator = false
+        } else { separator = true }
+    }
+    if has_letter { out } else { kind[0..std.num.min(limit, kind.len())].clone() }
+}
+
+// Reserve naturally spelled and non-conflicting names before assigning
+// suffixes. A server changing the order of its pages cannot reroute a name.
+priv fn assignments(names: Vec<str>, kind: str, limit: u64) -> Map<str, str> {
+    let ordered = names.clone()
+    ordered.sort()
+    let assigned: Map<str, str> = Map.new()
+    let used: Vec<str> = []
+    let pending: Vec<str> = []
+    for natural in [true, false] {
+        for name in ordered {
+            let value = segment(name, kind, limit)
+            if (value == name) != natural { continue }
+            if used.contains(value) {
+                pending.push(name.clone())
+            } else {
+                used.push(value.clone())
+                assigned.insert(name.clone(), value)
+            }
+        }
+    }
+    for name in pending {
+        let count: u64 = 2
+        loop {
+            let suffix = "_$count"
+            let candidate = "${segment(name, kind, limit - suffix.len())}$suffix"
+            if !used.contains(candidate) {
+                used.push(candidate.clone())
+                assigned.insert(name.clone(), candidate)
+                break
+            }
+            count += 1
+        }
+    }
+    assigned
+}
+
+priv fn bounded(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let marker = "\n[truncated]"
+    let cut = text.floor_char_boundary(limit - marker.len())
+    "${text[0..cut]}$marker"
+}
+
+priv const MAX_INLINE_TOOLS: u64 = 64
+priv const MAX_INLINE_BYTES: u64 = 262_144
+priv const MAX_CATALOG_TOOLS: u64 = 1024
+priv const MAX_CATALOG_BYTES: u64 = 2_097_152
+
+priv struct Catalog {
+    tools: Vec<std.json.Value> = [],
+    routes: Vec<(str, std.json.Value)> = [],
+    errors: Vec<std.json.Value> = [],
+    bytes: u64 = 0,
+    full: bool = false,
+}
+
+priv fn project(mut catalog: Catalog, server: str, prefix: str, items: std.json.Value, binding: str) {
+    let entries = mcode.j.list(items)
+    let names: Vec<str> = []
+    for item in entries { names.push(mcode.j.text(item, "name")) }
+    let parts = assignments(names, "tool", 64 - prefix.len() - 7)
+    for item in entries {
+        let raw = mcode.j.text(item, "name")
+        let part = parts.get(raw) ?? continue
+        let name = "mcp__${prefix}__${part}"
+        let description = bounded(mcode.j.text(item, "description"), 4096)
+        let function = mcode.j.fields([
+            ("name", .Str(name.clone())), ("description", .Str(description)),
+            ("parameters", mcode.j.get(item, "inputSchema")),
+        ])
+        let tool = mcode.j.fields([("type", .Str("function")), ("function", function)])
+        let size = std.json.encode(tool).len()
+        if catalog.tools.len() >= MAX_CATALOG_TOOLS || size + catalog.bytes > MAX_CATALOG_BYTES {
+            catalog.errors.push(.Str("MCP catalog limit reached (1024 tools or 2 MiB)."))
+            catalog.full = true
+            break
+        }
+        let route = mcode.j.fields([
+            ("server", .Str(server.clone())), ("tool", .Str(raw)),
+            ("binding", .Str(binding.clone())), ("index", mcode.j.n(catalog.tools.len())),
+        ])
+        catalog.routes.push((name, route))
+        catalog.tools.push(tool)
+        catalog.bytes += size
+    }
+}
+
+priv fn finish(catalog: Catalog) -> std.json.Value {
+    let deferred = catalog.tools.len() > MAX_INLINE_TOOLS || catalog.bytes > MAX_INLINE_BYTES
+    let out = std.json.object()
+    if deferred {
+        out.push("tools", gateways())
+        out.push("inventory", mcode.j.arr(catalog.tools))
+    } else {
+        out.push("tools", mcode.j.arr(catalog.tools))
+    }
+    out.push("deferred", .Bool(deferred))
+    out.push("routes", mcode.j.fields(catalog.routes))
+    out.push("errors", mcode.j.arr(catalog.errors))
+    out.finish()
+}
+
+priv fn response(content: str, error: bool) -> std.json.Value {
+    mcode.j.fields([("content", .Str(bounded(content, 65_536))), ("isError", .Bool(error))])
+}
+
+priv fn tool_result(result: std.json.Value) -> std.json.Value {
+    if result.get_view("isError") is .Some(flag) {
+        if !flag.is_bool() { return response("Invalid MCP isError field.", true) }
+    }
+    let error = mcode.j.flag(result, "isError")
+    let blocks = mcode.j.get(result, "content")
+    let structured = mcode.j.get(result, "structuredContent")
+    if !blocks.is_array() && !(blocks.is_null() && structured.is_object()) {
+        return response("Invalid MCP tools/call content.", true)
+    }
+    if blocks.len() > 1024 { return response("MCP tool returned too many content blocks.", true) }
+    let parts: Vec<str> = []
+    for block in mcode.j.list(blocks) {
+        let kind = mcode.j.text(block, "type")
+        if kind == "text" {
+            let .Str(value) = mcode.j.get(block, "text") else { return response("Invalid MCP text block.", true) }
+            parts.push(value.clone())
+        } else if kind == "resource" {
+            let resource = mcode.j.get(block, "resource")
+            if mcode.j.get(resource, "text").is_str() {
+                parts.push(mcode.j.text(resource, "text"))
+            } else { parts.push("[MCP binary resource omitted]") }
+        } else if kind == "resource_link" {
+            parts.push(mcode.j.text(block, "uri"))
+        } else if kind == "image" || kind == "audio" {
+            parts.push("[MCP $kind omitted]")
+        } else { return response("Unsupported MCP content block.", true) }
+    }
+    let text = std.text.join(parts, "\n")
+    if text.is_empty() && structured.is_object() { text = std.json.encode(structured) }
+    if text.is_empty() && error { text = "MCP tool reported an error." }
+    response(text, error)
+}

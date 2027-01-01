@@ -1,0 +1,9 @@
+Package {
+    name: "mcode-psycho"
+    entry: "worker.main"
+    src: "src"
+    caps: [.Stdio, .Clock]
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+    ]
+}

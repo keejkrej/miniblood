@@ -1,0 +1,322 @@
+namespace mcode.tools
+
+// A directory scan never invokes a shell. Walk's ignore and glob matchers
+// consume only names and regular ignore files read via a pinned directory.
+priv const SEARCH_BYTES: u64 = 134_217_728
+priv const SEARCH_FILE_BYTES: u64 = 1_048_576
+priv const SEARCH_ENTRIES: u64 = 100_000
+
+priv struct Query {
+    base: str
+    protected: Vec<str>
+    config_identity: str
+    mode: str
+    filters: Vec<walk.Glob>
+    matcher: regex.Matcher
+    ignored: bool
+    broad: bool
+    prefix: str
+    modified: bool
+    offset: u64
+    limit: u64
+    context: u64
+    timeout: u64
+}
+
+priv struct Entry {
+    path: str
+    modified: i64 = 0
+    count: u64 = 0
+}
+
+priv struct Scan {
+    timer: std.time.Timer
+    visited: u64 = 0
+    bytes: u64 = 0
+    path_bytes: u64 = 0
+    rows: Vec<Entry> = []
+    matches: u64 = 0
+    shown: u64 = 0
+    output: str = ""
+    data: Vec<std.json.Value> = []
+    clipped: bool = false
+    more: bool = false
+    limited: bool = false
+    skipped: u64 = 0
+}
+
+priv fn check_budget(scan: Scan, q: Query) needs { std.sys.Clock } fails { Problem } {
+    if std.tasks.scope_cancelled() { fail Problem { message: "Search cancelled." } }
+    if scan.timer.elapsed_ms() >= q.timeout { fail Problem { message: "Search timed out. Narrow the path or pattern." } }
+}
+
+priv fn generated(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        ".worktrees" | "node_modules" | ".pnpm-store" | ".venv" | "venv" | "build_env" |
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" | ".nox" |
+        ".gradle" | ".cache" | ".blood" | "dist" | "build" | "out" | "coverage" | "target" => true,
+        _ => false,
+    }
+}
+
+priv fn binary_name(name: str) -> bool {
+    let extension = std.path.extension(name) ?? ""
+    match std.text.ascii_lower_str(extension) {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "heic" |
+        "avif" | "svgz" | "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "mp4" | "mov" |
+        "avi" | "mkv" | "webm" | "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" |
+        "exe" | "dll" | "so" | "dylib" | "a" | "o" | "class" | "jar" | "wasm" | "pyc" | "pyo" |
+        "ttf" | "otf" | "woff" | "woff2" | "eot" | "sqlite" | "sqlite3" | "db" | "safetensors" |
+        "ckpt" | "onnx" | "pt" | "pth" | "bin" | "pdf" => true,
+        _ => false,
+    }
+}
+
+priv fn has_magic(s: str) -> bool {
+    s.contains("*") || s.contains("?") || s.contains("[") || s.contains("{") || s.starts_with("!")
+}
+
+priv fn static_prefix(pattern: str) -> str {
+    let parts: Vec<str> = []
+    for part in pattern.split("/") {
+        if has_magic(part) { break }
+        parts.push(part.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn filters(pattern: str, split: bool) -> Vec<walk.Glob> fails { Problem } {
+    let patterns: Vec<str> = if split && !pattern.contains("{") {
+        pattern.replace(",", " ").replace("\t", " ").split(" ")
+    } else {
+        [pattern.clone()]
+    }
+    let out: Vec<walk.Glob> = []
+    for p in patterns {
+        if p.trim().is_empty() { continue }
+        if std.text.count(p, "[") != std.text.count(p, "]") ||
+            std.text.count(p, "{") != std.text.count(p, "}") || p.contains("[]") {
+            fail Problem { message: "Invalid glob pattern: $p" }
+        }
+        if out.len() >= 64 { fail Problem { message: "Use at most 64 file glob filters." } }
+        out.push(walk.Glob.parse(p))
+    }
+    out
+}
+
+priv fn query(base: str, narrow: bool, tool: str, args: std.json.Value, state: State) -> Query fails { Problem } {
+    let pattern = if tool == "ls" { "*" } else { string_arg(args, "pattern")? }
+    if pattern.is_empty() || pattern.len() > 4096 || pattern.contains("\0") {
+        fail Problem { message: "Expected a non-empty search pattern of at most 4096 bytes." }
+    }
+    let mode = if tool == "grep" { optional_text(args, "output_mode", "files_with_matches")? } else { tool.clone() }
+    if tool == "grep" && mode != "files_with_matches" && mode != "count" && mode != "content" {
+        fail Problem { message: "output_mode must be files_with_matches, content or count." }
+    }
+    let order = optional_text(args, "sort", "none")?
+    if order != "none" && order != "modified" { fail Problem { message: "sort must be none or modified." } }
+    let glob = if tool == "grep" { optional_text(args, "glob", "")? } else { relative_path(base, pattern)? }
+    if glob.len() > 4096 { fail Problem { message: "File pattern is too long." } }
+    let prefix = if tool == "glob" { static_prefix(glob) } else { "" }
+    let ignored = tool == "glob" && flag_arg(args, "include_ignored")?
+    if ignored && !narrow && prefix.is_empty() {
+        fail Problem { message: "include_ignored requires a narrow path, pattern prefix, or exact filename." }
+    }
+    let leaf = std.path.file_name(glob) ?? ""
+    let broad = tool == "glob" && !narrow && prefix.is_empty() && has_magic(leaf) && (!leaf.contains(".") || leaf.ends_with(".*"))
+    let expression = if tool == "grep" { pattern.clone() } else { "." }
+    if tool == "grep" && flag_arg(args, "literal")? {
+        for c in ["\\", ".", "+", "*", "?", "^", "$", "(", ")", "[", "]", "{", "}", "|"] {
+            expression = expression.replace(c, "\\$c")
+        }
+    }
+    if tool == "grep" && flag_arg(args, "ignoreCase")? { expression = "(?i)$expression" }
+    let matcher = regex.Matcher.compile(expression, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail Problem { message: "Invalid regular expression: $why. Use literal=true for exact text." },
+    }
+    let default_limit: u64 = if tool == "grep" { 100 } else { 200 }
+    Query {
+        base: base.clone(), protected: state.private_paths.clone(), config_identity: state.config_identity.clone(),
+        mode: mode.clone(), filters: filters(glob, tool == "grep")?, matcher, ignored, broad, prefix,
+        modified: order == "modified" || mode == "files_with_matches",
+        offset: number_arg(args, "offset", 0)?,
+        limit: std.num.clamp(number_arg(args, "limit", default_limit)?, 1, 2000),
+        context: std.num.min(number_arg(args, "context", 0)?, 50),
+        timeout: if state.timeout_ms == 0 { 30_000 } else { std.num.min(30_000, state.timeout_ms) },
+    }
+}
+
+priv fn add_row(mut scan: Scan, row: Entry) {
+    scan.path_bytes += row.path.len()
+    if scan.path_bytes > 16_777_216 { scan.limited = true; return }
+    scan.rows.push(row.clone())
+}
+
+priv fn scan_file(mut scan: Scan, q: Query, dir: std.os.DirFd, name: str, path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    if !q.filters.is_empty() && !walk.allowed(q.filters, path, .File) { return }
+    if q.broad && binary_name(name) { return }
+    let .Some(stat) = stat_at(dir, name) ?? .None else { scan.skipped += 1; return }
+    if !(stat.kind is .File) || config_alias(q.config_identity, stat) { return }
+    if q.mode == "glob" {
+        add_row(mut scan, Entry { path: path.clone(), modified: stat.modified.ns })
+        return
+    }
+    if stat.len > SEARCH_FILE_BYTES { return }
+    if scan.bytes + stat.len > SEARCH_BYTES { scan.limited = true; return }
+    scan.bytes += stat.len
+    let text = load_text(dir, name, SEARCH_FILE_BYTES, q.config_identity) catch {
+        Problem { .. } => return,
+        std.sys.IoError { .. } => { scan.skipped += 1; return },
+        std.os.Errno { .. } => { scan.skipped += 1; return },
+    }
+    let occurrences = grep_file(mut scan, q, path, text)?
+    if occurrences > 0 && q.mode != "content" {
+        add_row(mut scan, Entry { path: path.clone(), modified: stat.modified.ns, count: occurrences })
+        scan.matches += occurrences
+    }
+}
+
+priv fn scan_dir(mut scan: Scan, q: Query, dir: std.os.DirFd, rel: str, depth: u64, mut rules: walk.Ignore)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    check_budget(scan, q)?
+    if depth > 96 { scan.skipped += 1; return }
+    let entries = dir.list_dir()?
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let mark = rules.mark()
+    defer rules.rewind(mark)
+    if !q.ignored && q.mode != "ls" {
+        for name in [".gitignore", ".ignore", ".rgignore"] {
+            let text = load_text(dir, name, 262_144, q.config_identity) ?? ""
+            if !text.is_empty() { rules.add(rel, text) }
+        }
+    }
+    for entry in entries {
+        if scan.more || scan.limited { return }
+        if scan.visited >= SEARCH_ENTRIES { scan.limited = true; return }
+        scan.visited += 1
+        if scan.visited % 64 == 0 { check_budget(scan, q)? }
+        let name = entry.name
+        if name == "." || name == ".." || sensitive(name) { continue }
+        let path = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if !q.protected.is_empty() && is_private(q.protected, std.path.join(q.base, path)) { continue }
+        let is_dir = entry.kind is .Dir
+        if !(entry.kind is .File) && !is_dir { continue }
+        if q.mode == "ls" {
+            if !is_dir && !q.config_identity.is_empty() {
+                let .Some(meta) = stat_at(dir, name) ?? .None else { continue }
+                if config_alias(q.config_identity, meta) { continue }
+            }
+            add_row(mut scan, Entry { path: if is_dir { "$name/" } else { name.clone() } })
+            continue
+        }
+        if !q.ignored && rules.ignored(path, if is_dir { .Dir } else { .File }) { continue }
+        if is_dir {
+            if generated(name) && q.prefix != path && !q.prefix.starts_with("$path/") { continue }
+            let child = dir.open_dir_at_nofollow(name) catch {
+                std.os.Errno { .. } => { scan.skipped += 1; continue },
+            }
+            defer child.close_quiet()
+            scan_dir(mut scan, q, child, path, depth + 1, mut rules) catch {
+                std.os.Errno { .. } => { scan.skipped += 1 },
+                Problem { message } => fail Problem { message },
+            }
+        } else {
+            scan_file(mut scan, q, dir, name, path)?
+        }
+    }
+}
+
+priv fn render_rows(mut scan: Scan, q: Query) {
+    if q.modified {
+        scan.rows.sort_by { a, b =>
+            if a.modified == b.modified { std.text.cmp(a.path, b.path) }
+            else if a.modified > b.modified { .Less } else { .Greater }
+        }
+    }
+    let total = scan.rows.len()
+    if q.offset >= total { return }
+    for i in q.offset..total {
+        let row = scan.rows[i]
+        let suffix = if q.mode == "count" { ":${row.count}" } else { "" }
+        if scan.shown >= q.limit || scan.output.len() + row.path.len() + suffix.len() + 1 > RESULT_BYTES {
+            scan.more = true
+            break
+        }
+        if scan.shown > 0 { scan.output.push("\n") }
+        scan.output.push(row.path)
+        scan.output.push(suffix)
+        if q.mode == "count" {
+            scan.data.push(mcode.j.fields([("path", .Str(row.path.clone())), ("count", mcode.j.n(row.count))]))
+        } else {
+            scan.data.push(.Str(row.path.clone()))
+        }
+        scan.shown += 1
+    }
+}
+
+priv fn render_search(mut scan: Scan, q: Query) -> std.json.Value {
+    if q.mode != "content" { render_rows(mut scan, q) }
+    let total = scan.rows.len()
+    let next = if scan.shown == 0 { q.offset } else { q.offset + scan.shown }
+    let text = scan.output.clone()
+    if text.is_empty() {
+        text = match q.mode {
+            "glob" => "No files matched",
+            "ls" => "No entries",
+            "files_with_matches" if total > 0 => "Found $total files (offset ${q.offset} is beyond the end)",
+            _ => "No matches found",
+        }
+    } else if q.mode == "files_with_matches" {
+        let page = if q.offset == 0 && !scan.more { "" } else { " (showing ${q.offset + 1}-$next)" }
+        text = "Found $total files$page\n$text"
+    } else if q.mode == "count" {
+        let hits = if scan.matches == 1 { "occurrence" } else { "occurrences" }
+        let files = if total == 1 { "file" } else { "files" }
+        text.push("\n\nFound ${scan.matches} total $hits across $total $files.")
+    }
+    if scan.limited { text.push("\n[Search limit reached. Use a narrower path.]") }
+    if scan.skipped > 0 { text.push("\n[Skipped ${scan.skipped} inaccessible entries.]") }
+    let answer = if scan.more { page_result(text, next) } else { success(text) }
+    let details = mcode.j.fields([
+        ("truncated", .Bool(scan.more || scan.limited)), ("offset", mcode.j.n(q.offset)),
+        ("returned", mcode.j.n(scan.shown)), ("skipped", mcode.j.n(scan.skipped)),
+    ])
+    let field = match q.mode {
+        "glob" => "paths"
+        "ls" => "entries"
+        "content" => "matches"
+        "count" => "counts"
+        _ => "files"
+    }
+    let data = mcode.j.fields([
+        (field, mcode.j.arr(scan.data)), ("truncated", .Bool(scan.more || scan.limited || scan.clipped)),
+    ])
+    if scan.more { data = mcode.j.put(data, "next_offset", mcode.j.n(next)) }
+    mcode.j.put(mcode.j.put(answer, "details", details), "data", data)
+}
+
+priv fn search(root: str, tool: str, args: std.json.Value, state: State) -> std.json.Value
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let rel = relative_path(root, optional_text(args, "path", ".")?)?
+    let base = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    if is_private(state.private_paths, base) { fail Problem { message: "Access to the active profile is denied." } }
+    let scan = Scan { timer: std.time.Timer.start() }
+    let q = query(base, !rel.is_empty(), tool, args, state)?
+    if tool == "grep" && !rel.is_empty() {
+        let parent = open_dir(root, std.path.parent(rel) ?? "", .None, state.workspace_identity)?
+        defer parent.close_quiet()
+        let leaf = std.path.file_name(rel) ?? ""
+        let .Some(meta) = stat_at(parent, leaf)? else { fail Problem { message: "grep path does not exist: $rel" } }
+        if meta.kind is .File {
+            if config_alias(q.config_identity, meta) { fail Problem { message: "Access to the active profile is denied." } }
+            scan_file(mut scan, q, parent, leaf, leaf)?
+            return render_search(mut scan, q)
+        }
+    }
+    let dir = open_dir(root, rel, .None, state.workspace_identity)?
+    defer dir.close_quiet()
+    let rules = walk.Ignore.empty()
+    scan_dir(mut scan, q, dir, "", 0, mut rules)?
+    render_search(mut scan, q)
+}

@@ -1,0 +1,136 @@
+namespace mcode.ptc
+
+// Keep this independent of the direct catalog. In particular, "read" policy
+// alone also includes todowrite. No alias, approved outer call or permission
+// change makes a child eligible for an effectful operation.
+priv fn children() -> Vec<str> {
+    ["read", "grep", "glob", "ls"]
+}
+
+priv fn refused(id: u64, code: str, message: str) -> std.json.Value {
+    let error = mcode.j.fields([
+        ("code", .Str(code.clone())), ("message", .Str(message.clone())), ("toolCallId", .Str("ptc-$id")),
+    ])
+    mcode.j.fields([
+        ("status", .Str("failed")), ("isError", .Bool(true)), ("data", mcode.j.obj()),
+        ("truncation", mcode.j.fields([("truncated", .Str("unknown"))])), ("error", error),
+    ])
+}
+
+// Only SDK fields cross the bridge. Native path details, annotations and
+// pagination metadata have different consumers.
+priv fn payload(name: str, args: std.json.Value, data: std.json.Value) -> std.json.Value {
+    if name == "read" {
+        if mcode.j.text(data, "kind") != "text" || !mcode.j.get(data, "content").is_str() { return .Null }
+        let page = std.json.object()
+        page.push("kind", .Str("text"))
+        page.push("content", mcode.j.get(data, "content"))
+        for key in ["startLine", "lineCount"] {
+            let field = mcode.j.get(data, key)
+            if field.as_u64().is_none() { return .Null }
+            page.push(key, field)
+        }
+        let .Some(total) = mcode.j.get(data, "totalLines").as_u64() else { return .Null }
+        let .Bool(trailing) = mcode.j.get(data, "trailingNewline") else { return .Null }
+        if total == std.u64.MAX { return .Null }
+        // Pi counts the empty segment after a final newline in totalLines.
+        // lineCount still counts only the lines that were actually displayed.
+        page.push("totalLines", mcode.j.n(if trailing { total + 1 } else { total }))
+        return page.finish()
+    }
+    let field = match name {
+        "glob" => "paths",
+        "ls" => "entries",
+        _ => match mcode.j.text(args, "output_mode") {
+            "content" => "matches",
+            "count" => "counts",
+            _ => "files",
+        },
+    }
+    let rows = mcode.j.get(data, field)
+    if !rows.is_array() { return .Null }
+    mcode.j.fields([(field, rows)])
+}
+
+priv fn project(id: u64, name: str, args: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let output = mcode.j.text(result, "content")
+    if mcode.j.flag(result, "isError") {
+        let failure = refused(id, "PTC_TOOL_EXECUTION_FAILED", output)
+        if name == "read" { failure = mcode.j.put(failure, "data", mcode.j.fields([("kind", .Str("text"))])) }
+        return mcode.j.put(failure, "output", .Str(output))
+    }
+    let data = mcode.j.get(result, "data")
+    let body = payload(name, args, data)
+    if !body.is_object() || !mcode.j.get(data, "truncated").is_bool() ||
+        !mcode.j.get(result, "isError").is_bool() || !mcode.j.get(result, "content").is_str() {
+        return refused(id, "PTC_INVALID_RESULT", "The tool did not return structured data.")
+    }
+    let next = mcode.j.num(data, "next_offset")
+    let start = mcode.j.num(body, "startLine")
+    let total = mcode.j.num(body, "totalLines")
+    let limit = mcode.j.num(args, "limit")
+    // Pi joins only the requested segments, without the separator between
+    // pages. A requested page can be complete and still have a continuation.
+    // A blank segment at the end of a limited page advances the offset
+    // without adding a numbered line to the displayed text.
+    let selected = mcode.j.get(data, "selectedLines").as_u64() ?? mcode.j.num(body, "lineCount")
+    let page = name == "read" && limit > 0 && start > 0 && start <= total && limit <= total - start &&
+        selected == limit
+    if page {
+        let raw = mcode.j.text(body, "content")
+        if raw.ends_with("\n") { body = mcode.j.put(body, "content", .Str(raw[0..raw.len() - 1].clone())) }
+        let native = "\n[Output truncated. Continue with next_offset=$next using offset=$next.]"
+        if next > 0 && output.ends_with(native) { output = output[0..output.len() - native.len()].clone() }
+        if output.ends_with("\n") { output = output[0..output.len() - 1].clone() }
+        next = start + limit
+        let more = total - next + 1
+        output.push("\n\n[$more more lines in file. Use offset=$next to continue.]")
+    }
+    let cut = if page { mcode.j.get(data, "lineClipped") != .Bool(false) } else {
+        next > 0 || mcode.j.flag(data, "truncated")
+    }
+    let truncation = mcode.j.fields([("truncated", .Bool(cut))])
+    if next > 0 {
+        let unit = match name {
+            "read" => "line"
+            "grep" if mcode.j.text(args, "output_mode") == "content" => "match"
+            "ls" => "entry"
+            _ => "file"
+        }
+        truncation = mcode.j.put(truncation, "offsetUnit", .Str(unit))
+        truncation = mcode.j.put(truncation, "hasMore", .Bool(true))
+        truncation = mcode.j.put(truncation, "nextOffset", mcode.j.n(next))
+    }
+    mcode.j.fields([
+        ("status", .Str(if cut { "truncated" } else { "complete" })),
+        ("isError", .Bool(false)), ("output", .Str(output)), ("data", body), ("truncation", truncation),
+    ])
+}
+
+priv fn dispatch(mut state: mcode.tools.State, mut budget: Budget, root: str, permission: str, frame: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let name = mcode.j.text(frame, "name")
+    if frame.len() != 3 || name.is_empty() || !mcode.j.get(frame, "args").is_str() { fail malformed() }
+    budget.calls += 1
+    let id = budget.calls
+    if id > 100 {
+        return refused(id, "PTC_TOOL_CALL_LIMIT_EXCEEDED", "Only 100 child calls may run per program.")
+    }
+    if !children().contains(name) || mcode.tools.policy(name) != "read" ||
+        (permission != "read" && permission != "write" && permission != "full") {
+        return refused(id, "PTC_TOOL_DENIED", "This tool is unavailable in run_code.")
+    }
+    let args = std.json.decode_value_bytes(mcode.j.text(frame, "args"), 100) ?? .Null
+    if !args.is_object() { return refused(id, "PTC_INVALID_ARGUMENTS", "Expected an object for child arguments.") }
+    let _ = remaining_ns(budget)?
+    let saved = state.timeout_ms
+    let started = budget.timer.elapsed_ns()
+    if started >= budget.ms * 1_000_000 { fail timed_out() }
+    let left = budget.ms - started / 1_000_000
+    state.timeout_ms = if saved == 0 { left } else { std.num.min(left, saved) }
+    let result = mcode.tools.execute_with(mut state, root, name, args, permission)
+    state.timeout_ms = saved
+    budget.tool_ns += budget.timer.elapsed_ns() - started
+    let _ = remaining_ns(budget)?
+    project(id, name, args, result)
+}

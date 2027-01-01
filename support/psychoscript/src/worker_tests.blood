@@ -1,0 +1,98 @@
+namespace worker
+
+priv fn example(code: str) -> Request {
+    Request {
+        code: code.clone(), inputs: r#"{"paths":["a.txt"]}"#,
+        tools: ["read"], heap: HEAP_BYTES, ms: COMPUTE_MS,
+    }
+}
+
+test "initial request accepts only explicit read capabilities and bounded limits" {
+    let base = r#"{"code":"return 1","inputs":{},"tools":["read"],"heapBytes":67108864,"computeMs":1000}"#
+    assert request(base).is_some()
+    for bad in [
+        base.replace("\"read\"", "\"write\""),
+        base.replace("\"read\"", "\"read\",\"read\""),
+        base.replace("1000", "1001"),
+        base.replace("67108864", "67108865"),
+        base.replace("{}", "null"),
+        base.replace("\"inputs\"", "\"cwd\""),
+    ] { assert request(bad).is_none() }
+}
+
+test "one line in flight and valid UTF-8 required" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("true\nfalse\n")
+        assert receive().is_none()
+        std.sys.Stdio.Capture.feed([255, 10])
+        assert receive().is_none()
+        std.sys.Stdio.Capture.feed_text("true")
+        assert receive().is_none()
+        std.sys.Stdio.Capture.feed_text("true\n")
+        assert receive() == .Some("true\n")
+    }
+}
+
+test "fresh guest uses frozen data and only the catalog provided" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let req = example(r#"
+            globalThis.example = 1;
+            return Object.isFrozen(inputs.paths) && Object.isFrozen(tools) &&
+                   Object.keys(tools).join(',') === 'read' &&
+                   typeof require === 'undefined' && typeof Buffer === 'undefined' &&
+                   typeof globalThis['%ptc.call'] === 'undefined';
+        "#)
+        assert run(req, 0) == .Some(r#"{"kind":"return","json":"true"}"#)
+        assert run(example("return globalThis.example"), 0) == .Some(r#"{"kind":"empty"}"#)
+    }
+}
+
+test "tool reply data is parsed after the request frame" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"status\":\"complete\"}\n")
+        let req = example("return (await tools.read({path: inputs.paths[0]})).status")
+        assert run(req, 0) == .Some(r#"{"kind":"return","json":"\"complete\""}"#)
+        let expected = r#"{"kind":"call","name":"read","args":"{\"path\":\"a.txt\"}"}"#
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "step guard ends a busy promise loop even with a fixed clock" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let req = example("for (;;) await Promise.resolve()")
+        assert run(req, 0) == .Some(r#"{"kind":"timeout"}"#)
+    }
+}
+
+test "false console ack ends logging and wrong reply type stops the worker" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Stdio.Capture.feed_text("false\n")
+        let req = example("console.info('once'); console.error('never'); return null")
+        assert run(req, 0) == .Some(r#"{"kind":"return","json":"null"}"#)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"kind\":\"console\",\"line\":\"once\"}\n"
+        std.sys.Stdio.Capture.feed_text("true\n")
+        assert run(example("return await tools.read({})"), 0).is_none()
+    }
+}
+
+test "wire budget is cumulative and reset for each program" {
+    provide { std.sys.Clock.Fixed, ComputeClock } {
+        for _i in 0..16 { assert Meter.charge(FRAME_BYTES, false, false) }
+        assert !Meter.charge(1, false, false)
+        assert Meter.status() is .Limit
+    }
+    provide { std.sys.Clock.Fixed, ComputeClock } {
+        for _i in 0..128 { assert Meter.charge(20, true, false) }
+        assert !Meter.charge(20, true, false)
+    }
+}
+
+test "syntax frames exclude wrapper lines and number the original source" {
+    let err = "unexpected ';' in an expression. Code must be plain JavaScript written as a program body."
+    let location = "$err\n    at guest.js:3:12\n\n  2 | \"use strict\";\n> 3 | return 1 + ;"
+    let expected = "SyntaxError: unexpected token in expression: ';'\n    at run_code.js:1\n\n> 1 | return 1 + ;"
+    assert syntax_message("return 1 + ;", location) == expected
+    let eof = syntax_message("const name = 'α'\nreturn (", "broken\n    at guest.js:5:1\n\n> 5 | }")
+    assert eof.ends_with("at run_code.js:2\n\n  1 | const name = 'α'\n> 2 | return (")
+}

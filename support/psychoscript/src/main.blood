@@ -1,0 +1,79 @@
+namespace worker
+
+priv fn spec(req: Request) -> ps.RunSpec {
+    let run = ps.run_spec_default()
+    run.globals = [
+        .HostFn { name: "%ptc.call" },
+        .Value { name: "%ptc.inputs", value: ps.str(req.inputs) },
+        .Value { name: "%ptc.tools", value: ps.str(std.json.encode(req.tools)) },
+    ]
+    run.limits = ps.Limits {
+        timeout_ms: .Some(req.ms),
+        slice_ms: .None,
+        // Settled promises can grow the native arena faster than the live
+        // heap. Stop short await loops before the process limit cuts off I/O.
+        max_steps: .Some(1_000_000),
+        max_source_bytes: .Some(FRAME_BYTES),
+        max_heap_bytes: .Some(req.heap),
+        max_array_length: .Some(8_388_608),
+        max_value_depth: .Some(100),
+        max_output_bytes: .Some(16_384),
+        max_result_bytes: .Some(FRAME_BYTES),
+    }
+    run
+}
+
+priv fn guest_error(message: str) -> str {
+    let text = if message == "Maximum call stack size exceeded" {
+        "stack overflow"
+    } else { message.clone() }
+    frame("error", "message", text)
+}
+
+priv fn terminal(result: ps.RunResult, code: str) -> str {
+    match result {
+        .Failed { error } => {
+            if error.kind == "TimeoutExceeded" || error.kind == "StepExceeded" {
+                return frame("timeout", "", "")
+            }
+            if error.kind == "ResultLimitExceeded" { return frame("limit", "", "") }
+            if error.message.contains("unresolved promise") {
+                return guest_error("Unresolved promise with no pending jobs.")
+            }
+            guest_error(error.message)
+        },
+        .Done { value } => {
+            if value is .Array { items } && items.len() == 2 {
+                let kind = items[0].text() ?? ""
+                let answer = items[1].text() ?? ""
+                if kind == "empty" { return frame("empty", "", "") }
+                if kind == "syntax" { return guest_error(syntax_message(code, answer)) }
+                if kind == "error" { return guest_error(answer) }
+                if kind == "return" { return frame("return", "json", answer) }
+            }
+            guest_error("Invalid guest result.")
+        },
+    }
+}
+
+priv fn run(req: Request, bytes: u64) -> Option<str> needs { std.sys.Stdio, std.sys.Clock } {
+    provide { ComputeClock, Bridge(req.code, req.tools), ps.InternalSecrets } {
+        let _ = Meter.charge(bytes, false, false)
+        let timer = std.time.Timer.start()
+        let result = ps.run_pure(spec(req), ps.Script { name: "ptc.js", code: BOOT })
+        if Meter.status() is .Closed { return .None }
+        if Meter.status() is .Limit { return .Some(frame("limit", "", "")) }
+        // A single native builtin can finish between instruction checks.
+        if timer.elapsed_ns() >= req.ms * 1_000_000 { return .Some(frame("timeout", "", "")) }
+        let line = terminal(result.result, req.code)
+        if !Meter.charge(line.len() + 1, false, false) { return .Some(frame("limit", "", "")) }
+        .Some(line)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let .Some(raw) = receive() else { return 1 }
+    let .Some(req) = request(raw) else { return 1 }
+    let .Some(reply) = run(req, raw.len()) else { return 1 }
+    if std.sys.Stdio.write_out_or_broken_pipe("$reply\n") ?? false { 0 } else { 1 }
+}

@@ -1,0 +1,143 @@
+namespace mcode.config
+
+priv fn add_args() -> Vec<str> {
+    [
+        "add", "--name", "Fixture Provider", "--base-url", "http://127.0.0.1:8081/v1",
+        "--api-format=openai-completions", "--model", "fixture", "--model", "org/secondary",
+        "--context-limit", "32768", "--output-limit", "4096", "--support-image",
+    ]
+}
+
+test "provider add, list, key reference, rotation and confirmed removal" {
+    provide { std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        std.sys.Env.Test.set("MCODE_PROVIDER_API_KEY", "demo-token")
+        let opts = mcode.j.obj()
+        let args = add_args()
+        args.push("--reference")
+        assert provider(opts, args) == 0
+        let config = load(opts)?
+        assert !config.source.contains("demo-token")
+        assert config.source.contains(r"${MCODE_PROVIDER_API_KEY}")
+        let selected = mcode.j.put(opts, "model", .Str("custom_provider:fixture-provider/org/secondary"))
+        let request = resolve(selected)
+        assert mcode.j.text(request, "apiKey") == "demo-token"
+        assert mcode.j.text(request, "variant") == "thinking"
+        assert mcode.j.num(request, "maxTokens") == 4096
+        assert mcode.j.num(request, "contextLimit") == 32768
+        assert mcode.j.flag(request, "supportImage")
+        std.sys.Env.Test.set("MCODE_PROVIDER_API_KEY", "new-token")
+        assert mcode.j.text(resolve(selected), "apiKey") == "new-token"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert provider(opts, ["list", "--json"]) == 0
+        let display = std.sys.Stdio.Capture.stdout_text()?
+        let snapshot = mcode.j.parse(display)
+        assert !display.contains("demo-token") && !display.contains("new-token")
+        assert mcode.j.list(mcode.j.get(snapshot, "providers")).len() == 3
+        assert provider(opts, ["remove", "custom_provider:fixture-provider"]) != 0
+        assert load(opts)?.source == config.source
+        assert provider(opts, ["remove", "custom_provider:fixture-provider", "--yes"]) == 0
+        assert keys(mcode.j.get(load(opts)?.root, "custom_provider")).is_empty()
+    }
+}
+
+test "provider add --use does not save when connection test fails" {
+    provide { std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        std.sys.Env.Test.set("MCODE_PROVIDER_API_KEY", "private-test-value")
+        let opts = mcode.j.obj()
+        let args = add_args()
+        args.push("--use")
+        assert provider(opts, args) != 0
+        assert !std.sys.Fs.exists("/settings/config.yaml")?
+        let initial = "defaultModel: old/provider\n# original comment\n"
+        std.sys.Fs.make_dir_all("/settings")?
+        std.sys.write_text("/settings/config.yaml", initial)?
+        assert provider(opts, args) != 0
+        assert std.sys.Fs.read_text("/settings/config.yaml")? == initial
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("Nothing was saved")
+        assert !errors.contains("private-test-value")
+    }
+}
+
+test "provider add rejects invalid keys, unexpected flags, duplicate options and unsafe limits" {
+    provide { std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        let opts = mcode.j.obj()
+        let args = add_args()
+        for key in ["", "masked****token", "line\nbreak", r"${REFERENCE}"] {
+            std.sys.Env.Test.set("MCODE_PROVIDER_API_KEY", key)
+            assert provider(opts, args) != 0
+            assert !std.sys.Fs.exists("/settings/config.yaml")?
+        }
+        let unsafe = parse_request(["add", "--name", "n", "--base-url", "https://x.example", "--model", "m", "--output-limit=9007199254740992"])?
+        assert (try positive_limit(unsafe, "--output-limit")).is_err()
+        assert (try parse_request(["list", "--yes"])).is_err()
+        assert (try parse_request(["test", "id", "--model", "a", "--model", "b"])).is_err()
+        assert (try parse_request(["remove", "x", "--yes", "--yes"])).is_err()
+        assert unique_id("MiniMax", mcode.j.obj(), 0) == "minimax-2"
+        assert unique_id(" Web_APP - Two ", mcode.j.obj(), 0) == "web-app-two"
+        assert unique_id("测试", mcode.j.obj(), 0).starts_with("provider-")
+    }
+}
+
+test "provider set-minimax-key preserves unrelated settings and sets the API source" {
+    provide { std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        std.sys.Env.Test.set("EXAMPLE_KEY", "new-credential")
+        std.sys.Fs.make_dir_all("/settings")?
+        let initial = "minimaxModelSource: token_plan\n# shared\nother: true\nminimax_api:\n  apiKey: old\n"
+        std.sys.write_text("/settings/config.yaml", initial)?
+        let opts = mcode.j.obj()
+        assert provider(opts, ["set-minimax-key", "--api-key-env", "EXAMPLE_KEY"]) == 0
+        let current = load(opts)?
+        assert current.source.contains("# shared\nother: true")
+        assert mcode.j.text(current.root, "minimaxModelSource") == "minimax_api_key"
+        assert mcode.j.text(resolve(opts), "apiKey") == "new-credential"
+        assert provider(opts, ["use", "token-plan"]) != 0
+        assert load(opts)?.source == current.source
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("new-credential")
+    }
+}
+
+test "provider use validates the effective region without persisting an override or ambient key" {
+    provide { std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "ambient-key")
+        std.sys.Fs.make_dir_all("/settings")?
+        let path = "/settings/config.yaml"
+        let raw = "region: en\nminimax_api: {baseURL: 'https://api.minimaxi.com/anthropic'}\n"
+        std.sys.write_text(path, raw)?
+        let opts = mcode.j.obj()
+        assert provider(opts, ["use", "api-key"]) != 0
+        assert std.sys.Fs.read_text(path)? == raw
+        std.sys.Env.Test.set("MAVIS_REGION", "cn")
+        assert provider(opts, ["use", "api-key"]) == 0
+        assert mcode.j.text(resolve(opts), "apiKey") == "ambient-key"
+        let saved = load(opts)?
+        assert mcode.j.text(saved.root, "region") == "en"
+        assert mcode.j.text(saved.root, "minimaxModelSource") == "minimax_api_key"
+        assert !saved.source.contains("ambient-key")
+    }
+}
+
+test "official MiniMax key changes take precedence and loopback still needs a key" {
+    provide { std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        let opts = mcode.j.obj()
+        std.sys.Fs.make_dir_all("/settings")?
+        let path = "/settings/config.yaml"
+        let raw = "minimax_api: {baseURL: 'http://localhost:7777', apiKeys: [{key: legacy-key}]}\n"
+        std.sys.write_text(path, raw)?
+        assert provider(opts, ["use", "api-key"]) != 0
+        assert std.sys.Fs.read_text(path)? == raw
+        std.sys.Env.Test.set("MCODE_PROVIDER_API_KEY", "new-key")
+        assert provider(mcode.j.put(opts, "config", .Str(path.clone())), ["set-minimax-key"]) != 0
+        assert std.sys.Fs.read_text(path)? == raw
+        assert provider(opts, ["set-minimax-key"]) == 0
+        let result = resolve(opts)
+        assert mcode.j.text(result, "apiKey") == "new-key"
+        assert mcode.j.list(mcode.j.get(result, "apiKeys")) == [.Str("new-key")]
+    }
+}

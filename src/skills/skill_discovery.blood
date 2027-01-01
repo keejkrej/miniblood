@@ -1,0 +1,196 @@
+namespace mcode.skills
+
+priv struct Root {
+    path: str,
+    source: str,
+    priority: f64 = 0.0,
+    plugin: str = "",
+    format: Format = .Local,
+    automatic: bool = false,
+}
+
+priv const SCAN_LIMIT: u64 = 64 * 1024 * 1024
+
+priv struct Catalog {
+    data_dir: str,
+    entries: Vec<std.json.Value> = [],
+    names: Set<str> = Set.new(),
+    files_left: u64 = 1024,
+    bytes_left: u64 = SCAN_LIMIT,
+    dirents_left: u64 = 8192,
+    manifest_bytes_left: u64 = 8_388_608,
+    packages_left: u64 = 256,
+    plugin_names: Set<str> = Set.new(),
+}
+
+priv fn full(catalog: Catalog) -> bool {
+    catalog.files_left == 0 || catalog.bytes_left == 0 || catalog.entries.len() >= 512
+}
+
+// Native TUI commands and aliases must keep their meaning. The upstream
+// registry also protects system and tool-gating skill names from overrides.
+priv fn reserved(key: str, workspace: bool) -> bool {
+    match key {
+        "help" | "new" | "new-bunny" | "clear" | "update" | "changelog" | "sessions" | "resume" | "continue" | "init" |
+        "goal" | "plan" | "review" | "parent" | "side" | "close-side" | "btw" | "history" | "fork" |
+        "rewind" | "edit" | "retry" | "rename" | "archive" | "compact" | "status" |
+        "tasks" | "jobs" | "output" | "permission" | "login" | "logout" | "doctor" | "config" | "context" |
+        "steer" | "feedback" | "checkin" | "settings" | "suggestions" | "statusline" |
+        "theme" | "hotkeys" | "reload" | "model" | "advisor" | "provider" | "plugins" |
+        "skills" | "mcp" | "add-dir" | "decision" | "usage" | "export" | "transcript" |
+        "copy" | "allow" | "always" | "deny" | "permissions" | "stop" | "queue" |
+        "quit" | "exit" => true,
+        "mcode-tools-master" | "minimax-code-product" | "visualize" | "space" |
+        "plugin-management" | "sidebar-section" | "sidebar-project" | "sidebar-view" |
+        "session-manage" | "session-dispatch" | "panel-manage" | "app-manage" |
+        "agent-manage" | "mcp-manage" | "cron-manage" | "memory-manage" |
+        "website-manage" | "deploy-website" | "edit-deployed-website" | "bunny-task" => true,
+        "code-review" | "deep-research" | "docx" | "lark-tools" | "llm-call" |
+        "mavis-doctor" | "pdf" | "plugin-creator" | "pptx" | "skill-creator" |
+        "skill-refiner" | "visual-page" | "x-link-reader" | "xlsx" | "control-in-app-browser" |
+        "resume-codex" | "mavis" | "im-routing" | "skill-management" | "windows-tool-bootstrap" |
+        "create-agent" | "miniapp-creator" | "inline-terminal" | "computer-use" |
+        "model-access-extension-author" => workspace,
+        _ => false,
+    }
+}
+
+priv fn register(mut catalog: Catalog, root: Root, folder: str) needs { std.sys.Fs, std.os.Libc } {
+    if full(catalog) { return }
+    catalog.files_left -= 1
+    let path = std.path.join(folder, "SKILL.md")
+    if root.automatic && !trusted_entry(catalog.data_dir, path, false) { return }
+    let .Ok(doc) = try read_budgeted(path, FILE_LIMIT, mut catalog.bytes_left) else { return }
+    let fallback = std.path.file_name(folder) ?? ""
+    let .Some(meta) = metadata(doc.text, fallback, root.format) else { return }
+    let name = if root.plugin.is_empty() { meta.name.clone() } else { "${root.plugin}:${meta.name}" }
+    let key = std.text.ascii_lower_str(name)
+    if name.len() > 128 || reserved(key, root.source.starts_with("workspace-")) ||
+        !catalog.names.insert(key) { return }
+    let description = substitute(meta.description, catalog.data_dir, .None) ?? ""
+    catalog.entries.push(mcode.j.fields([
+        ("name", .Str(name)), ("description", .Str(summary(description))),
+        ("source", .Str(root.source.clone())), ("path", .Str(path)),
+        ("stamp", .Str(doc.stamp)), ("dataDir", .Str(catalog.data_dir.clone())),
+    ]))
+}
+
+priv fn scan(mut catalog: Catalog, root: Root) needs { std.sys.Fs, std.os.Libc } {
+    if full(catalog) || catalog.dirents_left == 0 { return }
+    let .Some(folders) = children(root.path, mut catalog.dirents_left) else { return }
+    if root.format is .Agent && folders.len() > 64 { return }
+    for folder in folders {
+        if full(catalog) { break }
+        register(mut catalog, root, std.path.join(root.path, folder))
+    }
+}
+
+// Ascending from a workspace is opt-in. If there is no enclosing repository,
+// no ancestor contributes skills, even when walkUp is enabled.
+priv fn workspaces(cwd: str, walk_up: bool) -> Vec<str> needs { std.sys.Fs } {
+    if !walk_up { return [cwd.clone()] }
+    let roots: Vec<str> = []
+    let path = cwd.clone()
+    while !path.is_empty() && roots.len() < 64 {
+        roots.push(path.clone())
+        match try std.sys.Fs.lstat(std.path.join(path, ".git")) {
+            .Ok(marker) => {
+                if marker.kind is .Dir || marker.kind is .File { return roots }
+                break
+            },
+            .Err(error) => { if !(error.kind is .NotFound) { break } },
+        }
+        let parent = std.path.parent(path) ?? ""
+        if parent == path { break }
+        path = parent
+    }
+    [cwd.clone()]
+}
+
+priv fn add_external(mut roots: Vec<Root>, sources: std.json.Value, source: str,
+                     base: str, directory: str, priority: f64) {
+    let conf = mcode.j.get(sources, source)
+    if conf.is_null() && source.ends_with("-cc") {
+        conf = mcode.j.get(sources, source.replace("-cc", "-claude"))
+    }
+    if mcode.j.get(conf, "enabled") == .Bool(false) { return }
+    roots.push(Root {
+        path: std.path.join(std.path.join(base, directory), "skills"),
+        source: source.clone(),
+        priority: mcode.j.get(conf, "priority").as_f64() ?? priority,
+    })
+}
+
+priv fn rank(a: Root, b: Root) -> Ordering {
+    if a.priority > b.priority { return .Less }
+    if a.priority < b.priority { return .Greater }
+    if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+}
+
+priv fn workspace_roots(cwd: str, external: std.json.Value) -> Vec<Root> needs { std.sys.Fs } {
+    let paths = workspaces(cwd, mcode.j.flag(external, "walkUp"))
+    let sources = mcode.j.get(external, "sources")
+    let roots: Vec<Root> = []
+    for i in 0..paths.len() {
+        let start = roots.len()
+        add_external(mut roots, sources, "workspace-minimax", paths[i], ".minimax", 65.0)
+        add_external(mut roots, sources, "workspace-cc", paths[i], ".claude", 60.0)
+        add_external(mut roots, sources, "workspace-agents", paths[i], ".agents", 55.0)
+        for j in start..roots.len() {
+            roots[j].priority += (paths.len() - i).to_f64() / 1000.0
+        }
+    }
+    roots.sort_by { a, b => rank(a, b) }
+    roots
+}
+
+priv fn user_roots(home: str, external: std.json.Value) -> Vec<Root> {
+    let sources = mcode.j.get(external, "sources")
+    let roots: Vec<Root> = []
+    add_external(mut roots, sources, "user-cc", home, ".claude", 40.0)
+    add_external(mut roots, sources, "user-codex", home, ".codex", 35.0)
+    add_external(mut roots, sources, "user-agents", home, ".agents", 30.0)
+    roots.sort_by { a, b => rank(a, b) }
+    roots
+}
+
+priv fn profile_path(opts: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } {
+    let data = mcode.j.text(opts, "dataDir")
+    if data.is_empty() { data = mcode.config.data_dir(opts) }
+    // Like config and session paths, a relative MINIMAX_DATA_DIR belongs to
+    // the launching process. --cwd cannot turn a project into a user profile.
+    if !data.is_empty() && !std.path.is_abs(data) {
+        let launch = std.sys.Fs.resolve(".") ?? ""
+        if launch.is_empty() { return "" }
+        data = std.path.join(launch, data)
+    }
+    if data.is_empty() || data.contains("\x00") { return "" }
+    std.path.normalize(data)
+}
+
+/// Return only public metadata and the local identity needed to reopen each
+/// winner. Never insert Markdown bodies, unrelated config or keys into a catalog.
+pub fn discover(opts: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if mcode.j.text(opts, "mode") == "lightweight" || mcode.j.flag(opts, "review") { return [] }
+    let requested = mcode.j.text(opts, "cwd")
+    if !std.path.is_abs(requested) || requested.contains("\x00") { return [] }
+    let cwd = std.sys.Fs.resolve(requested) ?? ""
+    if !plain_dir(cwd) { return [] }
+    let home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let data = profile_path(opts)
+    let external = mcode.j.get(mcode.config.skill_settings(opts), "external")
+    let enabled = mcode.j.get(external, "enabled") != .Bool(false)
+    let catalog = Catalog { data_dir: data.clone() }
+    if enabled {
+        for root in workspace_roots(cwd, external) { scan(mut catalog, root) }
+    }
+    if !data.is_empty() {
+        scan(mut catalog, Root { source: "agent-user", path: std.path.join(data, "agents/mavis/skills") })
+        scan(mut catalog, Root { source: "user-global", path: std.path.join(data, "skills") })
+    }
+    if enabled && std.path.is_abs(home) {
+        for root in user_roots(std.path.normalize(home), external) { scan(mut catalog, root) }
+    }
+    discover_plugins(mut catalog, opts, cwd, home)
+    catalog.entries
+}

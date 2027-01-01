@@ -1,0 +1,70 @@
+namespace mcode.sandbox
+
+priv fn setting_error(message: str) -> std.json.Value {
+    mcode.j.fields([("error", .Str(message.clone())), ("code", .Str("SANDBOX_CONFIG_INVALID"))])
+}
+
+priv fn selected(mode: str) -> std.json.Value {
+    match mode {
+        "read-only" | "workspace-write" | "off" => mcode.j.fields([("mode", .Str(mode.clone()))]),
+        _ => setting_error("Choose --sandbox read-only, workspace-write or off."),
+    }
+}
+
+priv fn known_fields(v: std.json.Value, valid: Vec<str>) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() {
+        let found = false
+        for key in valid {
+            if keys.get(i) == key { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn from_profile(raw: std.json.Value) -> std.json.Value {
+    if !known_fields(raw, ["enabled", "filesystem", "network", "localAccess"]) {
+        return setting_error("Invalid sandbox object. Expected enabled, filesystem, network or localAccess.")
+    }
+    let enabled = mcode.j.get(raw, "enabled")
+    // MiniMax keeps the filesystem preference when the master switch is
+    // disabled. A saved mode alone never enables the sandbox.
+    if raw.get_view("enabled").is_none() || enabled == .Bool(false) { return selected("off") }
+    if enabled != .Bool(true) {
+        return setting_error("sandbox.enabled must be a boolean.")
+    }
+    let fs = mcode.j.get(raw, "filesystem")
+    if raw.get_view("filesystem").is_some() && !known_fields(fs, ["policy", "allowGitConfig", "denyRead", "denyWrite"]) {
+        return setting_error("Invalid sandbox.filesystem object.")
+    }
+    let policy = mcode.j.get(fs, "policy")
+    let mode = mcode.j.text(policy, "mode")
+    if fs.get_view("policy").is_some() && (!known_fields(policy, ["mode"]) || mode.is_empty()) {
+        return setting_error("Expected sandbox.filesystem.policy.mode.")
+    }
+    for field in ["denyRead", "denyWrite"] {
+        if fs.get_view(field).is_some() && mcode.j.get(fs, field) != mcode.j.arr([]) {
+            return setting_error("Custom sandbox.filesystem.$field rules are unsupported. Refusing to ignore them.")
+        }
+    }
+    // Even when the original profile requests open networking or Git writes,
+    // the Linux wrapper always isolates networking and masks existing .git.
+    match mode {
+        "read_only" => selected("read-only"),
+        "workspace_write" => selected("workspace-write"),
+        "" => selected("read-only"),
+        "full_access" => setting_error("sandbox.enabled conflicts with full_access. Choose read_only or workspace_write, or explicitly disable the sandbox."),
+        _ => setting_error("Unsupported sandbox.filesystem.policy.mode. Choose read_only or workspace_write."),
+    }
+}
+
+/// CLI selection takes precedence over the MiniMax profile. Keep invalid
+/// requested policies distinct from explicit opt-out.
+pub fn settings(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    if opts.get_view("sandbox").is_some() { return selected(mcode.j.text(opts, "sandbox")) }
+    let profile = mcode.config.sandbox_settings(opts)
+    if profile.get_view("error").is_some() { return profile }
+    if profile.get_view("sandbox").is_none() { return selected("off") }
+    from_profile(mcode.j.get(profile, "sandbox"))
+}

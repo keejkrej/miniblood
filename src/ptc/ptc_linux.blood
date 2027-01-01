@@ -1,0 +1,127 @@
+namespace mcode.ptc
+
+// An explicit path is the trust decision. There is no PATH or workspace
+// discovery for the VM, or unsandboxed fallback when a launcher is missing.
+priv struct Engine {
+    worker: str
+    identity: std.sys.FileId
+}
+
+priv fn unavailable() -> Problem {
+    Problem {
+        code: "ptc_unavailable",
+        message: "Expected a trusted native PsychoScript worker outside this workspace and working Linux isolation.",
+    }
+}
+
+priv fn executable(meta: std.sys.Stat) -> bool {
+    meta.kind is .File && meta.len >= 64 && (meta.mode & 0x49) != 0 && (meta.mode & 0xc12) == 0
+}
+
+priv fn elf(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, 0, 20, mut buf) ?? 0) != 20 { return false }
+    let b = buf.view_of()
+    b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' && b[4] == 2 && b[5] == 1 &&
+        (b[16] == 2 || b[16] == 3) && b[17] == 0
+}
+
+priv fn engine() -> Option<Engine> needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let .Some(path) = std.sys.Env.var("MCODE_PTC_WORKER") else { return .None }
+    if !path.starts_with("/") || path.contains("\0") || (std.sys.Fs.resolve(path) ?? "") != path { return .None }
+    for helper in ["/bin/bash", "/usr/bin/prlimit", "/usr/bin/bwrap"] {
+        let .Ok(info) = try std.sys.Fs.lstat(helper) else { return .None }
+        if !executable(info) { return .None }
+    }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(meta) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if !executable(meta) || meta.nlink != 1 || !elf(fd) { return .None }
+    let .Some(identity) = meta.file_id() else { return .None }
+    .Some(Engine { worker: path, identity })
+}
+
+// The initially resolved path must still consist of real directories. Check
+// each ancestor by device and inode, including aliases of the workspace root.
+// A root-owned sticky temporary directory can hold a private installation.
+priv fn parent_dir(path: str, workspace: std.sys.FileId, uid: u32) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let parts = path.split("/")
+    let first = std.os.DirFd.open_dir_nofollow("/")?
+    let private = false
+    loop (dir = move first, i: u64 = 1) {
+        let next = try {
+            let raw = dir.borrow().fstat()?
+            let owner = std.sys.stat_uid(raw)
+            let meta = std.sys.stat_meta(raw)
+            let sticky = owner == 0 && (meta.mode & 0x200) != 0
+            let .Some(id) = meta.file_id() else { fail std.os.Errno { code: std.os.EPERM } }
+            if id == workspace || (owner != 0 && owner != uid) ||
+                (!private && !sticky && (meta.mode & 0x12) != 0) {
+                fail std.os.Errno { code: std.os.EPERM }
+            }
+            if owner == uid && (meta.mode & 0x09) == 0 { private = true }
+            if i + 1 == parts.len() { break move dir }
+            dir.open_dir_at_nofollow(parts[i])?
+        } catch {
+            e => {
+                dir.close_quiet()
+                fail e
+            },
+        }
+        dir.close_quiet()
+        continue(move next, i + 1)
+    }
+}
+
+priv fn pin(adapter: Engine, root: str) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    if std.path.is_under_in(.Posix, adapter.worker, root) { fail unavailable() }
+    let .Some(uid) = std.os.current_euid() else { fail unavailable() }
+    let .Ok(stat) = try std.sys.Fs.stat(root) else { fail unavailable() }
+    let .Some(id) = stat.file_id() else { fail unavailable() }
+    let .Ok(dir) = try parent_dir(adapter.worker, id, uid) else { fail unavailable() }
+    defer dir.close_quiet()
+    let leaf = std.path.file_name(adapter.worker) ?? ""
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let .Ok(fd) = try dir.open_at_bytes(leaf, flags, 0) else { fail unavailable() }
+    errdefer std.os.close_quiet(move fd)
+    let .Ok(raw) = try fd.fstat() else { fail unavailable() }
+    let owner = std.sys.stat_uid(raw)
+    let meta = std.sys.stat_meta(raw)
+    if (owner != 0 && owner != uid) || !executable(meta) || meta.nlink != 1 ||
+        meta.file_id() != .Some(adapter.identity) || !elf(fd) { fail unavailable() }
+    move fd
+}
+
+// spawn_io closes the pinned descriptor on exec. This constant shim reopens
+// it as fd 3 before entering a private user/PID namespace. No source, inputs,
+// filenames from the workspace or guest values are interpolated into argv.
+priv const LAUNCH: str = r#"for f in /proc/self/fd/*; do case "$f" in /proc/self/fd/[012]) continue;; esac; n=${f##*/}; exec {n}>&- || exit 126; done; exec 3<"$1" || exit 126; shift; exec /usr/bin/prlimit "$@""#
+
+priv fn sandbox(fd: std.os.Fd) -> std.sys.Command {
+    let source = "/proc/${std.os.current_pid()}/fd/${fd.borrow().raw_fd()}"
+    let cmd = std.sys.command("/bin/bash")
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    cmd.args = [
+        "--noprofile", "--norc", "-c", LAUNCH, "mcode-ptc", source,
+        "--as=268435456:268435456", "--cpu=2:2", "--core=0:0", "--fsize=0:0", "--nofile=64:64",
+        "--", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
+        "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--hostname", "mcode-ptc", "--clearenv",
+        "--ro-bind-fd", "3", "/worker",
+    ]
+    // Only the dynamic loader and C and math libraries are mounted. No
+    // workspace, /proc, /dev, home, system tools or writable temp directory.
+    for lib in ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1",
+        "/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libm.so.6",
+        "/lib/aarch64-linux-gnu/libc.so.6", "/lib/aarch64-linux-gnu/libm.so.6",
+        "/lib64/libc.so.6", "/lib64/libm.so.6", "/lib/libc.so.6", "/lib/libm.so.6"] {
+        cmd.args.push("--ro-bind-try")
+        cmd.args.push(lib.clone())
+        cmd.args.push(lib.clone())
+    }
+    for arg in ["--remount-ro", "/", "--chdir", "/", "--", "/worker"] { cmd.args.push(arg.clone()) }
+    cmd
+}

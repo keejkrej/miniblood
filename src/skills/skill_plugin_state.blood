@@ -1,0 +1,126 @@
+namespace mcode.skills
+
+// A profile-local record of canonical package roots. Never modify a manifest
+// or the reference runtime's database. Reads never create a file.
+priv const PLUGIN_STATE: str = "mcode-plugins.json"
+priv const PLUGIN_LOCK: str = "mcode-plugins.lock"
+priv const DISABLED_LIMIT: u64 = 1024
+
+priv fn state_roots(data: str, text: str) -> Option<Vec<str>> {
+    let value = mcode.j.parse(text)
+    let .Object { keys, .. } = value else { return .None }
+    let entries = mcode.j.get(value, "disabledRoots")
+    if keys.len() != 2 || mcode.j.get(value, "version") != mcode.j.n(1) ||
+        !entries.is_array() || entries.len() > DISABLED_LIMIT { return .None }
+    let roots: Vec<str> = []
+    let base = std.path.join(data, "plugins")
+    for item in mcode.j.list(entries) {
+        let path = mcode.j.strval(item)
+        if path.is_empty() || path.contains("\x00") || path != std.path.normalize(path) ||
+            (std.path.parent(path) ?? "") != base || !child(std.path.file_name(path) ?? "") ||
+            roots.contains(path) { return .None }
+        roots.push(path)
+    }
+    .Some(roots)
+}
+
+priv fn private_file(raw: std.sys.CStat) -> bool {
+    let st = std.sys.stat_meta(raw)
+    st.kind is .File && st.nlink == 1 && owned(raw) && (st.mode & 0o077) == 0
+}
+
+priv fn read_state(dir: std.os.DirFd, data: str) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let raw = dir.fstatat(PLUGIN_STATE, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        e => {
+            if e.code == std.os.ENOENT { return [] }
+            fail e
+        },
+    }
+    if !private_file(raw) { fail std.sys.io(.Denied, PLUGIN_STATE) }
+    let fd = dir.open_at_bytes(PLUGIN_STATE, std.os.O_RDONLY | std.os.O_CLOEXEC |
+        std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    let opened = fd.fstat()?
+    if !private_file(opened) || stamp(std.sys.stat_meta(raw)) != stamp(std.sys.stat_meta(opened)) {
+        fail std.sys.io(.Denied, PLUGIN_STATE)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, HEADER_LIMIT)?
+    let .Some(roots) = state_roots(data, bytes.to_str() ?? "") else {
+        fail std.sys.io(.Invalid, PLUGIN_STATE)
+    }
+    roots
+}
+
+// None means the state cannot be trusted. No automatic plugins are active
+// until it can be read again. Non-profile --plugin roots remain independent.
+priv fn disabled_roots(data: str) -> Option<Vec<str>> needs { std.sys.Fs, std.os.Libc } {
+    if data.is_empty() { return .Some([]) }
+    let root = std.path.join(data, "plugins")
+    match try std.sys.Fs.lstat(root) {
+        .Err(e) => return if e.kind is .NotFound { .Some([]) } else { .None },
+        .Ok(st) => { if !(st.kind is .Dir) { return .None } },
+    }
+    if !trusted_entry(data, root, true) { return .None }
+    if !std.sys.allows_native_watch() {
+        let path = std.path.join(data, PLUGIN_STATE)
+        if !(std.sys.Fs.exists(path) ?? false) { return .Some([]) }
+        let .Ok(doc) = try read_file(path, HEADER_LIMIT) else { return .None }
+        return state_roots(data, doc.text)
+    }
+    let .Ok(dir) = try directory(data, data) else { return .None }
+    defer dir.close_quiet()
+    let roots: Option<Vec<str>> = try read_state(dir, data)
+    roots
+}
+
+// Serialize read-modify-write with an advisory lock in the profile. All file
+// operations use the same anchored directory descriptor, never a selector.
+priv fn save_toggle(data: str, root: str, enabled: bool) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    if !std.sys.allows_native_watch() || !trusted_entry(data, root, true) ||
+        (std.path.parent(root) ?? "") != std.path.join(data, "plugins") {
+        fail std.sys.io(.Denied, PLUGIN_STATE)
+    }
+    let dir = directory(data, data)?
+    defer dir.close_quiet()
+    match try dir.fstatat(PLUGIN_LOCK, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => { if !private_file(raw) { fail std.sys.io(.Denied, PLUGIN_LOCK) } },
+        .Err(e) => { if e.code != std.os.ENOENT { fail e } },
+    }
+    let lock = dir.open_at_bytes(PLUGIN_LOCK, std.os.O_RDWR | std.os.O_CREAT |
+        std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0o600)?
+    defer std.os.close_quiet(move lock)
+    if !private_file(lock.fstat()?) { fail std.sys.io(.Denied, PLUGIN_LOCK) }
+    std.os.flock(lock, .ExclusiveNonBlocking)?
+    let current = read_state(dir, data)?
+    let already_enabled = !current.contains(root)
+    if already_enabled == enabled { return true }
+    let changed: Vec<str> = []
+    for path in current {
+        if path != root { changed.push(path.clone()) }
+    }
+    if !enabled { changed.push(root.clone()) }
+    changed.sort()
+    let disabled: Vec<std.json.Value> = []
+    for path in changed { disabled.push(.Str(path.clone())) }
+    let value = mcode.j.fields([("version", mcode.j.n(1)), ("disabledRoots", mcode.j.arr(disabled))])
+    let text = "${std.json.encode(value)}\n"
+    if text.len() > HEADER_LIMIT || changed.len() > DISABLED_LIMIT { fail std.sys.io(.Invalid, PLUGIN_STATE) }
+
+    let (pid, seed) = std.sys.Fs.temp_seed(PLUGIN_STATE)
+    let tmp = ".mcode-plugins-$pid-$seed.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(tmp, flags, 0o600)?
+    errdefer { let _ = try dir.unlink_at(tmp, 0) }
+    {
+        errdefer std.os.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.os.close(move fd)?
+    // Refuse to overwrite a manual edit made outside the advisory lock.
+    if read_state(dir, data)? != current { fail std.sys.io(.Invalid, PLUGIN_STATE) }
+    dir.rename_at_bytes(tmp, dir, PLUGIN_STATE)?
+    (try dir.sync()).is_ok()
+}

@@ -1,0 +1,191 @@
+namespace mcode.mcp
+
+priv const MAX_SEARCH_BYTES: u64 = 32_768
+
+priv struct SearchHit {
+    name: str,
+    index: u64,
+    score: f64 = 1.0,
+}
+
+priv struct Matches {
+    hits: Vec<SearchHit> = [],
+    missing: Vec<std.json.Value> = [],
+    listing: bool = false,
+    selected: bool = false,
+}
+
+priv fn unquoted(text: str) -> str {
+    let value = text.trim()
+    for quote in ["\"", "'", "\x60"] {
+        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+            return value[1..value.len() - 1].trim()
+        }
+    }
+    value
+}
+
+// Favor exact spelling. Fold case and accept a bare name for select: only
+// when that still identifies one tool. Invocation always needs the full name.
+priv fn lookup(names: Vec<str>, requested: str) -> Option<SearchHit> {
+    let key = std.text.ascii_lower_str(requested)
+    let bare = !key.starts_with("mcp__")
+    let best: Option<SearchHit> = .None
+    let matches: u64 = 0
+    let sensitive = false
+    for i in 0..names.len() {
+        let name = names[i]
+        let candidate = if bare { name.split("__").get(2) ?? "" } else { name.clone() }
+        if std.text.ascii_lower_str(candidate) != key { continue }
+        if candidate == requested {
+            if !sensitive { matches = 0 }
+            sensitive = true
+        } else if sensitive { continue }
+        best = .Some(SearchHit { name: name.clone(), index: i })
+        matches += 1
+    }
+    if matches == 1 { best } else { .None }
+}
+
+priv fn selected_names(names: Vec<str>, query: str) -> Matches fails { Problem } {
+    let result = Matches { selected: true }
+    let requested: Vec<str> = []
+    let found: Vec<str> = []
+    for token in query.split(",") {
+        let name = unquoted(token)
+        if name.is_empty() || requested.contains(name) { continue }
+        if requested.len() == 64 { fail problem("select: accepts up to 64 names.") }
+        requested.push(name.clone())
+        if lookup(names, name) is .Some(hit) {
+            if !found.contains(hit.name) {
+                found.push(hit.name.clone())
+                result.hits.push(hit.clone())
+            }
+        } else { result.missing.push(.Str(name)) }
+    }
+    if requested.is_empty() { fail problem("select: needs at least one tool name.") }
+    result
+}
+
+priv fn by_score(a: SearchHit, b: SearchHit) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn definition(inventory: std.json.Value, index: u64) -> std.json.Value {
+    let .Some(tool) = inventory.at_view(index) else { return .Null }
+    mcode.j.get(tool, "function")
+}
+
+priv fn filter_tools(inventory: std.json.Value, query: str, pattern: str) -> Matches fails { Problem } {
+    let names: Vec<str> = []
+    for i in 0..inventory.len() {
+        let .Some(tool) = inventory.at_view(i) else { fail problem("Invalid MCP catalog.") }
+        let .Some(function) = tool.get_view("function") else { fail problem("Invalid MCP catalog.") }
+        names.push(mcode.j.text(function, "name"))
+    }
+    let lower = std.text.ascii_lower_str(query)
+    if lower.starts_with("select:") {
+        if !pattern.is_empty() { fail problem("Use select: without a regex.") }
+        return selected_names(names, query[7..])?
+    }
+    let result = Matches {}
+    let prefix = ""
+    if lower.starts_with("mcp__") && !lower.contains(",") && lower.split_whitespace().len() == 1 {
+        if lookup(names, query) is .Some(hit) {
+            prefix = hit.name.clone()
+        } else {
+            prefix = if lower.ends_with("__") { lower.clone() } else { "${lower}__" }
+            result.listing = true
+        }
+    }
+    let expression = if pattern.is_empty() { "." } else { "(?i)$pattern" }
+    let matcher = regex.Matcher.compile(expression, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail problem("Invalid or unsupported tool_search regex."),
+    }
+    if prefix.is_empty() {
+        result.hits = ranked(inventory, names, query, pattern, matcher)?
+    } else {
+        for i in 0..names.len() {
+            let name = names[i]
+            if result.listing && !std.text.ascii_lower_str(name).starts_with(prefix) { continue }
+            if !result.listing && name != prefix { continue }
+            if !pattern.is_empty() && !regex.is_match(matcher, indexed_text(definition(inventory, i))) { continue }
+            result.hits.push(SearchHit { name: name.clone(), index: i })
+        }
+    }
+    if result.hits.is_empty() && result.listing { result.missing.push(.Str(query.clone())) }
+    result.hits.sort_by { a, b => by_score(a, b) }
+    result
+}
+
+priv fn serialize_page(matches: Matches, hits: Vec<std.json.Value>, consumed: u64, oversized: Vec<std.json.Value>) -> str {
+    let out = std.json.object()
+    out.push("hits", mcode.j.arr(hits))
+    out.push("total", mcode.j.n(matches.hits.len()))
+    out.push("returned", mcode.j.n(hits.len()))
+    if consumed < matches.hits.len() {
+        out.push("next_offset", mcode.j.n(consumed))
+        out.push("omitted", mcode.j.n(matches.hits.len() - consumed))
+    }
+    if !matches.missing.is_empty() { out.push("not_found", mcode.j.arr(matches.missing)) }
+    if !oversized.is_empty() { out.push("oversized", mcode.j.arr(oversized)) }
+    std.json.encode(out.finish())
+}
+
+// Never truncate a JSON result in the middle of a schema. A single oversized
+// definition advances the cursor, so the caller can still reach later tools.
+priv fn page(inventory: std.json.Value, matches: Matches, offset: u64, limit: u64) -> str {
+    let hits: Vec<std.json.Value> = []
+    let oversized: Vec<std.json.Value> = []
+    let start = std.num.min(offset, matches.hits.len())
+    let text = serialize_page(matches, hits, start, oversized)
+    for i in start..std.num.min(matches.hits.len(), start + limit) {
+        let hit = matches.hits[i]
+        let function = definition(inventory, hit.index)
+        hits.push(mcode.j.fields([
+            ("name", .Str(hit.name.clone())), ("description", mcode.j.get(function, "description")),
+            ("input_schema", mcode.j.get(function, "parameters")), ("score", std.json.Value.from_f64(hit.score)),
+        ]))
+        let candidate = serialize_page(matches, hits, i + 1, oversized)
+        if candidate.len() > MAX_SEARCH_BYTES {
+            if i == start {
+                oversized.push(.Str(hit.name.clone()))
+                text = serialize_page(matches, [], i + 1, oversized)
+            }
+            break
+        }
+        text = candidate
+    }
+    text
+}
+
+priv fn search(catalog: std.json.Value, args: std.json.Value) -> str fails { Problem } {
+    if !fields_allowed(args, ["query", "regex", "top_k", "offset"]) {
+        fail problem("tool_search accepts query, regex, top_k and offset.")
+    }
+    for key in ["query", "regex"] {
+        if args.get_view(key) is .Some(value) {
+            if !value.is_str() { fail problem("$key must be a string.") }
+        }
+    }
+    let query = mcode.j.text(args, "query")
+    let pattern = mcode.j.text(args, "regex")
+    if query.len() > 512 || pattern.len() > 256 { fail problem("Maximum query size is 512 bytes and regex is 256 bytes.") }
+    if query.trim().is_empty() && pattern.trim().is_empty() { fail problem("Provide a tool_search query or regex.") }
+    let offset: u64 = 0
+    if args.get_view("offset") is .Some(value) {
+        offset = value.as_u64() ?? fail problem("offset must be a non-negative integer.")
+    }
+    let limit: u64 = 0
+    if args.get_view("top_k") is .Some(value) {
+        limit = value.as_u64() ?? 0
+        if limit < 1 || limit > 20 { fail problem("top_k must be an integer from 1 to 20.") }
+    }
+    let .Some(inventory) = catalog.get_view("inventory") else { fail problem("No deferred MCP tools.") }
+    let matches = filter_tools(inventory, unquoted(query), pattern)?
+    if matches.selected { limit = 64 }
+    if limit == 0 { limit = if matches.listing { 20 } else { 5 } }
+    page(inventory, matches, offset, limit)
+}

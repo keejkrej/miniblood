@@ -1,0 +1,164 @@
+namespace mcode.delegation
+
+priv fn session_title(input: str) -> str {
+    let count: u64 = 0
+    let gap = false
+    let title = ""
+    for c in input.chars() {
+        if std.text.is_whitespace(c) || c == 65279 {
+            gap = count > 0
+            continue
+        }
+        if gap { title.push(" "); count += 1; gap = false }
+        count += 1
+        if count > 50 { return "" }
+        std.text.push_char(mut title, c)
+    }
+    title
+}
+
+priv fn validate_task(args: std.json.Value) -> str {
+    if !conform(args, ["description", "prompt", "agent_name", "model", "effort", "run_in_background"]) {
+        return "Invalid task arguments. Use description, prompt, agent_name and optional model, effort or run_in_background."
+    }
+    if session_title(mcode.j.text(args, "description")).is_empty() {
+        return "Task description must contain 1-50 Unicode characters after normalization."
+    }
+    let prompt = mcode.j.text(args, "prompt")
+    if prompt.trim().is_empty() || prompt.len() > 262_144 {
+        return "Provide a self-contained task prompt up to 256 KiB."
+    }
+    if !one_of(mcode.j.text(args, "agent_name"), ["worker", "explore", "verifier"]) {
+        return "Unknown agent_name. Choose worker, explore or verifier."
+    }
+    for key in ["model", "effort"] {
+        if args.get_view(key) is .Some(v) && mcode.j.strval(v).trim().is_empty() {
+            return "Task $key must not be blank."
+        }
+    }
+    ""
+}
+
+priv fn child_options(opts: std.json.Value, agent: str, id: str, timeout: u64) -> std.json.Value {
+    let permission = mcode.j.text(opts, "permission")
+    if agent != "worker" || !one_of(permission, ["smart", "full", "off", ""]) {
+        permission = "read"
+    }
+    let identity = match agent {
+        "explore" => "Explore the project read-only. Report relevant evidence, including paths and line numbers. Do not modify files."
+        "verifier" => "Independently verify the assignment read-only. Explain evidence and remaining uncertainty. End with one VERDICT: PASS, VERDICT: FAIL or VERDICT: PARTIAL line."
+        _ => "Complete only the assigned task within its explicit scope. Preserve unrelated work. Report what you changed, the checks you ran, and any remaining issues."
+    }
+    let child = std.json.object()
+    for key in ["cwd", "dataDir", "profile", "config", "sandbox", "workspaceIdentity"] {
+        if opts.get_view(key) is .Some(v) { child.push(key, v) }
+    }
+    child.push("systemPrompt", .Str(identity))
+    child.push("sessionId", .Str(id.clone()))
+    child.push("permission", .Str(permission))
+    child.push("mode", .Str("standard"))
+    child.push("outputFormat", .Str("text"))
+    child.push("interactive", .Bool(false))
+    child.push("noDelegation", .Bool(true))
+    child.push("foregroundTask", .Bool(true))
+    child.push("timeoutMs", mcode.j.n(timeout))
+    child.push("maxSteps", mcode.j.n(bounded(opts, "maxSteps", 8)))
+    child.finish()
+}
+
+priv fn run_task(mut registry: Registry, args: std.json.Value, opts: std.json.Value, config: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let timer = std.time.Timer.start()
+    let issue = validate_task(args)
+    if !issue.is_empty() { return rejected(issue) }
+    let agent = mcode.j.text(args, "agent_name")
+    if mcode.j.flag(args, "run_in_background") {
+        let details = mcode.j.fields([
+            ("agent_name", .Str(agent)), ("status", .Str("background_output_unavailable")),
+            ("error_code", .Str("TASK_BACKGROUND_OUTPUT_UNAVAILABLE")),
+        ])
+        return tool_result("<task_error>Background task execution requires native task_output. Set run_in_background=false to run the task in the foreground.</task_error>", true, details, .Null, 0)
+    }
+    let settings = child_config(args, opts, config)
+    if !settings.is_object() {
+        return rejected("<task_error>Requested model or effort is unavailable on the current provider. No child was started.</task_error>")
+    }
+    let child = mcode.sessions.fresh(mcode.j.text(opts, "cwd"))
+    let id = mcode.j.text(child, "id")
+    if id.is_empty() { return rejected("<task_error>Could not create an isolated child session.</task_error>") }
+    child = mcode.j.put(child, "title", .Str(session_title(mcode.j.text(args, "description"))))
+    settings = mcode.j.put(settings, "sessionId", .Str(id.clone()))
+    let entry = Child { agent, session: child, settings }
+    run_round(mut registry, move entry, opts, mcode.j.text(args, "prompt"), timer)
+}
+
+// Owned by a single runtime Turn. Neither a saved transcript nor a model's
+// arguments can create an entry or replace its resolved provider settings.
+pub struct Registry {
+    priv children: Vec<Child> = []
+}
+
+pub fn Registry.empty() -> Registry { Registry {} }
+
+priv struct Child {
+    agent: str
+    session: std.json.Value
+    settings: std.json.Value
+    handles: Vec<str> = []
+    ledger: mcode.runtime.ReadLedger = mcode.runtime.ReadLedger.empty()
+}
+
+priv fn append_error(id: str, code: str, status: u64, message: str) -> std.json.Value {
+    let safe = escape(id).replace("\"", "&quot;").replace("'", "&apos;")
+    let text = "<task_append_error task_id=\"$safe\" code=\"$code\">$message</task_append_error>"
+    let details = mcode.j.fields([
+        ("task_id", .Str(id.clone())), ("code", .Str(code.clone())), ("status", mcode.j.n(status)),
+        ("accepted", .Bool(false)), ("error_message", .Str(message.clone())),
+    ])
+    tool_result(text, true, details, .Null, 0)
+}
+
+priv fn append_task(mut registry: Registry, args: std.json.Value, opts: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let timer = std.time.Timer.start()
+    let id = mcode.j.text(args, "task_id").trim()
+    let content = mcode.j.text(args, "content").trim()
+    if !conform(args, ["task_id", "content"]) || id.is_empty() || id.len() > 256 {
+        return append_error("", "INVALID_ARGUMENT", 400, "task_append requires a task_id and content only.")
+    }
+    if content.is_empty() || content.len() > 262_144 {
+        return append_error(id, "INVALID_ARGUMENT", 400, "Provide nonblank follow-up content up to 256 KiB.")
+    }
+    for i in 0..registry.children.len() {
+        if registry.children[i].handles.contains(id) {
+            let entry = registry.children.swap_remove(i) ?? break
+            return run_round(mut registry, move entry, opts, content, timer)
+        }
+    }
+    append_error(id, "TASK_NOT_FOUND", 404, "No successful foreground child with that task_id in this turn.")
+}
+
+priv fn run_round(mut registry: Registry, move entry: Child, opts: std.json.Value, prompt: str, timer: std.time.Timer) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let appended = !entry.handles.is_empty()
+    if appended {
+        // An early return before advance() must not bill or report the prior round.
+        entry.session = mcode.j.put(entry.session, "observedSteps", mcode.j.n(0))
+        entry.session = mcode.j.put(entry.session, "observedFiles", .Null)
+    }
+    let deadline = bounded(opts, "timeoutMs", 120_000)
+    let used = timer.elapsed_ms()
+    if used >= deadline { return rejected("<task_error>The task deadline has elapsed.</task_error>") }
+    let options = child_options(opts, entry.agent, mcode.j.text(entry.session, "id"), deadline - used)
+    let result = mcode.runtime.run_with_ledger(mut entry.session, options, entry.settings, prompt, mut entry.ledger) {
+        _, _, _, _ => false
+    }
+    let response = report(entry.agent, entry.session, result, entry.settings, appended)
+    // Keep a single replay history even when an older handle is used. Retire
+    // all handles on failure, since a partial exchange may not be replayable.
+    if !mcode.j.flag(response, "isError") {
+        entry.handles.push(mcode.j.text(mcode.j.get(response, "details"), "task_id"))
+        registry.children.push(move entry)
+    }
+    response
+}

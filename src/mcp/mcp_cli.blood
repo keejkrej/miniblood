@@ -1,0 +1,150 @@
+namespace mcode.mcp
+
+priv const HELP: str = "Usage: mcode mcp list [--project [DIR]] [--json]\n       mcode mcp show NAME [--json]\n       mcode mcp test NAME [--json]\n\nList and show never start a process. Test starts the named profile server\nand lists its tools. Project entries are for inspection only."
+
+priv fn output(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
+    code
+}
+
+priv fn command_error(message: str, json: bool, code: u8) -> u8 needs { std.sys.Stdio } {
+    if json {
+        return output(std.json.encode(mcode.j.fields([("success", .Bool(false)), ("error", .Str(message.clone()))])), code)
+    }
+    std.sys.Stdio.eprintln(message)
+    code
+}
+
+priv fn summary(server: Server) -> std.json.Value {
+    let item = mcode.j.fields([
+        ("name", .Str(server.name.clone())), ("transport", .Str(server.transport.clone())),
+        ("status", .Str(server.status.clone())), ("source", .Str(server.source.clone())),
+        ("trusted", .Bool(mcode.j.flag(server.config, "trusted"))),
+    ])
+    if server.timeout_ms > 0 { item = mcode.j.put(item, "timeoutMs", mcode.j.n(server.timeout_ms)) }
+    item
+}
+
+// Keep project preview completely separate from user Server records. Avoid
+// expanding environment variables or copying credentials into terminal output.
+priv fn project_preview(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Problem } {
+    let root = resolved(dir)
+    if root.is_empty() { fail problem("Invalid MCP project directory.") }
+    let st = std.sys.Fs.stat(root) catch {
+        std.sys.IoError { .. } => fail problem("MCP project directory not found."),
+    }
+    if !(st.kind is .Dir) { fail problem("MCP project path must be a directory.") }
+    let path = std.path.join(root, ".mcp.json")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return [] }
+            fail problem("Cannot read .mcp.json safely. Expected a regular file up to 1 MiB.")
+        },
+    }
+    let doc = std.json.Value.parse_bytes(data) ?? .Null
+    let .Object { keys, values } = mcode.j.get(doc, "mcpServers") else {
+        fail problem("Expected a JSON mcpServers object in .mcp.json.")
+    }
+    if keys.len() > 64 { fail problem("Too many MCP servers in .mcp.json (maximum 64).") }
+    let items: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        if !valid_server_name(name) || names.contains(name) {
+            fail problem("Invalid or duplicate MCP server name in .mcp.json.")
+        }
+        names.push(name.clone())
+        let cfg = values.get(i)
+        let state = if !cfg.is_object() { "invalid" } else if mcode.j.get(cfg, "enabled") == .Bool(false) {
+            "disabled"
+        } else { "unapproved" }
+        items.push(mcode.j.fields([
+            ("name", .Str(name.clone())), ("transport", .Str(transport(cfg))),
+            ("status", .Str(state)), ("source", .Str(".mcp.json")), ("trusted", .Bool(false)),
+        ]))
+    }
+    items
+}
+
+priv fn row(item: std.json.Value) -> str {
+    let name = mcode.j.text(item, "name")
+    let kind = mcode.j.text(item, "transport")
+    let status = mcode.j.text(item, "status")
+    let source = mcode.j.text(item, "source")
+    "$name  $kind  $status  ($source)"
+}
+
+priv fn listing(items: Vec<std.json.Value>, scope: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let value = mcode.j.fields([("scope", .Str(scope.clone())), ("servers", mcode.j.arr(items))])
+        return output(std.json.encode(value), 0)
+    }
+    if items.is_empty() { return output("No $scope MCP servers configured.", 0) }
+    let lines: Vec<str> = []
+    for item in items { lines.push(row(item)) }
+    output(std.text.join(lines, "\n"), 0)
+}
+
+priv fn test_server(server: Server, opts: std.json.Value, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if server.status != "ready" && server.status != "untrusted" {
+        return command_error("MCP server ${server.name} is ${server.status}.", json, 1)
+    }
+    let deadline = std.sys.Clock.now() + budget_ms(opts, true) * 1_000_000
+    let reply = run_server(server, opts, .None, deadline) catch {
+        Problem { message } => return command_error(message, json, 1),
+    }
+    let result = reply.value
+    let names: Vec<std.json.Value> = []
+    let text = "${server.name} connected (${result.len()} tools)"
+    for item in mcode.j.list(result) {
+        let name = mcode.j.text(item, "name")
+        text.push("\n- $name")
+        names.push(.Str(name))
+    }
+    if json {
+        let value = mcode.j.fields([
+            ("name", .Str(server.name.clone())), ("success", .Bool(true)), ("tools", mcode.j.arr(names)),
+        ])
+        return output(std.json.encode(value), 0)
+    }
+    output(text, 0)
+}
+
+/// list/show are purely descriptive. Only an explicit test of one profile
+/// server can start a subprocess through the management CLI.
+pub fn command(opts: std.json.Value, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let json = args.contains("--json") || mcode.j.text(opts, "outputFormat") == "json"
+    if args.contains("--help") || args.contains("-h") || (args.get(0) ?? "") == "help" {
+        return output(HELP, 0)
+    }
+    let words: Vec<str> = []
+    for word in args { if word != "--json" { words.push(word.clone()) } }
+    let action = words.get(0) ?? "list"
+    let name = words.get(1) ?? ""
+    if action == "list" && name == "--project" && words.len() <= 3 {
+        let dir = words.get(2) ?? "."
+        if dir.starts_with("-") { return command_error(HELP, json, 2) }
+        if !std.path.is_abs(dir) { dir = std.path.join(mcode.j.text(opts, "cwd"), dir) }
+        let items = project_preview(dir) catch { Problem { message } => return command_error(message, json, 1) }
+        return listing(items, "project", json)
+    }
+    if !((action == "list" && words.len() <= 1) ||
+        ((action == "show" || action == "test") && words.len() == 2 && !name.starts_with("-") && valid_server_name(name))) {
+        return command_error(HELP, json, 2)
+    }
+    let servers = servers_for(opts) catch { Problem { message } => return command_error(message, json, 1) }
+    let items: Vec<std.json.Value> = []
+    for server in servers {
+        if action == "list" {
+            items.push(summary(server))
+        } else if server.name == name {
+            if action == "test" { return test_server(server, opts, json) }
+            let item = summary(server)
+            return output(if json { std.json.encode(item) } else { row(item) }, 0)
+        }
+    }
+    if action != "list" { return command_error("No profile MCP server named $name.", json, 1) }
+    listing(items, "profile", json)
+}

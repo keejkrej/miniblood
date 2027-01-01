@@ -1,0 +1,137 @@
+namespace mcode.migration
+
+// Canonical offsets come from JavaScript strings. Decode the selected
+// UTF-16 slice strictly so neither endpoint can bisect a surrogate pair.
+priv fn query(msg: std.json.Value, content: str) -> str fails { Invalid } {
+    if msg.get_view("genuineUserQueryText") is .Some(value) {
+        return value.as_str() ?? fail invalid("Invalid genuine user query.")
+    }
+    let range = mcode.j.get(msg, "canonicalTextRange")
+    let start = mcode.j.get(range, "startOffset").as_u64() ?? fail invalid("Missing or invalid user text range.")
+    let end = mcode.j.get(range, "endOffset").as_u64() ?? fail invalid("Invalid user text range.")
+    let units = std.utf16.utf8_to_utf16(content)
+    if start > end || end > units.len() { fail invalid("User text range is outside the message.") }
+    std.utf16.utf16_to_utf8_strict(units.view_of()[start..end]) ?? fail invalid("Range splits a UTF-16 surrogate pair.")
+}
+
+// Check the container signature and framing without decoding image pixels.
+// These bytes are copied into a data URL. No path, URL or sidecar is opened.
+priv fn image_header(bytes: [u8], mime: str) -> bool {
+    let n = bytes.len()
+    match mime {
+        "image/png" => n >= 57 && bytes[0] == 137 && std.bytes.eq(bytes[1..8], "PNG\r\n\x1a\n") &&
+            std.bytes.load_u32_be(bytes, 8) == 13 && std.bytes.eq(bytes[12..16], "IHDR") &&
+            std.bytes.load_u32_be(bytes, 16) != 0 && std.bytes.load_u32_be(bytes, 20) != 0 &&
+            std.bytes.eq(bytes[n - 8..n - 4], "IEND"),
+        "image/jpeg" => n >= 12 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 &&
+            bytes[n - 2] == 255 && bytes[n - 1] == 217,
+        "image/gif" => n >= 14 && (std.bytes.eq(bytes[0..6], "GIF87a") || std.bytes.eq(bytes[0..6], "GIF89a")) &&
+            (bytes[6] != 0 || bytes[7] != 0) && (bytes[8] != 0 || bytes[9] != 0) && bytes[n - 1] == ';',
+        "image/webp" => n >= 20 && std.bytes.eq(bytes[0..4], "RIFF") &&
+            std.bytes.load_u32_le(bytes, 4).to_u64() == n - 8 && std.bytes.eq(bytes[8..15], "WEBPVP8") &&
+            (bytes[15] == ' ' || bytes[15] == 'L' || bytes[15] == 'X'),
+        _ => false,
+    }
+}
+
+priv fn image(block: std.json.Value, mut remaining: u64) -> std.json.Value fails { Invalid } {
+    let mime = mcode.j.text(block, "mimeType")
+    let raw = mcode.j.text(block, "data")
+    if raw.is_empty() || raw.len() % 4 != 0 || raw.len() > std.enc.base64_encoded_len(remaining, .Standard) {
+        fail invalid("Expected an inline image within the 5 MiB limit.")
+    }
+    let bytes = std.enc.base64_decode_vec(raw, .Standard) ?? fail invalid("Invalid base64 image.")
+    if bytes.len() > remaining || !image_header(bytes.view_of(), mime) || std.enc.base64_str(bytes, .Standard) != raw {
+        fail invalid("Invalid or unsupported inline image.")
+    }
+    remaining -= bytes.len()
+    let url = mcode.j.fields([("url", .Str("data:$mime;base64,$raw"))])
+    mcode.j.fields([("type", .Str("image_url")), ("image_url", url)])
+}
+
+priv fn text_block(value: std.json.Value) -> str fails { Invalid } {
+    mcode.j.get(value, "text").as_str() ?? fail invalid("Expected a text block.")
+}
+
+priv fn user(msg: std.json.Value) -> std.json.Value fails { Invalid } {
+    let input = mcode.j.get(msg, "content")
+    let body = input.as_str()
+    let images: Vec<std.json.Value> = []
+    let index: u64 = 0
+    let remaining: u64 = 5 * 1024 * 1024
+    for part in mcode.j.list(input) {
+        match mcode.j.text(part, "type") {
+            "text" => {
+                if body.is_some() { fail invalid("Ambiguous user text blocks.") }
+                body = .Some(text_block(part)?)
+                index = images.len()
+            },
+            "image" => {
+                if images.len() >= 20 { fail invalid("More than 20 images in a user message.") }
+                images.push(image(part, mut remaining)?)
+            },
+            _ => fail invalid("Unsupported user content block."),
+        }
+    }
+    let .Some(raw) = body else { fail invalid("Missing user content.") }
+    let text = query(msg, raw)?
+    if text.trim().is_empty() { fail invalid("Empty or host-generated user query.") }
+    let content: std.json.Value = if images.is_empty() { .Str(text) } else {
+        images.insert(index, mcode.j.fields([("type", .Str("text")), ("text", .Str(text))])) ?? fail invalid("Invalid image order.")
+        mcode.j.arr(images)
+    }
+    mcode.j.fields([("role", .Str("user")), ("content", content)])
+}
+
+priv fn tool_call(mut state: History, part: std.json.Value) -> std.json.Value fails { Invalid } {
+    let id = mcode.j.text(part, "id")
+    let name = mcode.j.text(part, "name")
+    let args = mcode.j.get(part, "arguments")
+    if !identity(id) || !identity(name) || !args.is_object() {
+        fail invalid("Expected a tool ID, name and argument object.")
+    }
+    if !state.calls.insert(id.clone()) { fail invalid("Duplicate tool call ID.") }
+    state.pending.insert(id.clone(), name.clone())
+    let function = mcode.j.fields([("name", .Str(name)), ("arguments", .Str(args.encode()))])
+    mcode.j.fields([("id", .Str(id)), ("type", .Str("function")), ("function", function)])
+}
+
+priv fn assistant(mut state: History, msg: std.json.Value) -> std.json.Value fails { Invalid } {
+    let text = ""
+    let calls: Vec<std.json.Value> = []
+    for part in mcode.j.list(mcode.j.get(msg, "content")) {
+        match mcode.j.text(part, "type") {
+            "text" => text.push(text_block(part)?),
+            "toolCall" => calls.push(tool_call(mut state, part)?),
+            "thinking" => {}, // Never replay private reasoning or provider signatures.
+            _ => fail invalid("Unsupported assistant content block."),
+        }
+    }
+    if text.trim().is_empty() && calls.is_empty() { fail invalid("Missing visible assistant content.") }
+    if msg.get_view("stopReason") is .Some(reason) {
+        let expected = if calls.is_empty() { "stop" } else { "toolUse" }
+        if mcode.j.strval(reason) != expected { fail invalid("Incomplete or inconsistent assistant response.") }
+    }
+    let out = std.json.object()
+    out.push("role", .Str("assistant"))
+    out.push("content", if text.is_empty() { .Null } else { .Str(text) })
+    if !calls.is_empty() { out.push("tool_calls", mcode.j.arr(calls)) }
+    out.finish()
+}
+
+priv fn tool_result(mut state: History, msg: std.json.Value) -> std.json.Value fails { Invalid } {
+    let id = mcode.j.text(msg, "toolCallId")
+    let name = state.pending.remove(id) ?? fail invalid("Orphaned or duplicate tool result.")
+    if mcode.j.text(msg, "toolName") != name { fail invalid("Tool result name does not match the call.") }
+    let error = mcode.j.get(msg, "isError").as_bool() ?? fail invalid("Tool result is missing its error flag.")
+    let parts: Vec<str> = []
+    for part in mcode.j.list(mcode.j.get(msg, "content")) {
+        if mcode.j.text(part, "type") != "text" { fail invalid("Only text tool results are supported.") }
+        parts.push(text_block(part)?)
+    }
+    if parts.is_empty() { fail invalid("Missing tool result content.") }
+    mcode.j.fields([
+        ("role", .Str("tool")), ("tool_call_id", .Str(id)), ("name", .Str(name)),
+        ("content", .Str(std.text.join(parts, "\n"))), ("is_error", .Bool(error)),
+    ])
+}

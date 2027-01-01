@@ -1,0 +1,58 @@
+namespace mcode.tools
+
+priv const MAX_READS: u64 = 1000
+
+// A version includes the exact bytes (including an optional BOM) and the
+// observed filesystem object. Replacing a file with identical text is a change.
+priv fn version(meta: std.sys.Stat, content: str) -> str {
+    "${workspace_key(meta)}:${meta.changed.ns}:${meta.modified.ns}:${meta.len}:${fingerprint(content)}"
+}
+
+priv fn remember(mut state: State, key: str, revision: str) {
+    if state.observed.contains(key) {
+        for i in 0..state.read_order.len() {
+            if state.read_order[i] == key { let _ = state.read_order.try_remove(i); break }
+        }
+        let _ = state.observed.remove(key)
+    }
+    if revision.is_empty() { return }
+    if state.read_order.len() >= MAX_READS {
+        if state.read_order.try_remove(0) is .Some(old) { let _ = state.observed.remove(old) }
+    }
+    state.read_order.push(key.clone())
+    state.observed.insert(key.clone(), revision.clone())
+}
+
+/// The runtime owns this private value for the current conversation only.
+/// Never include it in provider messages, event streams or session files.
+pub fn capture_reads(state: State) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    for path in state.read_order {
+        if state.observed.lookup(path) is .Some(revision) {
+            entries.push(mcode.j.arr([.Str(path.clone()), .Str(revision)]))
+        }
+    }
+    mcode.j.fields([
+        ("root", .Str(state.workspace_root.clone())), ("identity", .Str(state.workspace_identity.clone())),
+        ("entries", mcode.j.arr(entries)),
+    ])
+}
+
+pub fn restore_reads(mut state: State, value: std.json.Value) {
+    state.observed.clear()
+    state.read_order.clear()
+    if state.workspace_root.is_empty() || state.workspace_identity.is_empty() ||
+       mcode.j.text(value, "root") != state.workspace_root ||
+       mcode.j.text(value, "identity") != state.workspace_identity { return }
+    let entries = mcode.j.get(value, "entries")
+    if !entries.is_array() || entries.len() > MAX_READS { return }
+    for entry in mcode.j.list(entries) {
+        let pair = mcode.j.list(entry)
+        if pair.len() != 2 { continue }
+        let path = mcode.j.strval(pair[0])
+        let revision = mcode.j.strval(pair[1])
+        if !path.starts_with("/") || revision.is_empty() || revision.len() > 256 ||
+           !readable_path(state, state.workspace_root, path) { continue }
+        remember(mut state, path, revision)
+    }
+}

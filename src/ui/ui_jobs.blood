@@ -1,0 +1,35 @@
+namespace mcode.ui
+
+priv fn job_control(pool: mcode.jobs.Pool, shell: Shell, cmd: str, arg: str)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if !pool.enabled(shell.opts) {
+        warn("Background commands need an active shell sandbox outside plan or review.")
+        return
+    }
+    let (id, rest) = command(arg)
+    if cmd != "/jobs" && id.is_empty() { warn("Use $cmd <id>."); return }
+    let tool = match cmd {
+        "/stop" => "task_stop",
+        "/output" => "task_output",
+        _ => "task_query",
+    }
+    let args = if id.is_empty() { mcode.j.obj() } else { mcode.j.fields([("task_id", .Str(id.clone()))]) }
+    if cmd == "/output" {
+        // Explicit offsets leave the model's incremental output cursor alone.
+        let offset = if rest.is_empty() { 0 } else {
+            std.num.parse_u64(rest) catch { _ => { warn("Use /output <id> [byte offset]."); return } }
+        }
+        args = mcode.j.put(args, "offset", mcode.j.n(offset))
+    } else if !rest.is_empty() { warn("Use $cmd <id>."); return }
+    let result = mcode.jobs.control(pool, mcode.j.text(shell.session, "id"), tool, args, 0)
+    if mcode.j.flag(result, "isError") { warn(mcode.j.text(result, "content")); return }
+    let facts = mcode.j.get(result, "details")
+    if cmd == "/jobs" { info(mcode.j.text(result, "content")); return }
+    info("Task $id  ·  ${mcode.j.text(facts, "status")}")
+    if cmd != "/output" { return }
+    let output = mcode.j.text(mcode.j.get(result, "data"), "content")
+    if output.is_empty() { info("No output at this offset.") } else { info(output) }
+    if mcode.j.flag(facts, "truncated") && !output.is_empty() {
+        info("Output truncated. Next offset  ${mcode.j.num(facts, "next_offset")}")
+    }
+}

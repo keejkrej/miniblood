@@ -1,0 +1,193 @@
+namespace mcode.ui
+
+priv fn feed(mut ed: Editor, keys: str) -> Key {
+    let history: Vec<str> = ["first", "second"]
+    let commands: Vec<str> = ["/sessions", "/status", "/usage"]
+    let result = Key.More
+    for i in 0..keys.len() {
+        result = keystroke(mut ed, keys.byte(i), history, commands)
+    }
+    result
+}
+
+test "composer moves and deletes whole graphemes without splitting UTF-8" {
+    let ed = Editor {}
+    assert feed(mut ed, "A👋🏿中") is .More
+    assert feed(mut ed, "\x1b[D") is .More
+    assert ed.cursor == "A👋🏿".len()
+    assert feed(mut ed, "\x7f") is .More
+    assert ed.text == "A中"
+    assert feed(mut ed, "\x1b[3~") is .More
+    assert ed.text == "A"
+    assert feed(mut ed, "\x01é\x05!") is .More
+    assert ed.text == "éA!"
+    assert feed(mut ed, "\x15") is .More
+    assert ed.text == ""
+    assert feed(mut ed, "\x04") is .Quit
+}
+
+test "bracketed paste cannot submit a pasted command or inject terminal escapes" {
+    let ed = Editor {}
+    assert feed(mut ed, "\x1b[200~hello\r\n/quit\x1b[2J\rmore") is .More
+    assert ed.pasting
+    assert feed(mut ed, "\x1b[201~") is .More
+    assert !ed.pasting
+    assert ed.text.contains("hello\n/quit")
+    assert !ed.text.contains("\x1b")
+    assert feed(mut ed, "\r") is .Submit
+    assert safe_text("\x07ok\x1b[2J") == "ok[2J"
+}
+
+test "composer recall restores draft and tab completes commands" {
+    let ed = Editor {}
+    assert feed(mut ed, "draft\x1b[A") is .More
+    assert ed.text == "second"
+    assert feed(mut ed, "\x10") is .More
+    assert ed.text == "first"
+    assert feed(mut ed, "\x0e\x1b[B") is .More
+    assert ed.text == "draft"
+    assert feed(mut ed, "\x15/se\t") is .More
+    assert ed.text == "/sessions "
+    assert feed(mut ed, "\x1b[Z") is .TogglePlan
+    assert feed(mut ed, "\x03") is .Cancel
+    assert fit("AB中D", 3) == "AB"
+    assert fit("AB中D", 4) == "AB中"
+    assert redraw(ed, "› ", 9, [], false).contains("ions ")
+}
+
+test "plain input reads multiple prompts without raw mode or control codes" {
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Stdio.Capture.feed_text("one\r\n/help\ntwo")
+        let input = Input {}
+        assert next_line(mut input, "› ", [], false, false) == .Some("one")
+        assert next_line(mut input, "› ", [], false, false) == .Some("/help")
+        assert next_line(mut input, "› ", [], false, false) == .Some("two")
+        assert next_line(mut input, "› ", [], false, false) == .None
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "retry resends one failed prompt but never erases completed tool results" {
+    let state = mcode.j.parse(r#"{"messages":[{"role":"user","content":"failed"}]}"#)
+    let shell = Shell { opts: mcode.j.obj(), session: state, retry: Retry { text: "failed", changed: true } }
+    shell.retry.tail = mcode.j.parse(r#"{"role":"user","content":"failed"}"#)
+    assert retry_text(mut shell) == "failed"
+    assert mcode.j.get(shell.session, "messages").len() == 0
+    shell.session = mcode.j.parse(r#"{"messages":[{"role":"user","content":"work"},{"role":"assistant","tool_calls":[]},{"role":"tool","content":"completed"}]}"#)
+    shell.retry.tools = true
+    assert retry_text(mut shell).contains("do not repeat")
+    assert mcode.j.get(shell.session, "messages").len() == 3
+    shell.retry.tools = false
+    shell.session = mcode.j.parse(r#"{"messages":[{"role":"user","content":"something else"}]}"#)
+    assert retry_text(mut shell).contains("do not repeat")
+    assert mcode.j.get(shell.session, "messages").len() == 1
+}
+
+test "goal budgets accept decimal suffixes and reject ambiguous or unbounded values" {
+    assert goal_budget("1.5K") == .Some(1500)
+    assert goal_budget("0.001m") == .Some(1000)
+    assert goal_budget("clear") == .Some(0)
+    assert goal_budget("1.2") == .None
+    assert goal_budget("9999999999999999999999K") == .None
+    assert goal_budget("-2") == .None
+    assert goal_budget("NaN") == .None
+    assert goal_target("budget=5k test budget=6k").is_none()
+    assert goal_target("test budget=oops").is_none()
+    let .Some(target) = goal_target("budget=50K check tests") else { assert false; return }
+    assert target.objective == "check tests"
+    assert target.budget == .Some(50000)
+}
+
+test "goal continuation requires a final marker on its own line and known usage for a budget" {
+    assert goal_output("literal [GOAL_CONTINUE]").1 == ""
+    assert goal_output("ok\n[GOAL_CONTINUE]\n").1 == "[GOAL_CONTINUE]"
+    assert goal_output("ok\n[GOAL_CONTINUE]\nmore").1 == ""
+    provide { std.sys.Stdio.Capture } {
+        let session = mcode.j.parse(r#"{"goal":{"objective":"a","tokenBudget":100},"messages":[]}"#)
+        let shell = Shell { opts: mcode.j.obj(), session }
+        let missing = mcode.j.parse(r#"{"exitCode":0,"output":"ok\n[GOAL_CONTINUE]"}"#)
+        assert !goal_advance(mut shell, mut missing)
+        assert mcode.j.text(missing, "output") == "ok"
+        let failed = mcode.j.parse(r#"{"exitCode":5,"output":"ok\n[GOAL_CONTINUE]","usage":{"totalTokens":3}}"#)
+        assert !goal_advance(mut shell, mut failed)
+        let known = mcode.j.parse(r#"{"exitCode":0,"output":"ok\n[GOAL_CONTINUE]","usage":{"totalTokens":3}}"#)
+        assert goal_advance(mut shell, mut known)
+    }
+}
+
+test "terminal shortcuts insert newlines, toggle side mode and search history without losing a draft" {
+    let ed = Editor {}
+    assert feed(mut ed, "one\x0atwo\x1b[13;2u") is .More
+    assert ed.text == "one\ntwo\n"
+    assert feed(mut ed, "\x1f") is .ToggleSide
+    assert feed(mut ed, "\x1b[47;5u") is .ToggleSide
+    assert feed(mut ed, "\x12") is .Retry
+    let history: Vec<str> = ["first", "test docs", "second", "test CLI"]
+    set_line(mut ed, "TEST")
+    search_history(mut ed, history)
+    assert ed.text == "test CLI"
+    search_history(mut ed, history)
+    assert ed.text == "test docs"
+    assert ed.draft == "TEST"
+}
+
+test "Bunny space selection survives reset and is hidden from normal sessions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let pool = mcode.jobs.Pool.inactive()
+        defer pool.release()
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny-terminal")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = mcode.j.fields([
+            ("cwd", .Str("/workspace")), ("dataDir", .Str(temp.path().clone())), ("bunny", .Bool(true)),
+        ])
+        let shell = Shell { opts: opts.clone(), session: .Null }
+        enter(mut shell, opening(opts))
+        let id = mcode.j.text(shell.session, "id")
+        let create = mcode.bunny.execute("bunny_task_space_create", mcode.j.fields([("name", .Str("Project"))]), shell.opts)
+        assert !mcode.j.flag(create, "isError")
+        bunny_command(pool, mut shell, "/space Project")
+        let selected = mcode.j.text(shell.session, "spaceId")
+        assert !selected.is_empty()
+        assert mcode.j.text(opening(opts), "spaceId") == selected
+        assert mcode.sessions.list(mcode.j.put(opts, "bunny", .Bool(false))).is_empty()
+        shell.session = mcode.j.put(shell.session, "messages", mcode.j.parse(r#"[{"role":"user","content":"old prompt"}]"#))
+        bunny_command(pool, mut shell, "/new-bunny")
+        let clean = opening(opts)
+        assert mcode.j.text(clean, "spaceId") == selected
+        assert mcode.j.get(clean, "messages").len() == 0
+        assert mcode.j.text(clean, "id") == id
+        bunny_command(pool, mut shell, "/space clear")
+        assert mcode.j.text(opening(opts), "spaceId").is_empty()
+    }
+}
+
+test "tool progress shows workspace hints and never echoes provider arguments" {
+    let args = mcode.j.parse(r#"{"path":"src/README.md","content":"private-body","headers":{"Authorization":"private-key"}}"#)
+    assert tool_summary("read", args) == "  → read  src/README.md"
+    assert tool_summary("edit", args) == "  → edit  src/README.md"
+    assert tool_summary("task_append", args) == "  → task_append"
+    assert tool_summary("bash", mcode.j.parse(r#"{"command":"echo private-key","env":{"SECRET":"private"}}"#)) == "  → bash"
+    assert tool_summary("mcp__private_name", args) == "  → MCP tool"
+    assert tool_summary("unsafe\x1b[2J", args) == "  → tool"
+    for path in ["a\nb", "a\x1b[2J", ".env", "Authorization", "sk-private", "https://example.test/?api_key=private", "x/../y"] {
+        let input = mcode.j.put(args, "path", .Str(path.clone()))
+        assert tool_summary("write", input) == "  → write"
+    }
+}
+
+test "launch effort and a resumed model effort do not leak to separate chats" {
+    provide { std.sys.Stdio.Capture } {
+        let options = mcode.j.parse(r#"{"model":"one/a","effort":"high"}"#)
+        let shell = Shell { opts: options, session: .Null }
+        let stored = mcode.j.parse(r#"{"model":"two/b","effort":"low","messages":[]}"#)
+        enter(mut shell, stored)
+        assert mcode.j.text(shell.opts, "model") == "one/a"
+        assert mcode.j.text(shell.opts, "effort") == "high"
+        enter(mut shell, mcode.j.obj())
+        assert mcode.j.text(shell.opts, "effort").is_empty()
+        enter(mut shell, stored)
+        assert mcode.j.text(shell.opts, "model") == "two/b"
+        assert mcode.j.text(shell.opts, "effort").is_empty()
+        assert mcode.j.text(shell.session, "effort") == "low"
+    }
+}

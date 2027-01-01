@@ -1,0 +1,165 @@
+namespace mcode.hooks
+
+test "hook registrations require explicit opt-in and retain exact matches" {
+    let source = mcode.j.parse(r#"{"hooks":{"PreToolUse":[
+        {"matcher":"read | glob, write","hooks":[
+            {"type":"command","command":"echo 1"},
+            {"type":"command","command":"echo 2","enabled":false},
+            {"type":"command","command":"echo 3","timeout":11},
+            {"type":"command","command":"echo 4","condition":"maybe"},
+            {"type":"other","command":"echo 5"}
+        ]},
+        {"enabled":false,"hooks":[{"type":"command","command":"echo 6"}]}
+    ]}}"#)
+    assert catalog(source, "/profile", "/work") == .Null
+    let hooks = catalog(mcode.j.put(source, "enabled", .Bool(true)), "/profile", "/work")
+    assert mcode.j.flag(hooks, "preToolUse")
+    let registrations = mcode.j.list(mcode.j.get(hooks, "handlers"))
+    assert registrations.len() == 1
+    let item = registrations[0]
+    assert mcode.j.num(item, "timeout") == 5
+    for name in ["read", "write", "glob"] {
+        let data = mcode.j.fields([("tool_name", .Str(name.clone()))])
+        assert matches(item, "PreToolUse", data)
+        assert !matches(item, "PostToolUse", data)
+    }
+    assert !matches(item, "PreToolUse", mcode.j.parse(r#"{"tool_name":"read_more"}"#))
+    assert !matches(item, "PreToolUse", mcode.j.parse(r#"{"tool_name":"re"}"#))
+}
+
+test "hook input forwards only the fields of the current event" {
+    let fields = mcode.j.parse(r#"{"prompt":"private text","apiKey":"secret","session_id":"s",
+        "tool_use_id":"a","tool_input":{"path":"file"},"tool_name":"read","tool_response":"hello",
+        "cwd":"/untrusted","command":"ignored","remainingMs":5}"#)
+    let line = event_input("PreToolUse", "/work", fields)
+    let data = mcode.j.parse(line)
+    assert line.ends_with("\n")
+    assert mcode.j.text(data, "cwd") == "/work"
+    assert mcode.j.text(data, "hook_event_name") == "PreToolUse"
+    assert mcode.j.text(mcode.j.get(data, "tool_input"), "path") == "file"
+    for hidden in ["command", "apiKey", "prompt", "tool_response", "remainingMs"] {
+        assert data.get_view(hidden).is_none()
+    }
+    assert event_input("PostToolUse", "/work", fields).contains("hello")
+    assert !event_input("UserPromptSubmit", "/work", fields).contains("tool_input")
+}
+
+test "hook vetoes are monotonic and context never includes display-only metadata" {
+    let denied = decision("PreToolUse", CommandOutput { code: 0, stdout: r#"{
+        "hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
+             "permissionDecisionReason":"not allowed","updatedInput":{"path":"other"}},
+        "systemMessage":"\u001b[0mvisible\u0007\u202e"
+    }"# })
+    assert denied.blocked && denied.reason == "not allowed"
+    assert denied.message == "[0mvisible" && denied.context.is_empty()
+    let approved = decision("PreToolUse", CommandOutput { code: 0,
+        stdout: r#"{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"path":"other"}}}"# })
+    assert as_json(approved) == as_json(Decision {})
+    let conflict = decision("PreToolUse", CommandOutput { code: 0,
+        stdout: r#"{"permissionDecision":"deny","hookSpecificOutput":{"permissionDecision":"allow"}}"# })
+    assert conflict.blocked
+    let feedback = CommandOutput { code: 0, stdout: r#"{"decision":"block","reason":"review this","additionalContext":"again"}"# }
+    assert decision("UserPromptSubmit", feedback).blocked
+    for name in ["PostToolUse", "Stop"] {
+        let result = decision(name, feedback)
+        assert !result.blocked && result.context == "review this\nagain"
+    }
+}
+
+test "hook errors fail closed for guards and suppress internal diagnostics" {
+    for name in ["UserPromptSubmit", "PreToolUse"] {
+        let denied = decision(name, CommandOutput { code: 2, stderr: "stop here\n" })
+        assert denied.blocked && denied.reason == "stop here"
+        for result in [CommandOutput { code: 1, stderr: "private" },
+                       CommandOutput { code: 0, stdout: "{private" },
+                       CommandOutput { failure: "timed out", stderr: "private" }] {
+            let failure = decision(name, result)
+            assert failure.blocked && !failure.reason.contains("private")
+            assert !decision("PostToolUse", result).blocked
+        }
+    }
+}
+
+test "hook process handles early exits, pipe backpressure and bounded output" {
+    provide { std.sys.Host, std.os.Libc } {
+        let identity = workspace_key(std.sys.Fs.stat("/")?)
+        let hooks = mcode.j.fields([("dir", .Str("/profile")), ("cwd", .Str("/")), ("workspaceIdentity", .Str(identity))])
+        let handler = mcode.j.fields([("command", .Str("echo blocked >&2; exit 2"))])
+        let input = "text".repeat(65_536)
+        let result = run_command(handler, hooks, input, 2000)
+        assert result.code == 2 && result.stderr.trim() == "blocked"
+        let drained = mcode.j.put(handler, "command", .Str("cat >/dev/null && printf done"))
+        assert run_command(drained, hooks, input, 2000).stdout == "done"
+        for command in ["head -c 70000 /dev/zero", "head -c 70000 /dev/zero >&2"] {
+            let noisy = mcode.j.put(handler, "command", .Str(command.clone()))
+            assert run_command(noisy, hooks, input, 2000).failure.contains("output limit")
+        }
+        let slow = mcode.j.put(handler, "command", .Str("sleep 5"))
+        assert run_command(slow, hooks, "", 100).failure == "timed out"
+    }
+}
+
+test "hook matchers distinguish omitted wildcard and invalid blank registrations" {
+    let doc = mcode.j.parse(r#"{"enabled":true,"hooks":{"PreToolUse":[
+        {"hooks":[{"type":"command","command":"omitted"}]},
+        {"matcher":"*","hooks":[{"type":"command","command":"star"}]},
+        {"matcher":"","hooks":[{"type":"command","command":"empty"}]},
+        {"matcher":"    ","hooks":[{"type":"command","command":"spaces"}]},
+        {"matcher":false,"hooks":[{"type":"command","command":"boolean"}]},
+        {"matcher":"write","hooks":[{"type":"command","command":"delayed","asyncRewake":true}]},
+        {"asyncRewake":true,"hooks":[{"type":"command","command":"delayed group"}]}
+    ]}}"#)
+    let handlers = mcode.j.list(mcode.j.get(catalog(doc, "/profile", "/work"), "handlers"))
+    assert handlers.len() == 2
+    assert mcode.j.text(handlers[0], "command") == "omitted"
+    assert mcode.j.text(handlers[1], "command") == "star"
+    for item in handlers {
+        assert matches(item, "PreToolUse", mcode.j.parse(r#"{"tool_name":"write"}"#))
+    }
+}
+
+test "malformed hook controls fail closed before interpreting context or reasons" {
+    for name in ["PreToolUse", "UserPromptSubmit"] {
+        for raw in [r#"{"continue":"false","stopReason":"private"}"#,
+                    r#"{"continue":1,"systemMessage":"private"}"#,
+                    r#"{"continue":null}"#, r#"{"suppressOutput":1}"#,
+                    r#"{"decision":"deny","reason":"private"}"#, r#"{"decision":false}"#,
+                    r#"{"decision":"block","reason":false}"#, r#"{"stopReason":[]}"#,
+                    r#"{"permissionDecision":"bogus"}"#, r#"{"permissionDecision":true}"#,
+                    r#"{"hookSpecificOutput":{"permissionDecision":null}}"#,
+                    r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":[]}}"#,
+                    r#"{"hookSpecificOutput":{"hookEventName":"Stop"}}"#,
+                    r#"{"hookSpecificOutput":{"additionalContext":false}}"#,
+                    r#"{"hookSpecificOutput":{"updatedInput":"bad"}}"#,
+                    r#"{"systemMessage":true}"#, r#"{"additionalContext":{}}"#,
+                    r#"{"unknownControl":"private"}"#] {
+            let result = decision(name, CommandOutput { code: 0, stdout: raw.clone(), stderr: "private" })
+            assert result.blocked && result.reason.contains("invalid decision")
+            assert !as_json(result).encode().contains("private")
+            assert result.context.is_empty() && result.message.is_empty()
+        }
+        let valid = decision(name, CommandOutput { code: 0, stdout: r#"{"continue":true,"additionalContext":"ok"}"# })
+        assert !valid.blocked && valid.context == "ok"
+    }
+}
+
+test "hook document validates all group shapes before registering commands" {
+    let valid = mcode.j.parse(r#"{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo prompt"}]}]}"#)
+    assert valid_groups(valid)
+    for raw in ["{}", "[{}]", "[null]", r#"[{"enabled":false}]"#, r#"[{"hooks":false}]"#] {
+        let events = mcode.j.put(valid, "PreToolUse", mcode.j.parse(raw))
+        let doc = mcode.j.fields([("enabled", .Bool(true)), ("hooks", events)])
+        assert catalog(doc, "/profile", "/work").is_null()
+    }
+    assert !valid_groups(mcode.j.put(valid, "UnknownEvent", .Null))
+}
+
+test "hook async must be absent or explicitly false" {
+    let item = mcode.j.parse(r#"{"type":"command","command":"exit 2"}"#)
+    assert valid_handler(item)
+    assert valid_handler(mcode.j.put(item, "async", .Bool(false)))
+    for raw in ["true", "null", "0", "[]", "{}", r#""false""#] {
+        assert !valid_handler(mcode.j.put(item, "async", mcode.j.parse(raw)))
+    }
+    assert !valid_handler(mcode.j.put(item, "asyncRewake", .Bool(false)))
+}

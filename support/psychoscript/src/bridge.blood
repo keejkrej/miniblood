@@ -1,0 +1,99 @@
+namespace worker
+
+@derive(Copy)
+priv enum Stop { None, Closed, Limit }
+
+@derive(Copy)
+priv struct Budget {
+    paused: u64 = 0
+    bytes: u64 = 0
+    calls: u64 = 0
+    logs: u64 = 0
+    stopped: Stop = .None
+}
+
+priv shareable service Meter {
+    fn charge(bytes: u64, call: bool, log: bool) -> bool
+    fn pause(ns: u64)
+    fn stop(reason: Stop)
+    fn status() -> Stop
+}
+
+// The native ps.Host.call API is synchronous. Remove only the time blocked on
+// the parent pipe from the guest's monotonic clock. The parent still enforces
+// wall time, process cancellation, and its own byte and child limits.
+priv layer ComputeClock: std.sys.Clock, Meter needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Budget>> = std.sync.Shared.new_mutex(Budget {})
+
+    fn now() -> u64 {
+        let paused = std.sync.Shared.with_mutex(state) { mut b => b.paused }
+        std.sys.Clock.now() - paused
+    }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+
+    fn charge(bytes: u64, call: bool, log: bool) -> bool {
+        std.sync.Shared.with_mutex(state) { mut b =>
+            if call { b.calls += 1 }
+            if log { b.logs += 1 }
+            if b.calls > 128 || b.logs > 257 || bytes > FRAME_BYTES || bytes > TOTAL_BYTES - b.bytes {
+                b.stopped = .Limit
+            } else {
+                b.bytes += bytes
+            }
+            b.stopped is .None
+        }
+    }
+    fn pause(ns: u64) { std.sync.Shared.with_mutex(state) { mut b => b.paused += ns } }
+    fn stop(reason: Stop) { std.sync.Shared.with_mutex(state) { mut b => b.stopped = reason } }
+    fn status() -> Stop { std.sync.Shared.with_mutex(state) { mut b => b.stopped } }
+}
+
+priv fn exchange(line: str) -> Option<str> needs { std.sys.Stdio, std.sys.Clock, Meter } {
+    let start = std.sys.Clock.now()
+    defer Meter.pause(std.sys.Clock.now() - start)
+    if !(std.sys.Stdio.write_out_or_broken_pipe("$line\n") ?? false) { return .None }
+    receive()
+}
+
+priv layer Bridge(code: str, tools: Vec<str>): ps.Host needs { std.sys.Stdio, std.sys.Clock, Meter } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name != "%ptc.call" || args.len() != 2 { return .Interrupt }
+        let .Some(key) = args[0].text() else { return .Interrupt }
+        let .Some(text) = args[1].text() else { return .Interrupt }
+        if !key.is_empty() && !tools.contains(key) { return .Interrupt }
+        if text.len() >= FRAME_BYTES {
+            Meter.stop(.Limit)
+            return .Interrupt
+        }
+        let line = call_frame(key, text)
+        if !Meter.charge(line.len() + 1, !key.is_empty(), key.is_empty()) { return .Interrupt }
+        let .Some(reply) = exchange(line) else {
+            Meter.stop(.Closed)
+            return .Interrupt
+        }
+        if !Meter.charge(reply.len(), false, false) { return .Interrupt }
+        let decoded = std.json.decode_value_bytes(reply, 100) ?? .Null
+        if (key.is_empty() && !decoded.is_bool()) || (!key.is_empty() && !decoded.is_object()) {
+            Meter.stop(.Closed)
+            return .Interrupt
+        }
+        .Value { value: ps.str(reply) }
+    }
+
+    // Only the bootstrap can request this in-memory function. No file,
+    // package, network, or runtime module loader is installed.
+    fn module(name: str) -> ps.ModuleSource {
+        if name == "%ptc.body" {
+            return .Code { name: "guest.js", code: "return async function () {\n\"use strict\";\n$code\n}\n" }
+        }
+        .Missing { failure: ps.failure("ModuleNotFound", "Imports are disabled.") }
+    }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        .Missing { failure: ps.failure("NotFound", "Unknown namespace.") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+}

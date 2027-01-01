@@ -1,0 +1,194 @@
+namespace mcode.ui
+
+priv fn persist(mut shell: Shell) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if shell.input.side { return true }
+    let prior = mcode.j.num(shell.session, "revision")
+    let error = mcode.sessions.checkpoint(mut shell.session, shell.opts)
+    if error.is_empty() { return true }
+    warn(error)
+    if mcode.j.num(shell.session, "revision") > prior { return true }
+    shell.code = 4
+    false
+}
+
+priv fn replace_history(mut shell: Shell, next: std.json.Value) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let error = mcode.j.text(next, "error")
+    if !error.is_empty() { warn(error); return false }
+    let current = shell.session.clone()
+    shell.session = next.clone()
+    if !persist(mut shell) {
+        shell.session = move current
+        return false
+    }
+    shell.retry = Retry {}
+    if mcode.j.text(current, "id") != mcode.j.text(next, "id") ||
+        mcode.j.get(current, "messages").len() > mcode.j.get(next, "messages").len() {
+        shell.parked = Parked {}
+    }
+    true
+}
+
+priv fn enter(mut shell: Shell, session: std.json.Value) needs { std.sys.Stdio } {
+    let error = mcode.j.text(session, "error")
+    if !error.is_empty() { warn(error); return }
+    let first = shell.session.is_null()
+    let launch = if first { mcode.j.text(shell.opts, "model") } else { "" }
+    let effort = if first { mcode.j.text(shell.opts, "effort") } else { "" }
+    shell.session = session.clone()
+    shell.ledger = mcode.runtime.ReadLedger.empty()
+    shell.parked = Parked {}
+    shell.input.side = false
+    if mcode.j.flag(shell.opts, "bunny") {
+        shell.opts = mcode.j.put(shell.opts, "session", mcode.j.get(session, "id"))
+        shell.opts = mcode.j.put(shell.opts, "spaceId", mcode.j.get(session, "spaceId"))
+    }
+    let model = mcode.j.text(session, "model")
+    let selected = if launch.is_empty() { model.clone() } else { launch.clone() }
+    shell.opts = mcode.j.put(shell.opts, "model", .Str(selected))
+    shell.opts = mcode.j.put(shell.opts, "effort", .Str(effort))
+    shell.opts = mcode.j.put(shell.opts, "plan", .Bool(shell.default_plan || mcode.j.flag(session, "plan")))
+    shell.retry = Retry {}
+    shell.code = 0
+    shell.choices.clear()
+    shell.input.history.clear()
+    shell.input.draft = ""
+    for msg in mcode.j.list(mcode.j.get(shell.session, "messages")) {
+        if mcode.j.text(msg, "role") == "user" { remember(mut shell.input, message_text(msg)) }
+    }
+}
+
+// Only an explicit launch effort belongs in shell.opts. Revalidate a saved
+// preference for each turn, as the active profile and model can both change.
+priv fn turn_config(mut opts: std.json.Value, session: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs } {
+    let model = mcode.j.text(session, "model")
+    let saved = mcode.j.text(session, "effort")
+    if !model.is_empty() && !saved.is_empty() && mcode.j.text(opts, "effort").is_empty() {
+        let restored = mcode.j.put(opts, "effort", .Str(saved))
+        let config = mcode.config.resolve(restored)
+        if mcode.j.text(config, "sessionModel") == model {
+            opts = move restored
+            return config
+        }
+    }
+    mcode.config.resolve(opts)
+}
+
+priv fn picker(mut shell: Shell, query: str) needs { std.sys.Fs, std.sys.Stdio } {
+    shell.choices.clear()
+    let filter = std.text.ascii_lower_str(query)
+    for item in mcode.sessions.list(shell.opts) {
+        let id = mcode.j.text(item, "id")
+        let title = mcode.j.text(item, "title")
+        if !filter.is_empty() && !id.starts_with(filter) && !std.text.ascii_lower_str(title).contains(filter) {
+            continue
+        }
+        let mark = if id == mcode.j.text(shell.session, "id") { "•" } else { " " }
+        shell.choices.push(id.clone())
+        info("$mark ${shell.choices.len()}  $id  ${single_line(title)}")
+    }
+    if shell.choices.is_empty() { info("No matching sessions in this workspace.") }
+    else { info("Use /resume <number> or /resume <id> to switch.") }
+}
+
+priv fn switch(mut shell: Shell, selector: str, latest: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if selector.is_empty() && !latest { picker(mut shell, ""); return }
+    let id = selector.clone()
+    let number = std.num.parse_u64(selector) ?? 0
+    if number > 0 && number <= shell.choices.len() { id = shell.choices[number - 1].clone() }
+    let request = mcode.j.put(shell.opts, "session", .Str(id))
+    request = mcode.j.put(request, "continued", .Bool(latest))
+    let next = mcode.sessions.open(request)
+    let err = mcode.j.text(next, "error")
+    if !err.is_empty() { warn(err); return }
+    enter(mut shell, next)
+    info("Resumed ${mcode.j.text(next, "title")}  ·  ${mcode.j.text(next, "id")}")
+    show_recent(shell)
+}
+
+priv fn fork_session(mut shell: Shell, label: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let child = mcode.sessions.branch(shell.session, label)
+    if replace_history(mut shell, child) {
+        shell.ledger = mcode.runtime.ReadLedger.empty()
+        info("Forked session  ${mcode.j.text(shell.session, "id")}")
+    }
+}
+
+priv fn swap_conversation(mut shell: Shell) {
+    let current = Parked {
+        session: shell.session.clone(), retry: shell.retry.clone(), code: shell.code,
+        draft: shell.input.draft.clone(), history: shell.input.history.clone(),
+    }
+    shell.input.side = !shell.input.side
+    shell.session = shell.parked.session.clone()
+    shell.retry = shell.parked.retry.clone()
+    shell.input.history = shell.parked.history.clone()
+    shell.input.draft = shell.parked.draft.clone()
+    shell.code = shell.parked.code
+    shell.parked = move current
+}
+
+priv fn aside(mut shell: Shell) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if shell.parked.session.is_null() {
+        let child = mcode.sessions.branch(shell.session, "Side conversation")
+        if mcode.j.text(child, "id").is_empty() { warn(mcode.j.text(child, "error")); return }
+        shell.parked = Parked { session: child }
+    }
+    swap_conversation(mut shell)
+    info("Temporary read-only side conversation. Ctrl+/ returns to main. Ctrl+C closes an empty prompt.")
+}
+
+priv fn back(mut shell: Shell) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if shell.input.side {
+        swap_conversation(mut shell)
+        info("Returned to the main conversation. Ctrl+/ reopens the side conversation.")
+        return
+    }
+    let id = mcode.j.text(shell.session, "parentId")
+    if id.is_empty() { warn("This session has no parent."); return }
+    switch(mut shell, id, false)
+}
+
+priv fn shorten(mut shell: Shell) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let before = mcode.j.list(mcode.j.get(shell.session, "messages"))
+    let after = mcode.runtime.compact(before)
+    let from = mcode.runtime.estimate(before)
+    let to = mcode.runtime.estimate(after)
+    if to >= from {
+        info("History is already compact. No turns changed.")
+        return
+    }
+    let changed = mcode.j.put(shell.session, "messages", mcode.j.arr(after))
+    if replace_history(mut shell, changed) {
+        info("Condensed earlier history from about $from to $to tokens.")
+    }
+}
+
+priv fn export_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    let result = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if result is .Err(err) { fail err }
+}
+
+priv fn export_session(shell: Shell, file: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let body = transcript(shell.session, "")
+    if body.is_empty() { info("No messages to export."); return }
+    let path = if file.is_empty() { "mcode-${mcode.j.text(shell.session, "id")}.md" } else { file.clone() }
+    if path.contains("\x00") || path.contains("\n") { warn("Invalid export path."); return }
+    let cwd = mcode.j.text(shell.opts, "cwd")
+    let target = if std.path.is_abs(path) { path.clone() } else { std.path.join(cwd, path) }
+    let title = single_line(mcode.j.text(shell.session, "title"))
+    let out = "# $title\n\n$body\n"
+    export_to(target, out) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { warn("Choose a new export path. $path already exists.") }
+            else { warn("Could not export $path (${kind.message()}).") }
+            return
+        },
+    }
+    info("Saved transcript to $target")
+}

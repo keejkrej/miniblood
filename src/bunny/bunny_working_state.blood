@@ -1,0 +1,232 @@
+namespace mcode.bunny
+
+priv const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000
+priv const ENTRY_COLUMNS: str = "id,kind,scope,status,body,rejected,supersedes,expires_ms,reason,note,updated_ms"
+
+priv struct Entry {
+    id: str
+    kind: str
+    scope: str
+    body: str
+    status: str = "active"
+    rejected: str = ""
+    supersedes: str = ""
+    expires: u64 = 0
+    reason: str = ""
+    note: str = ""
+    updated: u64 = 0
+}
+
+priv fn validate_action(args: std.json.Value) fails { Problem } {
+    let action = mcode.j.text(args, "action")
+    let id = mcode.j.text(args, "entry_id").trim()
+    let text = mcode.j.text(args, "text").trim()
+    let reason = mcode.j.text(args, "reason")
+    match action {
+        "add" => {
+            if mcode.j.text(args, "kind").is_empty() || text.is_empty() {
+                fail invalid("add requires kind and text.")
+            }
+        }
+        "update" => {
+            if id.is_empty() || text.is_empty() { fail invalid("update requires entry_id and text.") }
+            if args.get_view("scope").is_some() && mcode.j.text(args, "scope").trim().is_empty() {
+                fail invalid("scope must be global or space:<id>.")
+            }
+        }
+        "close" => {
+            if id.is_empty() || reason.is_empty() { fail invalid("close requires entry_id and reason.") }
+            if reason != "done" && mcode.j.text(args, "note").trim().is_empty() {
+                fail invalid("Closing as answered or withdrawn requires a note.")
+            }
+        }
+        "list" => {}
+        _ => fail invalid("Invalid working_state action.")
+    }
+}
+
+priv fn expires_ms(value: str, now: u64) -> u64 fails { Problem } {
+    if value.is_empty() { return 0 }
+    let time = std.time.parse_rfc3339(value) catch {
+        std.Malformed { .. } => fail invalid("expires_at must be an ISO 8601 timestamp with timezone.")
+    }
+    if time.ns <= 0 || time.ns.to_u64() / 1000000 <= now {
+        fail invalid("expires_at must be in the future.")
+    }
+    time.ns.to_u64() / 1000000
+}
+
+priv fn iso_time(ms: u64) -> str {
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1000000 })
+    let millis = std.text.show(1000 + ms % 1000)
+    "${date[0..19]}.${millis[1..4]}Z"
+}
+
+priv fn read_entry(data: bsqlite.RowSet, i: u64, now: u64) -> Entry fails { Problem } {
+    let e = Entry {
+        id: string_at(data, i, 0)?, kind: string_at(data, i, 1)?, scope: string_at(data, i, 2)?,
+        status: string_at(data, i, 3)?, body: string_at(data, i, 4)?, rejected: string_at(data, i, 5)?,
+        supersedes: string_at(data, i, 6)?, expires: uint_at(data, i, 7)?, reason: string_at(data, i, 8)?,
+        note: string_at(data, i, 9)?, updated: uint_at(data, i, 10)?,
+    }
+    if e.expires > 9223372036854 || e.id.len() > 100 || e.scope.len() > 600 ||
+        units(e.body) > 4000 || units(e.rejected) > 4000 || units(e.note) > 4000 {
+        fail storage("Invalid working-state entry.")
+    }
+    // Read-only calls observe expiry even before the next write records it.
+    if e.status == "active" && e.expires != 0 && e.expires <= now {
+        e.status = "done"
+        e.reason = "expired"
+        e.updated = e.expires
+    }
+    e
+}
+
+priv fn entry_json(e: Entry) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", .Str(e.id.clone()))
+    o.push("kind", .Str(e.kind.clone()))
+    o.push("scope", .Str(e.scope.clone()))
+    o.push("text", .Str(e.body.clone()))
+    if !e.rejected.is_empty() { o.push("replaces", .Str(e.rejected.clone())) }
+    if e.expires > 0 { o.push("expires_at", .Str(iso_time(e.expires))) }
+    if !e.supersedes.is_empty() { o.push("supersedes", .Str(e.supersedes.clone())) }
+    o.push("status", .Str(e.status.clone()))
+    if !e.reason.is_empty() { o.push("close_reason", .Str(e.reason.clone())) }
+    if !e.note.is_empty() { o.push("close_note", .Str(e.note.clone())) }
+    o.push("author", .Str("front"))
+    o.finish()
+}
+
+priv fn active_entry(mut db: bsqlite.Database, id: str, now: u64) -> Entry
+    needs { std.sys.Fs } fails { Problem } {
+    let data = rows(mut db, "SELECT $ENTRY_COLUMNS FROM entries WHERE id=? LIMIT 1", [sql_text(id)])?
+    if data.is_empty() { fail failure("NOT_FOUND", "Working-state entry not found.") }
+    let current = read_entry(data, 0, now)?
+    if current.status != "active" {
+        fail failure("ENTRY_NOT_ACTIVE", "Entry is no longer active. List the ledger and use the current ID.")
+    }
+    current
+}
+
+priv fn record(mut db: bsqlite.Database, id: str, action: str, now: u64) needs { std.sys.Fs } fails { Problem } {
+    change(mut db, "INSERT INTO entry_events (entry_id,action,actor,at_ms) VALUES (?,?,'front',?)",
+        [sql_text(id), sql_text(action), sql_int(now)])?
+}
+
+priv fn expire_entries(mut db: bsqlite.Database, now: u64) needs { std.sys.Fs } fails { Problem } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+    let _ = db.exec_params(r#"
+        INSERT INTO entry_events (entry_id,action,actor,at_ms)
+        SELECT id,'expire','system',expires_ms FROM entries
+        WHERE status='active' AND expires_ms>0 AND expires_ms<=?
+    "#, params.view_of()) catch { e => fail db_problem(e) }
+    let _ = db.exec_params(r#"
+        UPDATE entries SET status='done',reason='expired',updated_ms=expires_ms
+        WHERE status='active' AND expires_ms>0 AND expires_ms<=?
+    "#, params.view_of()) catch { e => fail db_problem(e) }
+}
+
+priv fn validate_scope(mut db: bsqlite.Database, scope: str) needs { std.sys.Fs } fails { Problem } {
+    if scope == "global" { return }
+    if !scope.starts_with("space:") || scope.len() == 6 { fail invalid("scope must be global or space:<id>.") }
+    let id = scope[6..scope.len()]
+    let found = rows(mut db, "SELECT id FROM spaces WHERE id=? AND deleted_ms IS NULL LIMIT 1", [sql_text(id)])?
+    if found.is_empty() { fail invalid("scope names no active space.") }
+}
+
+priv fn add_entry(mut db: bsqlite.Database, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let entry = Entry {
+        id: "ws-${uuid()?}", kind: mcode.j.text(args, "kind"), scope: "global", body: mcode.j.text(args, "text").trim(),
+        updated: now,
+    }
+    if mcode.j.text(args, "action") == "update" {
+        let old = active_entry(mut db, mcode.j.text(args, "entry_id").trim(), now)?
+        entry.kind = old.kind.clone()
+        entry.scope = old.scope.clone()
+        entry.supersedes = old.id.clone()
+        entry.expires = old.expires
+        entry.rejected = old.rejected.clone()
+    }
+    if args.get_view("scope").is_some() {
+        entry.scope = mcode.j.text(args, "scope").trim()
+        if entry.scope.is_empty() { entry.scope = "global" }
+    }
+    validate_scope(mut db, entry.scope)?
+    if args.get_view("replaces").is_some() {
+        let raw = mcode.j.text(args, "replaces")
+        if !raw.is_empty() && (entry.kind != "correction" || raw.trim().is_empty()) {
+            fail invalid("replaces must describe the rejected practice in a correction.")
+        }
+        entry.rejected = raw.trim()
+    }
+    if args.get_view("expires_at").is_some() { entry.expires = expires_ms(mcode.j.text(args, "expires_at"), now)? }
+    change(mut db, r#"
+        INSERT INTO entries (id,kind,scope,status,body,rejected,supersedes,expires_ms,reason,note,created_ms,updated_ms)
+        VALUES (?,?,?,'active',?,?,?,?,'','',?,?)
+    "#, [
+        sql_text(entry.id), sql_text(entry.kind), sql_text(entry.scope), sql_text(entry.body),
+        sql_text(entry.rejected), sql_text(entry.supersedes), sql_int(entry.expires), sql_int(now), sql_int(now),
+    ])?
+    record(mut db, entry.id, "add", now)?
+    if !entry.supersedes.is_empty() {
+        change(mut db, "UPDATE entries SET status='superseded',updated_ms=? WHERE id=? AND status='active'",
+            [sql_int(now), sql_text(entry.supersedes)])?
+        record(mut db, entry.supersedes, "supersede", now)?
+    }
+    entry_json(entry)
+}
+
+priv fn close_entry(mut db: bsqlite.Database, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let entry = active_entry(mut db, mcode.j.text(args, "entry_id").trim(), now)?
+    entry.status = "done"
+    entry.reason = mcode.j.text(args, "reason")
+    entry.note = mcode.j.text(args, "note").trim()
+    change(mut db, "UPDATE entries SET status='done',reason=?,note=?,updated_ms=? WHERE id=? AND status='active'",
+        [sql_text(entry.reason), sql_text(entry.note), sql_int(now), sql_text(entry.id)])?
+    record(mut db, entry.id, "close", now)?
+    entry_json(entry)
+}
+
+priv fn ledger_revision(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Problem } {
+    let data = rows(mut db, "SELECT seq FROM entry_events ORDER BY seq DESC LIMIT 1", [])?
+    if data.is_empty() { 0 } else { uint_at(data, 0, 0)? }
+}
+
+priv fn list_entries(mut db: bsqlite.Database, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let filter = r#"
+        FROM entries WHERE (?1='' OR kind=?1) AND (?2='' OR scope=?2) AND
+        (?3='' OR ?3=CASE WHEN status='active' AND expires_ms>0 AND expires_ms<=?4 THEN 'done' ELSE status END)
+        ORDER BY created_ms DESC,id DESC LIMIT 129
+    "#
+    let data = rows(mut db, "SELECT $ENTRY_COLUMNS $filter", [
+        sql_text(mcode.j.text(args, "kind")), sql_text(mcode.j.text(args, "scope").trim()),
+        sql_text(mcode.j.text(args, "status")), sql_int(now),
+    ])?
+    let entries: Vec<std.json.Value> = []
+    let bytes: u64 = 0
+    for i in 0..std.num.min(128, data.len()) {
+        let entry = entry_json(read_entry(data, i, now)?)
+        bytes += entry.encode().len()
+        if bytes > 131072 { break }
+        entries.push(move entry)
+    }
+    entries.reverse()
+    let page = std.json.object()
+    page.push("revision", mcode.j.n(ledger_revision(mut db)?))
+    page.push("entries", mcode.j.arr(entries))
+    if entries.len() < data.len() { page.push("truncated", .Bool(true)) }
+    page.finish()
+}
+
+priv fn working_state(mut db: bsqlite.Database, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let action = mcode.j.text(args, "action")
+    if action == "list" { return list_entries(mut db, args, now)? }
+    expire_entries(mut db, now)?
+    if action == "close" { return close_entry(mut db, args, now)? }
+    add_entry(mut db, args, now)?
+}

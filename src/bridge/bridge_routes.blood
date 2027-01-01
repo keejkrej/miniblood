@@ -1,0 +1,146 @@
+namespace mcode.bridge
+
+priv fn api_error(status: u64, message: str) -> Response {
+    Response { status, body: mcode.j.fields([("error", .Str(message.clone()))]) }
+}
+
+priv fn desktop_error(status: u64, key: str, message: str) -> Response {
+    Response { status, trace: true, body: mcode.j.fields([
+        ("code", mcode.j.n(status)), ("key", .Str(key.clone())), ("message", .Str(message.clone())),
+    ]) }
+}
+
+priv fn query(url: Target, name: str) -> str {
+    std.url.query_param(url.query, name) ?? ""
+}
+
+priv struct ModelReference {
+    provider: str = ""
+    model: str = ""
+    variant: str = ""
+}
+
+// Session records store provider/model#variant. A model can contain slashes
+// and earlier hashes, so only the first slash and last suffix delimit fields.
+priv fn model_reference(raw: str) -> ModelReference {
+    if raw.len() > 1024 || raw.contains("\x00") || raw.contains("\n") || raw.contains("\r") {
+        return ModelReference {}
+    }
+    let slash = raw.find("/") ?? 0
+    if slash == 0 || slash + 1 >= raw.len() { return ModelReference {} }
+    let name = raw[slash + 1..raw.len()]
+    let hash = std.text.rfind(name, "#") ?? name.len()
+    if hash == 0 || hash + 1 == name.len() { return ModelReference {} }
+    ModelReference {
+        provider: raw[0..slash].clone(),
+        model: name[0..hash].clone(),
+        variant: if hash < name.len() { name[hash + 1..name.len()].clone() } else { "" },
+    }
+}
+
+priv fn selection(opts: std.json.Value, url: Target, desktop: bool) -> ModelReference needs { std.sys.Fs } {
+    let id = query(url, if desktop { "session_id" } else { "sessionId" })
+    if id.is_empty() { return ModelReference {} }
+    // A caller may name a session but cannot select a different workspace.
+    for session in mcode.sessions.list(opts) {
+        if mcode.j.text(session, "id") == id { return model_reference(mcode.j.text(session, "model")) }
+    }
+    ModelReference {}
+}
+
+// The legacy model API uses camelCase. The generated DesktopService uses
+// snake_case and omits apiFormat. Construct both from the same public fields.
+priv fn model_view(provider: std.json.Value, model: std.json.Value, pid: str,
+    selected: ModelReference, desktop: bool) -> std.json.Value {
+    let mid = mcode.j.text(model, "modelId")
+    let key = "$pid/$mid"
+    let active = if selected.provider.is_empty() { mcode.j.flag(model, "selected") }
+        else { selected.provider == pid && selected.model == mid }
+    let source = if pid.starts_with("custom_provider:") { "custom_provider" } else { "provider" }
+    let view = std.json.object()
+    view.push(if desktop { "provider_id" } else { "providerId" }, .Str(pid.clone()))
+    view.push(if desktop { "model_id" } else { "modelId" }, .Str(mid.clone()))
+    view.push(if desktop { "model_config_id" } else { "modelConfigId" }, .Str(key))
+    view.push(if desktop { "display_name" } else { "displayName" }, mcode.j.get(model, "displayName"))
+    view.push("enabled", .Bool(true))
+    view.push("selected", .Bool(active))
+    if active && !selected.variant.is_empty() { view.push("variant", .Str(selected.variant.clone())) }
+    view.push(if desktop { "provider_source" } else { "providerSource" }, .Str(source))
+    view.push(if desktop { "provider_kind" } else { "providerKind" }, mcode.j.get(provider, "kind"))
+    let name = if pid == "minimax" { std.json.Value.Str("MiniMax") } else { mcode.j.get(provider, "name") }
+    view.push(if desktop { "provider_name" } else { "providerName" }, name)
+    if pid != "minimax" && !desktop && has(provider, "apiFormat") {
+        view.push("apiFormat", mcode.j.get(provider, "apiFormat"))
+    }
+    let context = mcode.j.num(model, "contextLimit")
+    if context > 0 {
+        view.push(if desktop { "context_limit" } else { "contextLimit" }, mcode.j.n(context))
+        view.push(if desktop { "default_context_limit" } else { "defaultContextLimit" }, mcode.j.n(context))
+    }
+    if has(model, "maxOutputTokens") {
+        view.push(if desktop { "max_output_tokens" } else { "maxOutputTokens" }, mcode.j.get(model, "maxOutputTokens"))
+    }
+    if has(model, "effortOptions") {
+        view.push(if desktop { "effort_options" } else { "effortOptions" }, mcode.j.get(model, "effortOptions"))
+    }
+    if mcode.j.flag(model, "supportImage") {
+        view.push("modalities", mcode.j.fields([("input", strings(["text", "image"]))]))
+    }
+    view.finish()
+}
+
+priv fn models(opts: std.json.Value, url: Target, desktop: bool) -> Response needs { std.sys.Fs, std.sys.Env } {
+    let catalog = mcode.config.read_only_snapshot(opts)
+    if has(catalog, "error") {
+        if desktop { return desktop_error(500, "INTERNAL_ERROR", "Provider settings are unavailable.") }
+        return api_error(500, "Provider settings are unavailable.")
+    }
+    let selected = selection(opts, url, desktop)
+    let logical = if selected.provider.is_empty() { mcode.j.text(catalog, "logicalProviderId") }
+        else { selected.provider.clone() }
+    let byok = mcode.j.text(catalog, "minimaxModelSource") == "minimax_api_key"
+    let entries: Vec<std.json.Value> = []
+    let size: u64 = 0
+    for provider in mcode.j.list(mcode.j.get(catalog, "providers")) {
+        if !mcode.j.flag(provider, "enabled") { continue }
+        let pid = mcode.j.text(provider, "providerId")
+        // The user-facing MiniMax ID follows the configured source. A saved
+        // direct API selection stays explicit, even after a source change.
+        if pid == "minimax_api" && logical != "minimax_api" {
+            if !byok { continue }
+            pid = "minimax"
+        }
+        for model in mcode.j.list(mcode.j.get(provider, "models")) {
+            let item = model_view(provider, model, pid, selected, desktop)
+            size += item.encode().len() + 1
+            if size > 8 * 1024 * 1024 { return api_error(500, "Model catalog exceeds the response limit.") }
+            entries.push(move item)
+        }
+    }
+    let body = std.json.object()
+    body.push("models", mcode.j.arr(entries))
+    if desktop { body.push("advisor", mcode.j.fields([("enabled", .Bool(false))])) }
+    Response { body: body.finish(), trace: desktop }
+}
+
+priv fn route(opts: std.json.Value, url: Target, method: str) -> Response needs { std.sys.Fs, std.sys.Env } {
+    if url.path == "/mavis/health" {
+        return Response { body: mcode.j.fields([("status", .Str("ok")), ("runtime", .Str("local-runtime"))]) }
+    }
+    if url.path == "/mavis/api/version" {
+        return Response { body: mcode.j.fields([("version", .Str("local-runtime")), ("latestVersion", .Null),
+            ("updateAvailable", .Bool(false)), ("updateCommand", .Str(""))]) }
+    }
+    if method == "GET" {
+        if url.path == "/mavis/api/models" { return models(opts, url, false) }
+        if url.path == "/mavis/api/session" || url.path.starts_with("/mavis/api/session/") {
+            return api_error(503, "Local Runtime V1 Conversation is unavailable")
+        }
+        if url.path == "${DESKTOP}models/list" { return models(opts, url, true) }
+        if (try url.path.strip_prefix(DESKTOP)) is .Ok(path) {
+            if session_route(opts, path, url) is .Some(response) { return response }
+        }
+    }
+    let path = url.path.strip_prefix("/mavis/api") ?? url.path.clone()
+    api_error(404, "Local runtime route not found: $path")
+}

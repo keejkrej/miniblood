@@ -1,0 +1,183 @@
+namespace mcode.hooks
+
+priv const FILE_LIMIT: u64 = 262_144
+priv const INPUT_LIMIT: u64 = 1_048_576
+priv const OUTPUT_LIMIT: u64 = 65_536
+priv const HANDLER_LIMIT: u64 = 64
+priv const EVENT_MS: u64 = 15_000
+
+// Walk an absolute, normalized path with openat to avoid following a
+// component swapped for a symlink after the initial containment check.
+priv fn open_directory(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let parts = path.split("/")
+    let first = std.os.DirFd.open_dir_nofollow("/")?
+    loop (dir = move first, i: u64 = 0) {
+        if i >= parts.len() { break move dir }
+        if parts[i] == "" || parts[i] == "." { continue(move dir, i + 1) }
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            e => {
+                dir.close_quiet()
+                fail e
+            }
+        }
+        dir.close_quiet()
+        continue(move next, i + 1)
+    }
+}
+
+priv fn workspace_key(stat: std.sys.Stat) -> str {
+    "${stat.dev}:${stat.inode}:${stat.inode_hi}"
+}
+
+priv fn trusted(raw: std.sys.CStat, uid: u32) -> bool {
+    // Reject group- or world-writable definitions and their parent directory.
+    std.sys.stat_uid(raw) == uid && (std.sys.stat_mode(raw) & 18) == 0
+}
+
+priv fn profile_file(dir: str) -> std.json.Value needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let uid = std.os.current_euid() ?? return .Null
+    let parent = open_directory(dir)?
+    defer parent.close_quiet()
+    if !trusted(parent.borrow().fstat()?, uid) { return .Null }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = parent.open_at_bytes("hooks.json", flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let raw = fd.fstat()?
+    let info = std.sys.stat_meta(raw)
+    if !trusted(raw, uid) || !(info.kind is .File) || info.nlink != 1 || info.len > FILE_LIMIT {
+        return .Null
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?
+    mcode.j.parse(bytes.to_str() ?? "")
+}
+
+priv fn enabled(item: std.json.Value) -> bool {
+    item.get_view("enabled").is_none() || mcode.j.flag(item, "enabled")
+}
+
+priv fn synchronous(item: std.json.Value) -> bool {
+    if item.get_view("asyncRewake").is_some() { return false }
+    item.get_view("async").is_none() || item.get_view("async") is .Some(.Bool(false))
+}
+
+// A malformed group invalidates the entire file. Check even disabled and
+// unknown events before registering commands from any of their siblings.
+priv fn valid_groups(events: std.json.Value) -> bool {
+    let .Object { values, .. } = events else { return false }
+    for i in 0..values.len() {
+        let .List { items } = values.get(i) else { return false }
+        for j in 0..items.len() {
+            let group = items.get(j)
+            if !group.is_object() || !(group.get_view("hooks") is .Some(.List { .. })) { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_handler(item: std.json.Value) -> bool {
+    let command = mcode.j.text(item, "command")
+    if !enabled(item) || !synchronous(item) || mcode.j.text(item, "type") != "command" || command.trim().is_empty()
+        || command.len() > 120_000 || command.contains("\0") { return false }
+    if item.get_view("timeout").is_some() {
+        let timeout = mcode.j.num(item, "timeout")
+        if timeout < 1 || timeout > 10 { return false }
+    }
+    // A hook with unsupported conditions must never run unconditionally.
+    for field in ["condition", "if", "args", "shell"] {
+        if item.get_view(field).is_some() { return false }
+    }
+    true
+}
+
+priv fn catalog(doc: std.json.Value, dir: str, root: str) -> std.json.Value {
+    if !mcode.j.flag(doc, "enabled") { return .Null }
+    let events = mcode.j.get(doc, "hooks")
+    if !valid_groups(events) { return .Null }
+    let registrations: Vec<std.json.Value> = []
+    let pre = false
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"] {
+        for group in mcode.j.list(mcode.j.get(events, event)) {
+            if !enabled(group) || !synchronous(group) || group.get_view("condition").is_some()
+                || group.get_view("if").is_some() { continue }
+            let matcher = if group.get_view("matcher").is_none() { "*" } else { mcode.j.text(group, "matcher").trim().clone() }
+            if matcher.is_empty() || matcher.len() > 256 { continue }
+            for item in mcode.j.list(mcode.j.get(group, "hooks")) {
+                if !valid_handler(item) { continue }
+                if registrations.len() >= HANDLER_LIMIT { return .Null }
+                registrations.push(mcode.j.fields([
+                    ("event", .Str(event.clone())), ("matcher", .Str(matcher.clone())),
+                    ("command", mcode.j.get(item, "command")),
+                    ("timeout", item.get("timeout") ?? mcode.j.n(5))
+                ]))
+                if event == "PreToolUse" { pre = true }
+            }
+        }
+    }
+    if registrations.is_empty() { return .Null }
+    mcode.j.fields([
+        ("handlers", mcode.j.arr(registrations)), ("preToolUse", .Bool(pre)),
+        ("dir", .Str(dir.clone())), ("cwd", .Str(root.clone()))
+    ])
+}
+
+/// Load a private command catalog once before a turn. Never persist or send
+/// this value to the model. A project hooks file is never a source.
+pub fn load(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let profile = mcode.config.data_dir(opts)
+    if !std.path.is_abs(profile) || profile.contains("\0") || profile.split("/").contains("..") { return .Null }
+    let root = std.sys.Fs.resolve(mcode.j.text(opts, "cwd")) ?? return .Null
+    let dir = std.sys.Fs.resolve(profile) ?? return .Null
+    if root == "/" || dir == root || dir.starts_with("$root/") || dir != std.path.normalize(profile) { return .Null }
+    // Record the approved directory before SessionStart or any other hook
+    // can run. A lookup failure must never turn a configured guard off.
+    let identity = mcode.j.text(opts, "workspaceIdentity")
+    if identity.is_empty() {
+        identity = match try std.sys.Fs.stat(root) {
+            .Ok(stat) => workspace_key(stat)
+            .Err(_) => "unavailable"
+        }
+    }
+    let doc = profile_file(dir) ?? return .Null
+    let hooks = catalog(doc, dir, root)
+    if hooks.is_null() { return .Null }
+    mcode.j.put(hooks, "workspaceIdentity", .Str(identity))
+}
+
+priv fn matches(handler: std.json.Value, event: str, payload: std.json.Value) -> bool {
+    if mcode.j.text(handler, "event") != event { return false }
+    if event == "UserPromptSubmit" || event == "Stop" { return true }
+    let pattern = mcode.j.text(handler, "matcher").trim()
+    if pattern == "*" { return true }
+    let target = if event == "SessionStart" { mcode.j.text(payload, "source") } else { mcode.j.text(payload, "tool_name") }
+    if target.is_empty() { return false }
+    for entry in pattern.replace(",", "|").split("|") {
+        if entry.trim() == target { return true }
+    }
+    false
+}
+
+priv fn event_input(event: str, root: str, payload: std.json.Value) -> str {
+    let out = std.json.object()
+    out.push("hook_event_name", .Str(event.clone()))
+    out.push("cwd", .Str(root.clone()))
+    out.push("transcript_path", .Null)
+    for field in ["session_id", "turn_id", "prompt_id", "model", "permission_mode", "effort"] {
+        if payload.get_view(field) is .Some(.Str(value)) { out.push(field, .Str(value.clone())) }
+    }
+    match event {
+        "SessionStart" => out.push("source", mcode.j.get(payload, "source"))
+        "UserPromptSubmit" => out.push("prompt", mcode.j.get(payload, "prompt"))
+        "PreToolUse" | "PostToolUse" => {
+            for field in ["tool_name", "tool_input", "tool_use_id"] { out.push(field, mcode.j.get(payload, field)) }
+            if event == "PostToolUse" { out.push("tool_response", mcode.j.get(payload, "tool_response")) }
+        }
+        "Stop" => {
+            out.push("stop_hook_active", .Bool(mcode.j.flag(payload, "stop_hook_active")))
+            out.push("last_assistant_message", mcode.j.get(payload, "last_assistant_message"))
+        }
+        _ => ()
+    }
+    let text = out.finish().encode()
+    text.push("\n")
+    text
+}

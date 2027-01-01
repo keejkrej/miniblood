@@ -1,0 +1,44 @@
+namespace mcode.ui
+
+// Tool names and arguments are untrusted model output. A progress line is
+// independent of both the explicit approval preview and machine-readable
+// events. Only a short ordinary workspace path or count may accompany it.
+priv fn path_hint(args: std.json.Value) -> str {
+    let path = mcode.j.text(args, "file_path")
+    if path.is_empty() { path = mcode.j.text(args, "path") }
+    if path.is_empty() || path.len() > 256 { return "" }
+    if std.path.is_abs(path) { path = std.path.file_name(path) ?? "" }
+    if path.is_empty() || path.len() > 72 { return "" }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '/' || c == '-') { return "" }
+    }
+    let lower = std.text.ascii_lower_str(path)
+    for part in lower.split("/") {
+        if part == ".." || part.len() > 48 || part.starts_with(".env") || part.starts_with("sk-") ||
+            part.starts_with("ghp_") || part.starts_with("akia") { return "" }
+    }
+    for key in ["secret", "token", "authorization", "password", "credential", "api_key", "api-key", "apikey", "bearer"] {
+        if lower.contains(key) { return "" }
+    }
+    "  $path"
+}
+
+pub fn tool_summary(name: str, args: std.json.Value) -> str {
+    let label = match name {
+        "read" | "read_file" => "read${path_hint(args)}",
+        "write" | "write_file" => "write${path_hint(args)}",
+        "edit" | "edit_file" => "edit${path_hint(args)}",
+        "ls" | "list_directory" => "ls${path_hint(args)}",
+        "grep" | "search_files" => "grep${path_hint(args)}",
+        "glob" | "find_files" => "glob${path_hint(args)}",
+        "bash" | "shell" | "run_command" => if mcode.j.flag(args, "run_in_background") { "bash  background" } else { "bash" },
+        "todowrite" | "todo_write" => "tasks  ${mcode.j.get(args, "todos").len()} items",
+        "task" | "advisor" | "task_append" | "task_query" | "task_stop" | "task_output" | "skill" | "working_state" |
+            "web_search" | "web_fetch" | "tool_search" | "programmatic_tool_call" => name.clone(),
+        _ => if name.starts_with("mcp__") { "MCP tool" }
+            else if name.starts_with("bunny_task_space_") { "Bunny space" }
+            else { "tool" },
+    }
+    "  → $label"
+}

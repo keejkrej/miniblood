@@ -1,0 +1,323 @@
+namespace mcode.cli
+
+// Read only explicitly selected regular files. Limit the actual bytes read,
+// including after a file changes between validation and opening.
+priv const TEXT_LIMIT: u64 = 8 * 1024 * 1024
+priv const MEDIA_LIMIT: u64 = 5 * 1024 * 1024
+
+priv fn expand(base: str, raw: str) -> str needs { std.sys.Env } fails { Invalid } {
+    let path = raw.trim()
+    if path.is_empty() { fail Invalid { message: "Path value cannot be empty." } }
+    if path == "~" || path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { fail Invalid { message: "Cannot expand ~ without HOME." } }
+        if path == "~" { return home }
+        return std.path.join(home, path[2..path.len()].clone())
+    }
+    if std.path.is_abs(path) { return path }
+    std.path.join(base, path)
+}
+
+priv fn path_failure(key: str, raw: str, reason: std.sys.IoKind) -> Invalid {
+    let title = if key.starts_with("Cannot attach ") { key.clone() } else { "$key is invalid" }
+    if reason is .NotFound {
+        return Invalid { message: "$title: ENOENT: no such file or directory, realpath '$raw'" }
+    }
+    Invalid { message: "$title: ${reason.message()} ($raw)." }
+}
+
+priv fn resolve_path(raw: str, key: str, directory: bool) -> str
+    needs { std.sys.Fs } fails { Invalid } {
+    let path = std.sys.Fs.resolve(raw) catch {
+        std.sys.IoError { kind, .. } => fail path_failure(key, raw, kind),
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => fail path_failure(key, raw, kind),
+    }
+    if directory && !(st.kind is .Dir) {
+        fail Invalid { message: "$key must reference a directory." }
+    }
+    if !directory && !(st.kind is .File) {
+        fail Invalid { message: "$key must reference a file." }
+    }
+    path
+}
+
+priv fn last_message_path(raw: str, cwd: str) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let path = expand(cwd, raw)?
+    let name = std.path.file_name(path) ?? ""
+    if name.is_empty() || name == "." || name == ".." {
+        fail Invalid { message: "--output-last-message must reference a file." }
+    }
+    let parent = resolve_path(std.path.parent(path) ?? cwd, "--output-last-message", true)?
+    let result = std.path.join(parent, name)
+    // The final write uses AtomicFile, so a symlink is replaced and never followed.
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(result)
+    if st is .Some(found) {
+        if !(found.kind is .File) && !(found.kind is .Symlink) {
+            fail Invalid { message: "--output-last-message must reference a file." }
+        }
+    }
+    result
+}
+
+priv fn read_text(path: str, label: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let input = std.sys.Fs.read_regular_bounded_nofollow(path, TEXT_LIMIT) catch {
+        std.sys.IoError { kind, .. } => fail Invalid { message: "Failed to read $label $path (${kind.message()}, 8 MiB limit)." },
+    }
+    input.to_str() catch {
+        std.Malformed { .. } => fail Invalid { message: "$label $path must be UTF-8 text." },
+    }
+}
+
+priv fn system_prompt(args: Args, key: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if !args.has("$key-file") { return args.value(key) }
+    // Upstream resolves prompt files relative to the launching process, even
+    // when --cwd selects a different workspace for attachments and config.
+    let path = resolve_path(args.value("$key-file"), "--$key-file", false)?
+    let text = read_text(path, "--$key-file")?
+    if text.trim().is_empty() {
+        fail Invalid { message: "--$key-file $path is empty." }
+    }
+    text
+}
+
+priv fn schema(raw: str, cwd: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let value = raw.trim()
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(value)
+    let doc: std.json.Value = if parsed is .Some(inline) {
+        inline.clone()
+    } else if value.starts_with("{") || value.starts_with("[") {
+        .Null
+    } else {
+        let path = resolve_path(expand(cwd, raw)?, "--output-schema", false)?
+        mcode.j.parse(read_text(path, "--output-schema")?)
+    }
+    if !doc.is_object() {
+        fail Invalid { message: "--output-schema requires a JSON object." }
+    }
+    let problem = mcode.runtime.check_schema(doc)
+    if !problem.is_empty() {
+        fail Invalid { message: "--output-schema requires a JSON object with a valid schema. $problem" }
+    }
+    doc
+}
+
+priv fn bunny_mode(args: Args) -> bool needs { std.sys.Env } fails { Invalid } {
+    if args.action != "interactive" { return false }
+    let agent = if args.has("bunny") {
+        "bunny"
+    } else {
+        (std.sys.Env.var("MCODE_TUI_DEFAULT_AGENT") ?? "mavis").trim()
+    }
+    if agent == "mavis" { return false }
+    if agent != "bunny" {
+        fail Invalid { message: "MCODE_TUI_DEFAULT_AGENT must be mavis or bunny. Unset it to use the default." }
+    }
+    if args.has("picker") {
+        fail Invalid { message: "--bunny cannot be combined with the Session picker. Omit --session or pass --session <id>." }
+    }
+    if args.value("mode") == "lightweight" {
+        fail Invalid { message: "--bunny requires standard context mode." }
+    }
+    true
+}
+
+priv fn settings(args: Args) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let selected = if args.action == "init" && !args.positionals.is_empty() {
+        args.first()
+    } else {
+        args.option("cwd", ".")
+    }
+    let cwd = resolve_path(expand(".", selected)?, "--cwd", true)?
+    let fields = std.json.object()
+    fields.push("cwd", .Str(cwd.clone()))
+    let plugins: Vec<std.json.Value> = []
+    for plugin in args.plugins {
+        let path = resolve_path(expand(cwd, plugin)?, "--plugin", true)?
+        plugins.push(.Str(path))
+    }
+    fields.push("plugins", mcode.j.arr(plugins))
+    fields.push("profile", .Str(args.value("profile").trim()))
+    fields.push("interactive", .Bool(args.interactive()))
+    fields.push("bunny", .Bool(bunny_mode(args)?))
+    fields.push("review", .Bool(args.action == "review"))
+    fields.push("plan", .Bool(args.has("plan")))
+    fields.push("continued", .Bool(args.has("continue")))
+    fields.push("session", .Str(args.option("session", args.value("resume")).trim()))
+    fields.push("mode", .Str(args.option("mode", "standard")))
+    fields.push("permission", .Str(args.option("permission", "smart")))
+    fields.push("outputFormat", .Str(if args.action == "acp" { "acp" } else { args.option("output-format", "text") }))
+    fields.push("tuiMode", .Str(args.option("tui-mode", "regular")))
+    fields.push("promptMode", .Str(args.option("prompt-mode", "tui")))
+    fields.push("systemPrompt", .Str(system_prompt(args, "system-prompt")?))
+    fields.push("appendSystemPrompt", .Str(system_prompt(args, "append-system-prompt")?))
+    if args.has("advisor") {
+        let advisor = args.value("advisor").trim()
+        fields.push("advisor", .Str(if std.text.ascii_lower_str(advisor) == "off" { "off" } else { advisor }))
+    }
+    for key in ["model", "effort", "sandbox"] {
+        if args.has(key) { fields.push(key, .Str(args.value(key).trim())) }
+    }
+    if args.has("config") {
+        let path = resolve_path(expand(cwd, args.value("config"))?, "--config", false)?
+        fields.push("config", .Str(path))
+    }
+    if args.has("timeout") {
+        fields.push("timeoutMs", mcode.j.n(duration(args.value("timeout"))?))
+    }
+    if args.has("max-steps") {
+        fields.push("maxSteps", mcode.j.n(positive(args.value("max-steps"), "max-steps")?))
+    }
+    if args.has("output-schema") {
+        fields.push("outputSchema", schema(args.value("output-schema"), cwd)?)
+    }
+    if args.has("output-last-message") {
+        fields.push("outputLastMessage", .Str(last_message_path(args.value("output-last-message"), cwd)?))
+    }
+    let opts = fields.finish()
+    let dir = mcode.config.data_dir(opts)
+    if dir.is_empty() { fail Invalid { message: "Invalid profile or data directory." } }
+    opts = mcode.j.put(opts, "dataDir", .Str(dir))
+    if delegated(args.action) { return opts }
+    let sandbox = mcode.sandbox.settings(opts)
+    let issue = mcode.j.text(sandbox, "error")
+    if !issue.is_empty() { fail Invalid { message: issue, exit: 3 } }
+    opts = mcode.j.put(opts, "sandbox", mcode.j.get(sandbox, "mode"))
+    if args.has("ptc") {
+        if mcode.j.text(opts, "sandbox") != "off" {
+            fail Invalid { message: "--ptc cannot be used with an active sandbox." }
+        }
+        if !mcode.ptc.available() {
+            fail Invalid { message: "The PsychoScript tool worker is unavailable. Set MCODE_PTC_WORKER to its absolute path or use --no-ptc.", exit: 3 }
+        }
+    }
+    mcode.j.put(opts, "ptc", .Bool(args.has("ptc")))
+}
+
+priv fn input_text(raw: str, format: str) -> str fails { Invalid } {
+    if format != "json" { return raw.clone() }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail Invalid { message: "--input-format json requires valid JSON." },
+    }
+    if doc is .Str(text) { return text.clone() }
+    if mcode.j.get(doc, "prompt") is .Str(text) { return text.clone() }
+    fail Invalid { message: "--input-format json accepts a JSON string or an object with string prompt." }
+}
+
+priv fn stdin_text() -> str needs { std.sys.Stdio } fails { Invalid } {
+    let data = std.sys.Stdio.read_all_bytes(TEXT_LIMIT) catch {
+        std.sys.IoError { .. } => fail Invalid { message: "Failed to read stdin (8 MiB limit)." },
+    }
+    data.to_str() catch {
+        std.Malformed { .. } => fail Invalid { message: "Standard input must be UTF-8 text." },
+    }
+}
+
+priv fn media_type(path: str) -> str {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "png" => "image/png",
+        "jpeg" | "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mp3",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "",
+    }
+}
+
+priv fn inline_media(path: str, mime: str, data: [u8]) -> std.json.Value {
+    let encoded = std.enc.base64_str(data, .Standard)
+    if mime.starts_with("audio/") {
+        let body = mcode.j.fields([("data", .Str(encoded)), ("format", .Str(mime[6..mime.len()].clone()))])
+        return mcode.j.fields([("type", .Str("input_audio")), ("input_audio", body)])
+    }
+    let url = "data:$mime;base64,$encoded"
+    if mime == "application/pdf" {
+        let name = std.path.file_name(path) ?? "file.pdf"
+        let body = mcode.j.fields([("filename", .Str(name)), ("file_data", .Str(url))])
+        return mcode.j.fields([("type", .Str("file")), ("file", body)])
+    }
+    let key = if mime.starts_with("image/") { "image_url" } else { "video_url" }
+    let body = mcode.j.fields([("url", .Str(url))])
+    mcode.j.fields([("type", .Str(key.clone())), (key.clone(), body)])
+}
+
+priv fn prompt(args: Args, mut opts: std.json.Value) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Invalid } {
+    let raw = if args.has("input") { stdin_text()? } else { args.first() }
+    let text = input_text(raw, args.value("input-format"))?
+    if text.trim().is_empty() && args.files.is_empty() {
+        fail Invalid { message: "A prompt, --input -, or at least one --file is required." }
+    }
+    let cwd = mcode.j.text(opts, "cwd")
+    let media: Vec<std.json.Value> = []
+    let reminder = ""
+    let total_left: u64 = 100 * 1024 * 1024
+    let media_left = MEDIA_LIMIT
+    let text_left = TEXT_LIMIT
+    for reference in args.files {
+        let path = resolve_path(expand(cwd, reference)?, "Cannot attach $reference", false)?
+        let stat = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind, .. } => fail path_failure("Cannot attach $reference", path, kind),
+        }
+        if stat.len > total_left { fail Invalid { message: "Attachments can total up to the 100 MB limit." } }
+        total_left -= stat.len
+        let mime = media_type(path)
+        // The standard agent reads workspace files on demand. Only the files the
+        // user selected can be inlined when they lie outside the tool boundary.
+        if mime.is_empty() && mcode.j.text(opts, "mode") != "lightweight" &&
+            std.path.is_under_in(std.path.host_flavor(), path, cwd) {
+            let name = std.path.file_name(path) ?? reference
+            let escaped = std.bytes.Bytes.new()
+            xml.escape_attr(mut escaped, name)
+            let file = escaped.to_str() ?? ""
+            escaped.clear()
+            xml.escape_attr(mut escaped, path)
+            let location = escaped.to_str() ?? ""
+            reminder.push("<attachment name=\"$file\" path=\"$location\" inline=\"false\">\n")
+            reminder.push("Use the read tool on this local file when its contents are needed.\n</attachment>\n")
+            continue
+        }
+        let limit = if mime.is_empty() { text_left } else { media_left }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+            std.sys.IoError { kind, .. } => fail Invalid {
+                message: "Cannot attach $reference (${kind.message()}). Inline limits are 8 MiB for text and 5 MiB for media."
+            },
+        }
+        if !mime.is_empty() {
+            media_left -= bytes.len()
+            media.push(inline_media(path, mime, bytes))
+            continue
+        }
+        let contents = bytes.to_str() catch {
+            std.Malformed { .. } => fail Invalid { message: "Cannot attach $reference. Unrecognized binary file." },
+        }
+        if contents.contains("\x00") {
+            fail Invalid { message: "Cannot attach $reference. Unrecognized binary file." }
+        }
+        text_left -= bytes.len()
+        let quoted = std.json.encode(reference)
+        text.push("\n\nAttached file $quoted\n")
+        text.push(contents)
+        text.push("\n")
+    }
+    if !reminder.is_empty() {
+        text = "<system-reminder>\n$reminder</system-reminder>\n\n$text"
+    }
+    if !media.is_empty() {
+        let parts: Vec<std.json.Value> = []
+        if !text.trim().is_empty() {
+            parts.push(mcode.j.fields([("type", .Str("text")), ("text", .Str(text.clone()))]))
+        }
+        for item in media { parts.push(item.clone()) }
+        opts = mcode.j.put(opts, "userContent", mcode.j.arr(parts))
+    }
+    text
+}

@@ -1,0 +1,242 @@
+namespace mcode.config
+
+priv const CUSTOM: str = "custom_provider:"
+priv const FIRST_MODEL: str = "MiniMax-M3.1-Flash"
+
+priv fn valid_api(api: str) -> bool {
+    api == "anthropic-messages" || api == "openai-completions" ||
+        api == "openai-responses" || api == "google-generative-ai"
+}
+
+priv fn checked_url(url: str) -> bool {
+    let .Ok(parsed) = try std.url.parse_view(url) else { return false }
+    (parsed.scheme == "https" || parsed.scheme == "http") && !parsed.host.is_empty() &&
+        parsed.userinfo.is_empty() && parsed.query.is_none() && parsed.fragment.is_none() &&
+        parsed.port != .Some(0) && !url.contains("@")
+}
+
+priv fn local_url(url: str) -> bool {
+    let .Ok(parsed) = try std.url.parse_view(url) else { return false }
+    parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "[::1]"
+}
+
+priv fn limits(context: u64, output: u64) -> std.json.Value {
+    let o = std.json.object()
+    if context > 0 { o.push("context", mcode.j.n(context)) }
+    if output > 0 { o.push("output", mcode.j.n(output)) }
+    o.finish()
+}
+
+priv fn builtin_models() -> std.json.Value {
+    let models = std.json.object()
+    for id in ["MiniMax-M4", "MiniMax-M3", FIRST_MODEL] {
+        let model = std.json.object()
+        let context: u64 = if id == "MiniMax-M4" { 400000 } else { 512000 }
+        model.push("limit", limits(context, 128000))
+        model.push("contextWindowOptions", mcode.j.arr([mcode.j.n(context), mcode.j.n(1000000)]))
+        model.push("reasoning", .Bool(true))
+        model.push("capabilities", mcode.j.fields([("support_image", .Bool(true))]))
+        model.push("defaultVariant", .Str("thinking"))
+        if id != "MiniMax-M3" {
+            let options = mcode.j.arr([.Str("low"), .Str("medium"), .Str("high"), .Str("xhigh"), .Str("max")])
+            model.push("thinking", mcode.j.fields([("effortOptions", options)]))
+        }
+        models.push(id, model.finish())
+    }
+    models.finish()
+}
+
+// The managed gateway interprets "default" on the server. Direct API
+// requests can only select concrete levels from the shared model catalog.
+priv fn api_efforts(model: std.json.Value) -> std.json.Value {
+    let thinking = mcode.j.get(model, "thinking")
+    if !thinking.is_object() { return model.clone() }
+    let options = mcode.j.get(thinking, "effortOptions")
+    let levels: Vec<std.json.Value> = []
+    for item in mcode.j.list(options) {
+        let value = mcode.j.strval(item).trim()
+        if !value.is_empty() && safe_value(value) && std.text.ascii_lower_str(value) != "default" {
+            levels.push(.Str(value))
+        }
+    }
+    let direct = without(without(thinking, "effortOptions"), "defaultEffort")
+    if !levels.is_empty() { direct = mcode.j.put(direct, "effortOptions", mcode.j.arr(levels)) }
+    let fallback = mcode.j.text(thinking, "defaultEffort").trim()
+    if !fallback.is_empty() && safe_value(fallback) && std.text.ascii_lower_str(fallback) != "default" &&
+        (!options.is_array() || levels.contains(.Str(fallback.clone()))) {
+        direct = mcode.j.put(direct, "defaultEffort", .Str(fallback))
+    }
+    if std.text.ascii_lower_str(mcode.j.text(direct, "effort").trim()) == "default" {
+        direct = without(direct, "effort")
+    }
+    if keys(direct).is_empty() { return without(model, "thinking") }
+    mcode.j.put(model, "thinking", direct)
+}
+
+// Apply API choices to a copy shared by discovery and execution.
+// A cached catalog is authoritative even when it offers no alternate window.
+priv fn official_models(root: std.json.Value) -> std.json.Value {
+    let provider = mcode.j.get(mcode.j.get(root, "provider"), "minimax")
+    let models = mcode.j.get(provider, "catalogModels")
+    if !models.is_object() { models = mcode.j.get(provider, "models") }
+    if keys(models).is_empty() { models = builtin_models() }
+    let choices = mcode.j.get(mcode.j.get(root, "minimax_api"), "modelContextLimits")
+    let result = std.json.object()
+    for id in keys(models) {
+        let model = api_efforts(mcode.j.get(models, id))
+        let selected = mcode.j.num(choices, id)
+        if selected > 0 && selected <= 9_007_199_254_740_991 &&
+            mcode.j.list(mcode.j.get(model, "contextWindowOptions")).contains(mcode.j.n(selected)) {
+            let limit = mcode.j.put(mcode.j.get(model, "limit"), "context", mcode.j.n(selected))
+            model = mcode.j.put(model, "limit", limit)
+        }
+        result.push(id, model)
+    }
+    result.finish()
+}
+
+priv fn official_provider(root: std.json.Value) -> std.json.Value needs { std.sys.Env } {
+    // MiniMax BYOK has a single apiKey. A stale custom-provider key list
+    // must not take precedence after switching the official key.
+    let options = without(without(mcode.j.get(root, "minimax_api"), "apiKeys"), "apiKeyEnv")
+    let region_name = mcode.j.text(root, "region")
+    let base = if region_name == "cn" { "https://api.minimaxi.com/anthropic" } else { "https://api.minimax.io/anthropic" }
+    let saved_url = mcode.j.text(options, "baseURL").trim()
+    let url = first([saved_url.clone(), env("MINIMAX_BASE_URL"), env("MINIMAX_API_BASE_URL"), base.clone()])
+    // Don't redirect an ambient key to a URL supplied by an unrelated config.
+    if mcode.j.get(options, "apiKey") is .Null && (saved_url.is_empty() || saved_url == base) {
+        options = mcode.j.put(options, "apiKey", .Str(env("MINIMAX_API_KEY")))
+    }
+    mcode.j.fields([
+        ("name", .Str("MiniMax API Key")),
+        ("api", .Str("anthropic-messages")),
+        ("options", mcode.j.put(options, "baseURL", .Str(url))),
+        ("models", official_models(root)),
+    ])
+}
+
+priv fn env_provider(id: str) -> std.json.Value needs { std.sys.Env } {
+    let options = std.json.object()
+    let api = match id {
+        "openai" => {
+            options.push("baseURL", .Str(first([env("OPENAI_BASE_URL"), "https://api.openai.com/v1"])))
+            options.push("apiKey", .Str(env("OPENAI_API_KEY")))
+            first([env("OPENAI_API_FORMAT"), "openai-completions"])
+        },
+        "anthropic" => {
+            options.push("baseURL", .Str(first([env("ANTHROPIC_BASE_URL"), "https://api.anthropic.com"])))
+            options.push("apiKey", .Str(env("ANTHROPIC_API_KEY")))
+            "anthropic-messages"
+        },
+        "gemini" | "google" => {
+            options.push("baseURL", .Str(first([env("GEMINI_BASE_URL"), "https://generativelanguage.googleapis.com/v1beta"])))
+            options.push("apiKey", .Str(first([env("GEMINI_API_KEY"), env("GOOGLE_API_KEY")])))
+            "google-generative-ai"
+        },
+        "mcode" => {
+            options.push("baseURL", .Str(env("MCODE_BASE_URL")))
+            options.push("apiKey", .Str(env("MCODE_API_KEY")))
+            first([env("MCODE_API_FORMAT"), "openai-completions"])
+        },
+        _ => return .Null,
+    }
+    mcode.j.fields([("name", .Str(id.clone())), ("api", .Str(api)), ("options", options.finish())])
+}
+
+priv fn source_for(root: std.json.Value) -> str needs { std.sys.Env } {
+    let source = mcode.j.text(root, "minimaxModelSource")
+    if !source.is_empty() { return source }
+    // An ambient key is enough for an environment-only launch. It must not
+    // switch a saved logical MiniMax selection to API billing.
+    if !env("MINIMAX_API_KEY").is_empty() && !mcode.j.text(root, "defaultModel").trim().starts_with("minimax/") &&
+        !mcode.j.get(root, "minimax_api").is_object() &&
+        !mcode.j.get(mcode.j.get(root, "provider"), "minimax").is_object() {
+        return "minimax_api_key"
+    }
+    "token_plan"
+}
+
+priv fn provider_key(id: str) -> str {
+    if id.starts_with(CUSTOM) { id[CUSTOM.len()..id.len()].clone() } else { id.clone() }
+}
+
+priv fn provider_entry(root: std.json.Value, id: str) -> std.json.Value needs { std.sys.Env } {
+    if id == "minimax_api" { return official_provider(root) }
+    if id.starts_with(CUSTOM) { return mcode.j.get(mcode.j.get(root, "custom_provider"), provider_key(id)) }
+    if id == "configured" && !mcode.j.text(root, "baseURL").is_empty() {
+        return mcode.j.fields([("api", mcode.j.get(root, "api")), ("options", root.clone())])
+    }
+    let legacy = mcode.j.get(mcode.j.get(root, "provider"), id)
+    if legacy is .Object { .. } { return legacy }
+    env_provider(id)
+}
+
+priv fn first_model(entry: std.json.Value) -> str {
+    let models = mcode.j.get(entry, "models")
+    for id in keys(models) {
+        if enabled(mcode.j.get(models, id)) { return id.clone() }
+    }
+    ""
+}
+
+priv fn default_reference(root: std.json.Value) -> str needs { std.sys.Env } {
+    let configured = mcode.j.text(root, "defaultModel").trim()
+    if !configured.is_empty() { return configured }
+    if mcode.j.text(root, "minimaxModelSource") == "token_plan" { return "minimax/$FIRST_MODEL" }
+    if !mcode.j.text(root, "baseURL").is_empty() {
+        return "configured/${mcode.j.text(root, "model")}"
+    }
+    let model = env("MCODE_MODEL")
+    if !model.is_empty() {
+        if model.contains("/") { return model }
+        if !env("MCODE_BASE_URL").is_empty() { return "mcode/$model" }
+        if !env("OPENAI_BASE_URL").is_empty() || !env("OPENAI_API_KEY").is_empty() { return "openai/$model" }
+        return "minimax/$model"
+    }
+    if !env("MINIMAX_MODEL").is_empty() || !env("MINIMAX_API_KEY").is_empty() ||
+        mcode.j.get(root, "minimax_api").is_object() || mcode.j.get(mcode.j.get(root, "provider"), "minimax").is_object() ||
+        mcode.j.text(root, "minimaxModelSource") == "minimax_api_key" {
+        return "minimax/${first([env("MINIMAX_MODEL"), FIRST_MODEL])}"
+    }
+    for id in ["OPENAI", "ANTHROPIC", "GEMINI"] {
+        let name = env("${id}_MODEL")
+        if !name.is_empty() { return "${std.text.ascii_lower_str(id)}/$name" }
+    }
+    if !env("MCODE_BASE_URL").is_empty() { return "mcode/local" }
+    if !env("OPENAI_BASE_URL").is_empty() { return "openai/local" }
+    "minimax_api/$FIRST_MODEL"
+}
+
+priv struct Selection {
+    id: str,
+    model: str,
+    variant: str,
+    logical_id: str,
+}
+
+priv fn select_model(root: std.json.Value, opts: std.json.Value) -> Selection needs { std.sys.Env } fails { Problem } {
+    let explicit = mcode.j.text(opts, "model").trim()
+    let fallback = default_reference(root)
+    let name = first([explicit.clone(), fallback.clone()])
+    let slash = name.find("/") ?? name.len()
+    let id = if slash < name.len() { name[0..slash].clone() } else { fallback.split("/")[0].clone() }
+    let tail = if slash < name.len() { name[slash + 1..name.len()].clone() } else { name.clone() }
+    let hash = std.text.rfind(tail, "#") ?? tail.len()
+    if id.is_empty() || id == CUSTOM || hash == 0 || hash + 1 == tail.len() {
+        fail problem("--model must use provider/model or provider/model#variant.")
+    }
+    let model = tail[0..hash].clone()
+    // A saved empty variant is an explicit off switch, unlike an absent one.
+    let variant = if hash < tail.len() { tail[hash + 1..tail.len()].clone() }
+        else if !explicit.is_empty() { "" }
+        else if mcode.j.get(root, "defaultModelVariant") == .Str("") { "none-thinking" }
+        else { mcode.j.text(root, "defaultModelVariant") }
+    let logical_minimax = id == "minimax"
+    if logical_minimax && source_for(root) == "minimax_api_key" { id = "minimax_api" }
+    if id != "minimax" && id != "minimax_api" && mcode.j.get(mcode.j.get(root, "provider"), id) is .Null &&
+        mcode.j.get(mcode.j.get(root, "custom_provider"), id) is .Object { .. } {
+        id = "$CUSTOM$id"
+    }
+    let logical_id = if logical_minimax { "minimax" } else { id.clone() }
+    Selection { id, model, variant, logical_id }
+}

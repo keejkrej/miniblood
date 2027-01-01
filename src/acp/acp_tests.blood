@@ -1,0 +1,255 @@
+namespace mcode.acp
+
+test "frame parsing preserves opaque IDs and keeps size errors distinct" {
+    let frame = decode_frame(7, r#"{"jsonrpc":"2.0","id":"𝄞","method":"initialize"}"#, false)
+    assert frame.sequence == 7
+    assert frame.error.is_empty()
+    assert mcode.j.text(frame.value, "id") == "𝄞"
+    assert valid_id(mcode.j.n(0))
+    assert !valid_id(.Bool(false))
+    assert decode_frame(8, "{", false).error == "Parse error"
+    assert decode_frame(9, "{}", true).error.contains("4 MiB")
+    let failed = failure(.Str("𝄞"), invalid("missing parameter"))
+    assert mcode.j.text(failed, "id") == "𝄞"
+    assert mcode.j.get(mcode.j.get(failed, "error"), "code").as_i64() == .Some(-32602)
+}
+
+test "ACP launch always disables interactive prompts, delegation and implicit edits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.Fs.make_dir_all("/work-other")?
+        for permission in ["", "smart", "ask", "full", "off", "read"] {
+            let launch = mcode.j.parse(r#"{"cwd":"/work","interactive":true,"session":"old"}"#)
+            let server = server_new(mcode.j.put(launch, "permission", .Str(permission.clone())))
+            assert mcode.j.flag(server.opts, "acp")
+            assert mcode.j.flag(server.opts, "noDelegation")
+            assert !mcode.j.flag(server.opts, "interactive")
+            assert mcode.j.text(server.opts, "outputFormat") == "acp"
+            assert mcode.j.text(server.opts, "session").is_empty()
+            let expected = if permission == "ask" { "ask" } else { "read" }
+            assert mcode.j.text(server.opts, "permission") == expected
+        }
+        assert workspace("/work", "/work/sub")? == "/work/sub"
+        assert (try workspace("/work", "/work-other")).is_err()
+        assert (try workspace("/work", "sub")).is_err()
+        assert (try validate_attachment(mcode.j.parse(r#"{"mcpServers":[{"command":"ignored"}]}"#))).is_err()
+    }
+}
+
+test "ACP exposes only public model metadata and unique thinking levels" {
+    let snapshot = mcode.j.parse(r#"{"providers":[
+        {"providerId":"disabled","enabled":false,"models":[{"modelId":"hidden"}]},
+        {"providerId":"provider","name":"Public","enabled":true,"apiKey":"private",
+         "models":[{"modelId":"model","selected":true,"contextLimit":3456,
+                    "effortOptions":["auto","low","low","high"],"apiKey":"private"}]}
+    ]}"#)
+    let catalog = model_catalog(snapshot)
+    assert catalog.current == "provider/model"
+    assert catalog.models.len() == 1
+    let choice = catalog.models[0]
+    assert choice.name == "model"
+    assert choice.efforts.len() == 2
+    assert choice.efforts[0] == "low"
+    assert choice.efforts[1] == "high"
+    assert !choice.meta.encode().contains("private")
+    assert mcode.j.num(mcode.j.get(choice.meta, "minimax-code/model"), "contextLimit") == 3456
+}
+
+test "prompt content preserves plain references and round trips image data" {
+    let mixed = mcode.j.parse(r#"{"prompt":[
+        {"type":"text","text":"read"},
+        {"type":"resource_link","name":"line","uri":"file:///notes"},
+        {"type":"image","mimeType":"image/PNG; charset=utf-8","data":" Y Q "}
+    ]}"#)
+    let prepared = prepare(mixed)?
+    assert !prepared.single_text
+    assert prepared.text == "read\n\nReferenced resource: line (file:///notes)"
+    assert prepared.images.len() == 1
+    let image = history_image(prepared.images[0])
+    assert mcode.j.text(image, "mimeType") == "image/png"
+    assert mcode.j.text(image, "data") == "YQ=="
+    assert (try prepare(mcode.j.parse(r#"{"prompt":[{"type":"audio"}]}"#))).is_err()
+    assert (try prepare(mcode.j.parse(r#"{"prompt":[{"type":"text","text":" "}]}"#))).is_err()
+    assert (try prompt_image(mcode.j.parse(r#"{"mimeType":"image/png","data":"bad!"}"#))).is_err()
+    assert (try prompt_image(mcode.j.parse(r#"{"mimeType":"image/svg+xml","data":"YQ=="}"#))).is_err()
+}
+
+test "stream projection emits live deltas and suppresses repeated terminal items" {
+    let event = mcode.j.parse(r#"{"type":"item.updated","item":{"id":"a","type":"agent_message","contentDelta":"piece"}}"#)
+    let delta = project(event)
+    assert mcode.j.text(delta, "sessionUpdate") == "agent_message_chunk"
+    assert mcode.j.text(delta, "messageId") == "a"
+    assert mcode.j.text(mcode.j.get(delta, "content"), "text") == "piece"
+    assert project(mcode.j.put(event, "type", .Str("item.completed"))).is_null()
+    let tool = mcode.j.parse(r#"{"type":"item.updated","item":{"id":"t","type":"tool_call","toolCall":{"name":"read","status":2}}}"#)
+    assert project(tool).is_null()
+    let done = project(mcode.j.put(tool, "type", .Str("item.completed")))
+    assert mcode.j.text(done, "status") == "completed"
+    assert mcode.j.text(done, "toolCallId") == "t"
+    assert project(mcode.j.parse(r#"{"type":"exec.completed"}"#)).is_null()
+}
+
+test "turn result maps usage, stop reasons and failures" {
+    let counts = mcode.j.parse(r#"{"inputTokens":5,"outputTokens":3,"totalTokens":8,"reasoningTokens":2,"cacheReadTokens":1}"#)
+    let usage = acp_usage(counts)
+    assert mcode.j.num(usage, "thoughtTokens") == 2
+    assert mcode.j.num(usage, "cachedReadTokens") == 1
+    assert acp_usage(mcode.j.parse(r#"{"totalTokens":8}"#)).is_null()
+    for pair in [("succeeded", "end_turn"), ("cancelled", "cancelled"), ("limit_exceeded", "max_turn_requests")] {
+        let reply = turn_response(mcode.j.fields([("status", .Str(pair.0.clone()))]))?
+        assert mcode.j.text(reply, "stopReason") == pair.1
+    }
+    assert (try turn_response(mcode.j.parse(r#"{"status":"timeout"}"#))).is_err()
+}
+
+test "permission protocol accepts only an unambiguous single-use response" {
+    let valid = mcode.j.parse(r#"{"jsonrpc":"2.0","id":"a","result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}"#)
+    assert allow_once(valid)
+    assert !allow_once(mcode.j.put(valid, "error", .Null))
+    assert !allow_once(mcode.j.put(valid, "method", .Str("session/new")))
+    assert !allow_once(mcode.j.put(valid, "jsonrpc", .Str("1.0")))
+    for field in [
+        r#"{"outcome":"selected","optionId":"allow-always"}"#,
+        r#"{"outcome":"cancelled","optionId":"allow-once"}"#,
+        r#"{"outcome":"selected","optionId":"allow-once","optionId":"deny"}"#,
+        r#"{"optionId":"allow-once"}"#,
+    ] {
+        let result = mcode.j.fields([("outcome", mcode.j.parse(field))])
+        assert !allow_once(mcode.j.put(valid, "result", result))
+    }
+}
+
+test "permission preview rejects unrelated operations, aliases and escapes" {
+    let change = Change { tool_id: "id", name: "write", args: mcode.j.parse(r#"{"path":"file","content":"new"}"#) }
+    assert target_path("/work", change) == "/work/file"
+    for path in ["/work-other/file", "../file", "dir/../file", "file\nname", "dir/"] {
+        let unsafe = change.clone()
+        unsafe.args = mcode.j.put(change.args, "path", .Str(path.clone()))
+        assert target_path("/work", unsafe).is_empty()
+    }
+    let ambiguous = change.clone()
+    ambiguous.args = mcode.j.put(change.args, "file_path", .Str("other"))
+    assert target_path("/work", ambiguous).is_empty()
+    let unsupported = change.clone()
+    unsupported.name = "bash"
+    assert target_path("/work", unsupported).is_empty()
+    let preview = permission_request("rid", "sid", "/work/file", change)
+    let params = mcode.j.get(preview, "params")
+    assert mcode.j.text(preview, "method") == "session/request_permission"
+    assert mcode.j.get(mcode.j.get(params, "toolCall"), "rawInput") == change.args
+    assert mcode.j.get(params, "options").len() == 2
+}
+
+priv layer NoDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, dir.display_safe())
+    }
+    ..
+}
+
+priv layer NoFileSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "temporary snapshot")
+    }
+    ..
+}
+
+test "ACP keeps a published checkpoint after directory sync fails and can save the next turn" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-acp-durability")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = mcode.j.fields([("dataDir", .Str(temp.path().clone())), ("cwd", .Str("/workspace"))])
+        let active = active_record(opts, mcode.sessions.open(opts))
+        let first = provide { NoFileSync } { try commit(mut active) }
+        assert first.is_err()
+        assert mcode.j.num(active.session, "revision") == 0
+        assert mcode.sessions.list(opts).is_empty()
+        provide { NoDirectorySync, std.sys.Stdio.Capture } {
+            commit(mut active)?
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("saved")
+        }
+        assert mcode.j.flag(active.opts, "resumed")
+        assert mcode.j.num(active.session, "revision") == 1
+        assert mcode.j.num(mcode.sessions.open(active.opts), "revision") == 1
+        commit(mut active)?
+        assert mcode.j.num(mcode.sessions.open(active.opts), "revision") == 2
+    }
+}
+
+test "cancelled local commands discard staged compaction and suppress output" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/work")?
+        let opts = server_new(mcode.j.parse(r#"{"cwd":"/work","dataDir":"/data"}"#)).opts
+        let record = mcode.j.parse(r#"{"id":"local","cwd":"/work","messages":[
+            {"role":"user","content":"first"},{"role":"assistant","content":"one"},
+            {"role":"user","content":"second"},{"role":"assistant","content":"two"},
+            {"role":"user","content":"third"},{"role":"assistant","content":"three"}
+        ]}"#)
+        let active = active_record(opts, record)
+        let inbox = inbox_new()
+        defer inbox_release(move inbox)
+        for text in ["/compact", "/skills"] {
+            inbox.prompts.with { mut queue => queue.push(Pending { sequence: 4, session: "local" }) }
+            let staged = active.clone()
+            let cmd = parse_command(text)
+            let message = command(mut staged, "local", cmd)? ?? "command missing"
+            assert message != "command missing"
+            if text == "/compact" { assert staged.session != record }
+            // Cancellation races the local operation, after preparing its
+            // result but before any save or notification is allowed.
+            inbox.prompts.with { mut queue => queue[0].cancelled = true }
+            let result = publish_command(mut active, move staged, inbox, 4, "local", cmd, message)?
+            assert mcode.j.text(result, "stopReason") == "cancelled"
+            assert active.session == record
+        }
+        assert mcode.sessions.list(opts).is_empty()
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "tool history prefers the explicit failure flag and supports older snapshots" {
+    provide { std.sys.Stdio.Capture } {
+        let messages = mcode.j.parse(r#"[
+            {"role":"tool","tool_call_id":"a","content":"Denied","is_error":true},
+            {"role":"tool","tool_call_id":"b","content":"Error: quoted file contents","is_error":false},
+            {"role":"tool","tool_call_id":"c","content":"Error: legacy failure"},
+            {"role":"tool","tool_call_id":"d","content":"legacy success"}
+        ]"#)
+        for msg in mcode.j.list(messages) { history_message("local", msg)? }
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().split("\n")
+        let expected = ["failed", "completed", "failed", "completed"]
+        assert lines.len() == expected.len()
+        for i in 0..lines.len() {
+            let frame = std.json.Value.parse(lines[i])?
+            let update = mcode.j.get(mcode.j.get(frame, "params"), "update")
+            assert mcode.j.text(update, "status") == expected[i]
+        }
+    }
+}
+
+test "ACP keeps logical MiniMax model IDs distinct from explicit API routes" {
+    let source = mcode.j.parse(r#"{"logicalProviderId":"minimax","providers":[
+        {"providerId":"minimax_api","name":"API","enabled":true,"models":[
+            {"modelId":"MiniMax-M3","selected":true},
+            {"modelId":"MiniMax-M4"}
+        ]},
+        {"providerId":"custom_provider:other","name":"Other","enabled":true,"models":[{"modelId":"demo"}]}
+    ]}"#)
+    let logical = model_catalog(source)
+    assert logical.current == "minimax/MiniMax-M3"
+    assert logical.models[1].id == "minimax/MiniMax-M4"
+    assert logical.models[2].id == "custom_provider:other/demo"
+    let meta = mcode.j.get(logical.models[0].meta, "minimax-code/model")
+    assert mcode.j.text(meta, "providerId") == "minimax"
+    let direct = model_catalog(mcode.j.put(source, "logicalProviderId", .Str("minimax_api")))
+    assert direct.current == "minimax_api/MiniMax-M3"
+    assert direct.models.len() == 4
+    assert direct.models[0].id == direct.current
+    assert direct.models[1].id == "minimax/MiniMax-M3"
+    assert direct.models[2].id == "minimax/MiniMax-M4"
+    let custom = model_catalog(mcode.j.put(source, "logicalProviderId", .Str("custom_provider:other")))
+    assert custom.models.len() == logical.models.len()
+    assert custom.models[0].id == logical.models[0].id
+    assert custom.models[1].id == logical.models[1].id
+}

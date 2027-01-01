@@ -1,0 +1,134 @@
+namespace mcode.config
+
+priv fn model_summary(id: str, model: std.json.Value, chosen: bool, selected_variant: str) -> std.json.Value {
+    let details = std.json.object()
+    details.push("modelId", .Str(id.clone()))
+    details.push("displayName", .Str(first([mcode.j.text(model, "name"), id.clone()])))
+    details.push("selected", .Bool(chosen))
+    let limit = mcode.j.get(model, "limit")
+    if mcode.j.num(limit, "context") > 0 { details.push("contextLimit", mcode.j.get(limit, "context")) }
+    if mcode.j.num(limit, "output") > 0 { details.push("maxOutputTokens", mcode.j.get(limit, "output")) }
+    if image_support(model) { details.push("supportImage", .Bool(true)) }
+    let variant = variant_for(model, if chosen { selected_variant.clone() } else { "" })
+    if !thinking_off(variant) {
+        let efforts = effort_options(model)
+        if !efforts.is_empty() { details.push("effortOptions", mcode.j.arr(efforts)) }
+    }
+    details.finish()
+}
+
+// Match the upstream stable key identity. Neither a list index nor a supplied
+// id identifies the same key reliably when a profile is edited.
+priv fn key_id(value: str) -> str {
+    let params = std.crypto.ScryptParams.new(10, 8, 1) ?? return ""
+    let derived = std.crypto.scrypt(value, "mcode-byok-key-id-v1", params, 5) ?? return ""
+    "k_${std.enc.hex_str(derived.slice(0, derived.len()))}"
+}
+
+// Build a fresh allowlist of public fields. The model transport also holds
+// credentials and private headers and must never be serialized for display.
+priv fn provider_summary(id: str, entry: std.json.Value, selected: Selection, source: str) -> std.json.Value {
+    let managed = id == "minimax_oauth"
+    let official = id == "minimax_api"
+    let kind = if managed { "minimax-oauth" } else if official { "minimax-api-key" } else { "custom" }
+    let active = if managed { source == "token_plan" } else if official { source == "minimax_api_key" } else { selected.id == id }
+    let options = mcode.j.get(entry, "options")
+    let stored = stored_keys(options)
+    let has_key = !first_enabled_key(stored).is_empty()
+    let available = enabled(entry)
+    let provider = std.json.object()
+    provider.push("providerId", .Str(id.clone()))
+    provider.push("name", .Str(first([mcode.j.text(entry, "name"), provider_key(id)])))
+    provider.push("kind", .Str(kind))
+    provider.push("active", .Bool(active && available))
+    provider.push("enabled", .Bool(available))
+    provider.push("readOnly", .Bool(managed || (!official && !id.starts_with(CUSTOM))))
+    if !managed && (!official || has_key) {
+        provider.push("apiFormat", .Str(first([mcode.j.text(entry, "api"), "anthropic-messages"])))
+        let url = mcode.j.text(options, "baseURL").trim()
+        if checked_url(url) { provider.push("baseUrl", .Str(url)) }
+    }
+    provider.push("hasApiKey", .Bool(has_key))
+    if has_key { provider.push("maskedApiKey", .Str("****")) }
+    if stored.len() > 1 {
+        let masked: Vec<std.json.Value> = []
+        for key in stored {
+            masked.push(mcode.j.fields([
+                ("id", .Str(key_id(key.value))), ("masked", .Str("****")), ("enabled", .Bool(key.enabled)),
+            ]))
+        }
+        provider.push("apiKeys", mcode.j.arr(masked))
+    }
+    let result: Vec<std.json.Value> = []
+    let models = mcode.j.get(entry, "models")
+    if !managed && (!official || has_key) {
+        for name in keys(models) {
+            let model = mcode.j.get(models, name)
+            if enabled(model) && available {
+                result.push(model_summary(name, model, selected.id == id && selected.model == name, selected.variant))
+            }
+        }
+        if keys(models).is_empty() && selected.id == id && !id.starts_with(CUSTOM) && available {
+            result.push(model_summary(selected.model, mcode.j.obj(), true, selected.variant))
+        }
+    }
+    provider.push("models", mcode.j.arr(result))
+    provider.finish()
+}
+
+priv fn catalog(root: std.json.Value, opts: std.json.Value) -> std.json.Value needs { std.sys.Env } fails { Problem } {
+    let selected = select_model(root, opts)?
+    let source = source_for(root)
+    let managed = mcode.j.fields([("name", .Str("MiniMax OAuth"))])
+    let providers: Vec<std.json.Value> = [
+        provider_summary("minimax_oauth", managed, selected, source),
+        provider_summary("minimax_api", official_provider(root), selected, source),
+    ]
+    let custom = mcode.j.get(root, "custom_provider")
+    for name in keys(custom) {
+        let entry = mcode.j.get(custom, name)
+        if entry is .Object { .. } {
+            providers.push(provider_summary("$CUSTOM$name", entry, selected, source))
+        }
+    }
+    let legacy = mcode.j.get(root, "provider")
+    for id in keys(legacy) {
+        if id == "minimax" || id == "minimax_api" || id == "minimax_oauth" || id.starts_with(CUSTOM) { continue }
+        providers.push(provider_summary(id, mcode.j.get(legacy, id), selected, source))
+    }
+    if selected.id != "minimax" && selected.id != "minimax_api" && selected.id != "minimax_oauth" &&
+        !selected.id.starts_with(CUSTOM) && mcode.j.get(legacy, selected.id) is .Null {
+        let entry = provider_entry(root, selected.id)
+        if entry is .Object { .. } { providers.push(provider_summary(selected.id, entry, selected, source)) }
+    }
+    mcode.j.fields([
+        ("minimaxModelSource", .Str(source)), ("logicalProviderId", .Str(selected.logical_id.clone())),
+        ("providers", mcode.j.arr(providers)),
+    ])
+}
+
+/// Safe for the terminal, ACP model discovery and provider list --json.
+pub fn snapshot(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let file = load(opts)?
+        catalog(runtime_settings(file, opts), opts)?
+    } catch { e => report(e) }
+}
+
+/// Metadata for read-only clients. Neither create nor chmod files, follow
+/// symlinks or expose credential hints, endpoints or local error paths.
+pub fn read_only_snapshot(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let file = load_for(opts, true)?
+        let view = catalog(runtime_settings(file, opts), opts)?
+        let visible: Vec<std.json.Value> = []
+        for item in mcode.j.list(mcode.j.get(view, "providers")) {
+            let row = item.clone()
+            for field in ["baseUrl", "hasApiKey", "maskedApiKey", "apiKeys"] { row = without(row, field) }
+            visible.push(row)
+        }
+        mcode.j.put(view, "providers", mcode.j.arr(visible))
+    } catch {
+        Problem { code, .. } => mcode.j.fields([("error", .Str("Provider settings are unavailable.")), ("code", .Str(code))]),
+    }
+}

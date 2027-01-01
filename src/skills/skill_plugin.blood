@@ -1,0 +1,169 @@
+namespace mcode.skills
+
+// A local manifest can only name skill directories inside its package. Other
+// fields (including command hooks and server definitions) have no effect here.
+priv fn agent_name(name: str) -> bool {
+    token(name) && name.len() <= 64 && name == std.text.ascii_lower_str(name) &&
+        !name.contains("_") && !name.contains("--") && !name.contains("..") &&
+        std.text.is_ascii_alnum(name.byte(name.len() - 1))
+}
+
+priv fn minimax_name(name: str) -> bool {
+    if !token(name) || name.len() > 80 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    let separator = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_upper(c) { return false }
+        let current = !std.text.is_ascii_alnum(c)
+        if current && separator { return false }
+        separator = current
+    }
+    !separator
+}
+
+priv fn minimax_folders(manifest: std.json.Value) -> Option<Vec<str>> {
+    let version = mcode.j.get(manifest, "schemaVersion")
+    if manifest.get_view("schemaVersion").is_some() && version != mcode.j.n(1) { return .None }
+    let folders: Vec<str> = []
+    if manifest.get_view("skills").is_some() && !mcode.j.get(manifest, "skills").is_array() { return .None }
+    let names: Set<str> = Set.new()
+    for ref in mcode.j.list(mcode.j.get(manifest, "skills")) {
+        let path = mcode.j.strval(ref)
+        if path.len() > 512 || folders.len() >= 512 { return .None }
+        let parts = path.split("/")
+        if parts.len() != 3 || parts[0] != "skills" || !token(parts[1]) || parts[2] != "SKILL.md" ||
+            !names.insert(std.text.ascii_lower_str(parts[1])) { return .None }
+        folders.push(std.path.join("skills", parts[1]))
+    }
+    .Some(folders)
+}
+
+priv fn compatible_folders(manifest: std.json.Value) -> Option<Vec<str>> {
+    let declared = mcode.j.get(manifest, "skills")
+    let folders: Vec<str> = ["skills"]
+    if manifest.get_view("skills").is_none() { return .Some(folders) }
+    let values: Vec<std.json.Value> = if declared.is_str() { [declared.clone()] } else { mcode.j.list(declared) }
+    if !declared.is_str() && !declared.is_array() { return .None }
+    for value in values {
+        let path = mcode.j.strval(value)
+        if path.len() > 512 || folders.len() >= 512 { return .None }
+        if path.starts_with("./") { path = path[2..path.len()].clone() }
+        if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        if path.is_empty() { return .None }
+        for part in path.split("/") { if !token(part) { return .None } }
+        if !folders.contains(path) { folders.push(path) }
+    }
+    .Some(folders)
+}
+
+priv fn plugin_manifest(mut catalog: Catalog, dir: str, automatic: bool) -> Option<(std.json.Value, Format)>
+    needs { std.sys.Fs, std.os.Libc } {
+    for subdir in ["", ".minimax-plugin", ".claude-plugin", ".codex-plugin"] {
+        let path = std.path.join(std.path.join(dir, subdir), "plugin.json")
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        if automatic && !trusted_entry(catalog.data_dir, path, false) { return .None }
+        // A turn may have already spent bytes on explicit plugins. Stop at
+        // the first manifest that no longer fits, so a later small package
+        // cannot become active only on the turn and evade management.
+        let .Ok(file) = try read_budgeted(path, HEADER_LIMIT, mut catalog.manifest_bytes_left, true) else { return .None }
+        let manifest = mcode.j.parse(file.text)
+        if subdir.is_empty() && mcode.j.text(manifest, r"$schema") !=
+            "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json" { continue }
+        let .Object { keys, .. } = manifest else { return .None }
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            if !seen.insert(keys.get(i).clone()) { return .None }
+        }
+        let name = mcode.j.text(manifest, "name")
+        if subdir.is_empty() {
+            if !agent_name(name) { return .None }
+            return .Some((manifest, .Agent))
+        }
+        if subdir == ".minimax-plugin" {
+            if !minimax_name(name) { return .None }
+            return .Some((manifest, .MiniMax))
+        }
+        if !token(name) { return .None }
+        return .Some((manifest, .Compatible))
+    }
+    .None
+}
+
+priv struct Package {
+    dir: str,
+    name: str,
+    format: Format,
+    folders: Vec<str>,
+    automatic: bool,
+    manifest: std.json.Value,
+    enabled: bool = true,
+}
+
+priv fn explicit_path(cwd: str, home: str, requested: str) -> str {
+    if requested.is_empty() || requested.contains("\x00") || requested.split("/").contains("..") { return "" }
+    let base = std.path.join(cwd, requested)
+    if requested.starts_with("~/") {
+        if !std.path.is_abs(home) || requested.starts_with("~//") { return "" }
+        base = std.path.join(home, requested[2..requested.len()].clone())
+    }
+    std.path.normalize(base)
+}
+
+priv fn package_at(mut catalog: Catalog, dir: str, automatic: bool) -> Option<Package>
+    needs { std.sys.Fs, std.os.Libc } {
+    if catalog.packages_left == 0 || catalog.manifest_bytes_left == 0 { return .None }
+    catalog.packages_left -= 1
+    if !plain_dir(dir) || (automatic && !trusted_entry(catalog.data_dir, dir, true)) { return .None }
+    let .Some((manifest, format)) = plugin_manifest(mut catalog, dir, automatic) else { return .None }
+    let name = mcode.j.text(manifest, "name")
+    let folders: Option<Vec<str>> = match format {
+        .MiniMax => minimax_folders(manifest),
+        .Agent => .Some(["skills"]),
+        .Compatible => compatible_folders(manifest),
+        .Local => .None,
+    }
+    let .Some(paths) = folders else { return .None }
+    if !catalog.plugin_names.insert(std.text.ascii_lower_str(name)) { return .None }
+    .Some(Package { dir: dir.clone(), name, format, folders: paths, automatic, manifest })
+}
+
+priv fn collect_skills(mut catalog: Catalog, pkg: Package) needs { std.sys.Fs, std.os.Libc } {
+    for rel in pkg.folders {
+        if full(catalog) { break }
+        let path = std.path.join(pkg.dir, rel)
+        let root = Root {
+            path: path.clone(), source: "plugin", plugin: pkg.name.clone(),
+            format: pkg.format, automatic: pkg.automatic,
+        }
+        if pkg.format is .MiniMax ||
+            (pkg.format is .Compatible && (std.sys.Fs.exists(std.path.join(path, "SKILL.md")) ?? false)) {
+            register(mut catalog, root, path)
+        } else {
+            if pkg.automatic && !trusted_entry(catalog.data_dir, path, true) { continue }
+            scan(mut catalog, root)
+        }
+    }
+}
+
+// Explicit packages win in argument order. A profile package still obeys
+// its disabled state even if selected again through --plugin.
+priv fn discover_plugins(mut catalog: Catalog, opts: std.json.Value, cwd: str, home: str)
+    needs { std.sys.Fs, std.os.Libc } {
+    if full(catalog) { return }
+    let data = catalog.data_dir.clone()
+    let disabled = disabled_roots(data)
+    for value in mcode.j.list(mcode.j.get(opts, "plugins")) {
+        if full(catalog) || catalog.packages_left == 0 { break }
+        let path = explicit_path(cwd, home, mcode.j.strval(value))
+        if path.is_empty() { continue }
+        let automatic = !data.is_empty() && path.starts_with("$data/plugins/")
+        if automatic {
+            let .Some(roots) = disabled else { continue }
+            if roots.contains(path) { continue }
+        }
+        let .Some(pkg) = package_at(mut catalog, path, automatic) else { continue }
+        collect_skills(mut catalog, pkg)
+    }
+    let .Some(roots) = disabled else { return }
+    let _ = profile_packages(mut catalog, roots, false)
+}

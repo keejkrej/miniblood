@@ -1,0 +1,127 @@
+namespace mcode.j
+
+// Read a dynamic provider or configuration payload. Absent and mismatched
+// fields yield the same benign defaults. Use std.json.decode for strict input.
+pub fn parse(raw: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(raw) ?? .Null
+}
+
+pub fn get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+pub fn strval(v: std.json.Value) -> str {
+    if v is .Str(s) { s.clone() } else { "" }
+}
+
+pub fn text(v: std.json.Value, key: str) -> str {
+    strval(get(v, key))
+}
+
+pub fn num(v: std.json.Value, key: str) -> u64 {
+    let .Number(n) = get(v, key) else { return 0 }
+    std.num.parse_u64(n.text) ?? 0
+}
+
+pub fn flag(v: std.json.Value, key: str) -> bool {
+    if get(v, key) is .Bool(b) { b } else { false }
+}
+
+pub fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } {
+        return Vec { items: items.clone() }
+    }
+    []
+}
+
+pub fn arr(items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items.clone() }
+}
+
+pub fn n(value: u64) -> std.json.Value {
+    .Number(std.json.Number { text: std.text.show(value) })
+}
+
+pub fn obj() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+// Preserve member order on replacement and avoid duplicate keys on output.
+pub fn put(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            if keys.get(i) == key {
+                if !found { o.push(key, value) }
+                found = true
+            } else {
+                o.push(keys.get(i), values.get(i))
+            }
+        }
+    }
+    if !found { o.push(key, value) }
+    o.finish()
+}
+
+pub fn fields(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for entry in entries {
+        o.push(entry.0, entry.1)
+    }
+    o.finish()
+}
+
+// Compare exact decimal values without passing through binary floating point.
+// Drop insignificant zeros and adjust the exponent, never expanding 1e1000.
+priv fn decimal_key(text: str, mut fuel: u64) -> str {
+    let parts = std.text.split_once(text.replace("E", "e"), "e") ?? std.text.Pair { before: text.clone(), after: "0" }
+    let digits = parts.before.replace(".", "")
+    let negative = digits.starts_with("-")
+    let first: u64 = if negative { 1 } else { 0 }
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    if first == digits.len() { return "0" }
+    let last = digits.len()
+    while last > first && digits.byte(last - 1) == '0' { last -= 1 }
+    let exponent = parts.after.replace("+", "")
+    if exponent.len() > 128 {
+        fuel = 0
+        return ""
+    }
+    let power = std.bigint.BigInt.parse(exponent) ?? return text.clone()
+    let slice = std.text.split_once(parts.before, ".") ?? std.text.Pair { before: "", after: "" }
+    let shift = (digits.len() - last).to_i64() - slice.after.len().to_i64()
+    let scale = power.add(std.bigint.BigInt.from_i64(shift))
+    let sign = if negative { "-" } else { "" }
+    "$sign${digits[first..last]}e${scale.to_str()}"
+}
+
+/// Stable key for JSON equality. Object order and the spelling of a number
+/// do not affect comparison. Array position and primitive types matter.
+/// Start depth at zero. Reject a comparison if either call exhausts fuel,
+/// even if both keys look equal. Exhaustion also reports excessive nesting.
+pub fn semantic_key(value: std.json.Value, depth: u64, mut fuel: u64) -> str {
+    if depth > 64 || fuel == 0 { fuel = 0; return "" }
+    fuel -= 1
+    if value is .Number(n) { return decimal_key(n.text, mut fuel) }
+    if value is .Object { keys, values } {
+        let entries: Vec<str> = []
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let item = semantic_key(values.get(i), depth + 1, mut fuel)
+            if fuel == 0 { return "" }
+            entries.push("${std.json.encode(keys.get(i))}:$item")
+        }
+        entries.sort()
+        return "{${std.text.join(entries, ",")}}"
+    }
+    if value is .List { items } {
+        let out: Vec<str> = []
+        for i in 0..items.len() {
+            out.push(semantic_key(items.get(i), depth + 1, mut fuel))
+            if fuel == 0 { return "" }
+        }
+        return "[${std.text.join(out, ",")}]"
+    }
+    value.encode()
+}

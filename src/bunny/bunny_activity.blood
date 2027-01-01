@@ -1,0 +1,126 @@
+namespace mcode.bunny
+
+priv fn before_seq(id: str, cursor: str) -> u64 fails { Problem } {
+    if cursor.is_empty() { return std.i64.MAX.to_u64() }
+    let bytes = std.enc.base64_decode_vec(cursor, .UrlNoPad) catch {
+        std.Malformed { .. } => fail invalid("Invalid space ledger cursor.")
+    }
+    let decoded = std.json.Value.parse_bytes(bytes.view_of()) ?? .Null
+    let seq = mcode.j.num(decoded, "seq")
+    if !decoded.is_object() || decoded.len() != 2 || mcode.j.text(decoded, "spaceId") != id ||
+        seq == 0 || seq > 9007199254740991 {
+        fail invalid("Invalid space ledger cursor.")
+    }
+    seq
+}
+
+priv fn activity(mut db: bsqlite.Database, id: str, limit: u64, cursor: str) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let events = rows(mut db, r#"
+        SELECT seq,action,payload,at_ms FROM space_events
+        WHERE space_id=? AND seq<? ORDER BY seq DESC LIMIT ?
+    "#, [sql_text(id), sql_int(before_seq(id, cursor)?), sql_int(limit + 1)])?
+    let items: Vec<std.json.Value> = []
+    let bytes: u64 = 0
+    let last: u64 = 0
+    for i in 0..std.num.min(limit, events.len()) {
+        let seq = uint_at(events, i, 0)?
+        let payload = mcode.j.parse(string_at(events, i, 2)?)
+        if !payload.is_object() { fail storage("Invalid space activity.") }
+        let item = mcode.j.fields([
+            ("seq", mcode.j.n(seq)), ("spaceId", .Str(id.clone())), ("action", .Str(string_at(events, i, 1)?)),
+            ("actor", .Str("bunny")), ("payload", payload), ("createdAtMs", mcode.j.n(uint_at(events, i, 3)?)),
+        ])
+        bytes += item.encode().len()
+        if !items.is_empty() && bytes > 131072 { break }
+        items.push(move item)
+        last = seq
+    }
+    let more = items.len() < events.len()
+    let page = std.json.object()
+    page.push("entries", mcode.j.arr(items))
+    page.push("hasMore", .Bool(more))
+    if more {
+        let token = mcode.j.fields([("spaceId", .Str(id.clone())), ("seq", mcode.j.n(last))])
+        page.push("nextCursor", .Str(std.enc.base64_str(token.encode(), .UrlNoPad)))
+    }
+    page.finish()
+}
+
+priv fn quoted_data(value: std.json.Value) -> str {
+    value.encode().replace("<", "\\u003c").replace(">", "\\u003e")
+}
+
+// Budget the encoded prompt, including control escapes and tag delimiters.
+// Replacing a long run of angle brackets after clipping would expand it 6x.
+priv fn excerpt(s: str, cap: u64) -> str {
+    if s.len() <= cap / 6 { return s.clone() }
+    let out = ""
+    let bytes: u64 = 0
+    for ch in s.chars() {
+        let width: u64 = if ch < 32 || ch == 60 || ch == 62 { 6 }
+            else if ch == 34 || ch == 92 { 2 }
+            else if ch < 128 { 1 }
+            else if ch < 2048 { 2 }
+            else if ch < 65536 { 3 }
+            else { 4 }
+        if bytes + width > cap { return "$out…" }
+        bytes += width
+        std.text.push_char(mut out, ch)
+    }
+    out
+}
+
+priv fn working_context(mut db: bsqlite.Database, selected: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let view_data = std.json.object()
+    let scope = "global"
+    let current: std.json.Value = .Null
+    if !selected.is_empty() {
+        if find_space(mut db, selected)? is .Some(space) {
+            scope = "space:${space.id}"
+            let goal = excerpt(space.goal, 800)
+            let summary = excerpt(space.summary, 3400)
+            current = mcode.j.fields([
+                ("id", .Str(space.id.clone())), ("name", .Str(space.name.clone())),
+                ("goal", .Str(goal.clone())), ("summary", .Str(summary.clone())),
+                ("revision", .Str(revision(space.summary))),
+                ("truncated", .Bool(space.goal != goal || space.summary != summary)),
+            ])
+        }
+    }
+    view_data.push("selectedSpace", current)
+    view_data.push("revision", mcode.j.n(ledger_revision(mut db)?))
+    let week_ago = if now >= WEEK_MS { now - WEEK_MS } else { 0 }
+    let filter = r#"
+        FROM entries WHERE scope IN ('global',?1) AND status<>'superseded'
+        AND ((status='done' AND updated_ms>=?2) OR
+             (status='active' AND ((expires_ms>0 AND expires_ms<=?3 AND expires_ms>=?2) OR
+              ((expires_ms=0 OR expires_ms>?3) AND
+               (kind IN ('constraint','correction') OR updated_ms>=?2)))))
+        ORDER BY CASE WHEN status='done' OR (expires_ms>0 AND expires_ms<=?3) THEN 1 ELSE 0 END,
+                 CASE WHEN kind IN ('constraint','correction') THEN 0 ELSE 1 END,
+                 updated_ms DESC,id LIMIT 33
+    "#
+    let data = rows(mut db, "SELECT $ENTRY_COLUMNS $filter", [sql_text(scope), sql_int(week_ago), sql_int(now)])?
+    let items: Vec<std.json.Value> = []
+    let bytes: u64 = 0
+    let truncated = false
+    for i in 0..std.num.min(data.len(), 32) {
+        let e = read_entry(data, i, now)?
+        let body = excerpt(e.body, 700)
+        let rejected = excerpt(e.rejected, 360)
+        let note = excerpt(e.note, 480)
+        if e.body != body || e.rejected != rejected || e.note != note { truncated = true }
+        e.body = body
+        e.rejected = rejected
+        e.note = note
+        let item = entry_json(e)
+        bytes += quoted_data(item).len()
+        if bytes > 7200 { break }
+        items.push(move item)
+    }
+    view_data.push("entries", mcode.j.arr(items))
+    view_data.push("truncated", .Bool(truncated || items.len() < data.len()))
+    view_data.finish()
+}

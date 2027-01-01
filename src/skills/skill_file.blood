@@ -1,0 +1,199 @@
+namespace mcode.skills
+
+priv const FILE_LIMIT: u64 = 1024 * 1024
+priv const HEADER_LIMIT: u64 = 256 * 1024
+priv const DESCRIPTION_LIMIT: u64 = 1024
+
+priv struct Document {
+    text: str,
+    stamp: str,
+}
+
+priv struct Metadata {
+    name: str,
+    description: str,
+}
+
+@derive(Copy)
+priv enum Format { Local, MiniMax, Compatible, Agent }
+
+// These are the names allowed as individual components of ACP slash commands.
+// A colon is introduced only when qualifying a manifest skill.
+priv fn token(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 ||
+        (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+// Keep user-authored descriptions on a single line, including in the terminal.
+priv fn summary(text: str) -> str {
+    let output = ""
+    let space = false
+    for c in text.chars() {
+        if control(c) || std.text.is_whitespace(c) {
+            space = !output.is_empty()
+            continue
+        }
+        if space { output.push(" ") }
+        space = false
+        std.text.push_scalar(mut output, c)
+        if output.len() > DESCRIPTION_LIMIT {
+            let at = output.floor_char_boundary(DESCRIPTION_LIMIT - 3)
+            return "${output[0..at]}…"
+        }
+    }
+    output
+}
+
+priv fn plain_path(path: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs(path) || path != std.path.normalize(path) { return false }
+    for c in path.chars() { if control(c) { return false } }
+    (std.sys.Fs.resolve(path) ?? "") == path
+}
+
+priv fn plain_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir && plain_path(path)
+}
+
+priv fn stamp(st: std.sys.Stat) -> str {
+    "${st.dev}:${st.inode}:${st.inode_hi}:${st.nlink}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+}
+
+// Recheck the open descriptor and the directory entry. No blocking on FIFOs,
+// following a SKILL.md link, or allocating according to an unchecked length.
+priv fn read_file(path: str, limit: u64) -> Document needs { std.sys.Fs } fails { std.sys.IoError } {
+    let remaining = limit
+    read_budgeted(path, limit, mut remaining)?
+}
+
+priv fn read_budgeted(path: str, limit: u64, mut remaining: u64, stop_on_overflow: bool = false) -> Document
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !plain_path(path) { fail std.sys.io(.Invalid, path) }
+    let before = std.sys.Fs.lstat(path)?
+    if !(before.kind is .File) || before.nlink > 1 || before.len > limit || before.len == 0 {
+        fail std.sys.io(.Invalid, path)
+    }
+    if before.len > remaining {
+        if stop_on_overflow { remaining = 0 }
+        fail std.sys.io(.Invalid, path)
+    }
+    let expected = stamp(before)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !(opened.kind is .File) || stamp(opened) != expected { fail std.sys.io(.Invalid, path) }
+    // A parent directory may have changed between resolve and open. On Linux
+    // verify the path of the actual descriptor before reading any bytes.
+    if std.os.target_os() == 0 && std.sys.Fs.native_fd(fd).is_some() {
+        let actual = std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}")?
+        if actual != path { fail std.sys.io(.Invalid, path) }
+    }
+    // Reserve the entire attempted read before I/O, including failed reads,
+    // invalid UTF-8, rejected control characters and changed files.
+    remaining -= opened.len
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, opened.len)?
+    if data.len() != opened.len || stamp(std.sys.Fs.lstat(path)?) != expected || !plain_path(path) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let text = data.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
+    if text.contains("\x00") || text.contains("\x1b") { fail std.sys.io(.Invalid, path) }
+    Document { text, stamp: expected }
+}
+
+priv fn first_paragraph(markdown: str, start: u64) -> str {
+    let offset = start
+    let paragraph = ""
+    while offset < markdown.len() && paragraph.len() < DESCRIPTION_LIMIT {
+        let end = markdown.find_from("\n", offset) ?? markdown.len()
+        let line = markdown[offset..end].trim()
+        if line.is_empty() || line.starts_with("#") {
+            if !paragraph.is_empty() { break }
+        } else {
+            if !paragraph.is_empty() { paragraph.push(" ") }
+            paragraph.push(line)
+        }
+        offset = end + 1
+    }
+    paragraph
+}
+
+priv fn metadata(raw: str, fallback: str, format: Format) -> Option<Metadata> {
+    let text = raw.replace("\r\n", "\n")
+    if text.trim().is_empty() || text.starts_with(std.text.from_scalar(0xfeff)) { return .None }
+    let body: u64 = 0
+    let header = mcode.j.obj()
+    if text.starts_with("---\n") {
+        let end = text.find_from("\n---\n", 3) ?? text.len()
+        if end == text.len() {
+            if !text.ends_with("\n---") || text.len() < 7 { return .None }
+            end -= 4
+        }
+        if end > 4 + HEADER_LIMIT { return .None }
+        let yaml = text[3..end].trim()
+        if !yaml.is_empty() {
+            header = mcode.config.document(yaml)
+            if !header.is_object() { return .None }
+        }
+        body = std.num.min(end + 5, text.len())
+    }
+    let name = mcode.j.text(header, "name").trim()
+    let description = mcode.j.text(header, "description").trim()
+    if (format is .MiniMax || format is .Agent) && name != fallback { return .None }
+    if format is .Agent && (!agent_name(name) || name.contains(".") || description.len() > 1024) {
+        return .None
+    }
+    if name.is_empty() { name = fallback.clone() }
+    if !token(name) { return .None }
+    if description.is_empty() {
+        if !(format is .Local) { return .None }
+        description = first_paragraph(text, body)
+    }
+    .Some(Metadata { name, description: summary(description) })
+}
+
+// Scan the template once. Never interpret a replacement as another template
+// or allocate an unbounded product of a long argument and many placeholders.
+priv fn substitute(text: str, data_dir: str, args: Option<str>) -> Option<str> {
+    if text.len() > FILE_LIMIT { return .None }
+    if (data_dir.is_empty() || !text.contains("{{DATA_DIR}}")) &&
+        (args.is_none() || !text.contains(r"$ARGUMENTS")) { return .Some(text.clone()) }
+    let output = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let data = !data_dir.is_empty() && text.byte(i) == '{' && text.matches_at(i, "{{DATA_DIR}}")
+        let arg = args.is_some() && text.byte(i) == '$' && text.matches_at(i, r"$ARGUMENTS")
+        let next = i + r"$ARGUMENTS".len()
+        if arg && next < text.len() && (std.text.is_ascii_alnum(text.byte(next)) || text.byte(next) == '_') {
+            arg = false
+        }
+        if !data && !arg {
+            i += 1
+            continue
+        }
+        if i - start > FILE_LIMIT - output.len() { return .None }
+        output.push(text[start..i])
+        if data {
+            if data_dir.len() > FILE_LIMIT - output.len() { return .None }
+            output.push(data_dir)
+            i += "{{DATA_DIR}}".len()
+        } else if args is .Some(value) {
+            if value.len() > FILE_LIMIT - output.len() { return .None }
+            output.push(value)
+            i += r"$ARGUMENTS".len()
+        }
+        start = i
+    }
+    if output.len() + text.len() - start > FILE_LIMIT { return .None }
+    output.push(text[start..text.len()])
+    .Some(output)
+}

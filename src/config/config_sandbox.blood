@@ -1,0 +1,10 @@
+namespace mcode.config
+
+// Keep provider credentials and the rest of the profile out of sandbox code.
+pub fn sandbox_settings(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let file = load(opts) catch {
+        Problem { message, code } => return mcode.j.fields([("error", .Str(message)), ("code", .Str(code))]),
+    }
+    if file.root.get_view("sandbox").is_none() { return mcode.j.obj() }
+    mcode.j.fields([("sandbox", mcode.j.get(file.root, "sandbox"))])
+}

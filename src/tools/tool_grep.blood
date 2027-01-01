@@ -1,0 +1,77 @@
+namespace mcode.tools
+
+// Context is keyed to the selected matches. Page offsets always count matches,
+// never context lines, and a skipped match cannot leak back as context.
+priv fn append_context(mut scan: Scan, q: Query, lines: Vec<str>, path: str, selected: Vec<u64>, after_skip: u64, before_extra: u64) {
+    let cursor = after_skip
+    for i in 0..selected.len() {
+        let line = selected[i]
+        let first = std.num.max(cursor, line - std.num.min(q.context, line))
+        let next = if i + 1 < selected.len() { selected[i + 1] } else { before_extra }
+        let last = std.num.min(next, line + q.context + 1)
+        let block = ""
+        if q.context > 0 && !scan.output.is_empty() && (i == 0 || first > cursor) { block.push("--\n") }
+        for row in first..last {
+            let sep = if row == line { ":" } else { "-" }
+            if row > first { block.push("\n") }
+            block.push("$path:${row + 1}$sep${short_line(lines[row])}")
+            if block.len() > RESULT_BYTES { break }
+        }
+        if scan.output.len() + block.len() + 1 > RESULT_BYTES {
+            if !scan.output.is_empty() { scan.more = true; return }
+            block = "$path:${line + 1}:${short_line(lines[line])}\n[Context exceeds output limit.]"
+        }
+        if !scan.output.is_empty() { scan.output.push("\n") }
+        scan.output.push(block)
+        let raw = raw_line(lines[line])
+        if raw.len() < lines[line].len() { scan.clipped = true }
+        scan.data.push(mcode.j.fields([
+            ("path", .Str(path.clone())), ("line", mcode.j.n(line + 1)), ("text", .Str(raw)),
+        ]))
+        scan.shown += 1
+        cursor = last
+    }
+}
+
+priv fn grep_file(mut scan: Scan, q: Query, path: str, text: str) -> u64
+    needs { std.sys.Clock } fails { Problem } {
+    let lines = text.lines()
+    let scratch = q.matcher.scratch()
+    let count: u64 = 0
+    let selected: Vec<u64> = []
+    let after_skip: u64 = 0
+    let before_extra = lines.len()
+    for i in 0..lines.len() {
+        if i % 1024 == 0 { check_budget(scan, q)? }
+        let line = lines[i]
+        if q.mode == "count" {
+            let from: u64 = 0
+            let previous_end = std.u64.MAX
+            loop {
+                let .Some(hit) = q.matcher.find_bytes_at_scratch(line, from, mut scratch) else { break }
+                // Match the regex iterator's rule for an empty match directly
+                // adjacent to the previous non-empty match.
+                if hit.lo != hit.hi || hit.lo != previous_end { count += 1 }
+                if count % 4096 == 0 { check_budget(scan, q)? }
+                if hit.hi > hit.lo { previous_end = hit.hi; from = hit.hi }
+                else if hit.hi >= line.len() { break }
+                else {
+                    from = hit.hi + 1
+                    while from < line.len() && !line.is_char_boundary(from) { from += 1 }
+                }
+            }
+        } else if q.matcher.is_match_bytes_at_scratch(line, 0, mut scratch) {
+            if q.mode == "files_with_matches" { return 1 }
+            scan.matches += 1
+            if scan.matches <= q.offset { after_skip = i + 1; continue }
+            if scan.shown + selected.len() == q.limit {
+                scan.more = true
+                before_extra = i
+                break
+            }
+            selected.push(i)
+        }
+    }
+    if !selected.is_empty() { append_context(mut scan, q, lines, path, selected, after_skip, before_extra) }
+    count
+}

@@ -1,0 +1,184 @@
+namespace mcode.bunny
+
+priv struct Space {
+    id: str
+    name: str
+    goal: str
+    projects: std.json.Value
+    created: u64
+    updated: u64
+    summary: str = ""
+}
+
+priv fn valid_label(name: str) -> bool {
+    if name.is_empty() || units(name) > 80 { return false }
+    for ch in name.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) || (ch >= 8232 && ch <= 8238) ||
+            (ch >= 8294 && ch <= 8297) { return false }
+    }
+    true
+}
+
+priv fn label(data: bsqlite.RowSet, i: u64) -> std.json.Value fails { Problem } {
+    let id = string_at(data, i, 0)?
+    let name = string_at(data, i, 1)?
+    if !valid_label(id) || !valid_label(name) { fail storage("Invalid space label.") }
+    mcode.j.fields([("id", .Str(id)), ("name", .Str(name))])
+}
+
+priv fn select_space(mut db: bsqlite.Database, query: str) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    if query.is_empty() || query.len() > 300 { return .Null }
+    // A name can equal another space's ID. Never fuzzy-match or create here.
+    let by_id = rows(mut db, "SELECT id,name FROM spaces WHERE id=? AND deleted_ms IS NULL LIMIT 1", [sql_text(query)])?
+    if !by_id.is_empty() { return label(by_id, 0)? }
+    let by_name = rows(mut db, "SELECT id,name FROM spaces WHERE name=? AND deleted_ms IS NULL LIMIT 1", [sql_text(query)])?
+    if by_name.is_empty() { return .Null }
+    label(by_name, 0)?
+}
+
+priv fn space_row(data: bsqlite.RowSet, i: u64) -> Space fails { Problem } {
+    let s = Space {
+        id: string_at(data, i, 0)?, name: string_at(data, i, 1)?, goal: string_at(data, i, 2)?,
+        projects: mcode.j.parse(string_at(data, i, 3)?), created: uint_at(data, i, 4)?, updated: uint_at(data, i, 5)?,
+    }
+    if !valid_label(s.id) || !valid_label(s.name) || !s.projects.is_array() ||
+        s.projects.len() > 64 || units(s.goal) > 10000 {
+        fail storage("Invalid space metadata.")
+    }
+    s
+}
+
+priv fn find_space(mut db: bsqlite.Database, id: str) -> Option<Space> needs { std.sys.Fs } fails { Problem } {
+    let data = rows(mut db, r#"
+        SELECT id,name,goal,projects,created_ms,updated_ms,summary FROM spaces
+        WHERE id=? AND deleted_ms IS NULL LIMIT 1
+    "#, [sql_text(id)])?
+    if data.is_empty() { return .None }
+    let space = space_row(data, 0)?
+    space.summary = string_at(data, 0, 6)?
+    if units(space.summary) > SUMMARY_LIMIT { fail storage("Invalid space context.") }
+    .Some(space)
+}
+
+priv fn space_json(s: Space) -> std.json.Value {
+    mcode.j.fields([
+        ("id", .Str(s.id.clone())), ("name", .Str(s.name.clone())), ("goal", .Str(s.goal.clone())),
+        ("projects", s.projects.clone()), ("context", mcode.j.arr([])),
+        ("createdAt", mcode.j.n(s.created)), ("updatedAt", mcode.j.n(s.updated)),
+    ])
+}
+
+priv fn spaces(mut db: bsqlite.Database, labels_only: bool) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let columns = if labels_only { "id,name" } else { "id,name,goal,projects,created_ms,updated_ms" }
+    let data = rows(mut db, "SELECT $columns FROM spaces WHERE deleted_ms IS NULL ORDER BY created_ms DESC,id LIMIT 129", [])?
+    let items: Vec<std.json.Value> = []
+    let bytes: u64 = 0
+    for i in 0..std.num.min(128, data.len()) {
+        let item = if labels_only { label(data, i)? } else { space_json(space_row(data, i)?) }
+        bytes += item.encode().len()
+        if !items.is_empty() && bytes > 131072 { break }
+        items.push(move item)
+    }
+    let page = std.json.object()
+    page.push("spaces", mcode.j.arr(items))
+    if items.len() < data.len() { page.push("truncated", .Bool(true)) }
+    page.finish()
+}
+
+priv fn record_space(mut db: bsqlite.Database, id: str, action: str, payload: std.json.Value, now: u64)
+    needs { std.sys.Fs } fails { Problem } {
+    change(mut db, "INSERT INTO space_events (space_id,action,payload,at_ms) VALUES (?,?,?,?)",
+        [sql_text(id), sql_text(action), sql_text(payload.encode()), sql_int(now)])?
+}
+
+priv fn save_space(mut db: bsqlite.Database, previous: Option<Space>, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let s = if previous is .Some(old) {
+        old.clone()
+    } else {
+        Space { id: uuid()?, name: "", goal: "", projects: mcode.j.arr([]), created: now, updated: now }
+    }
+    if args.get_view("name").is_some() { s.name = mcode.j.text(args, "name").trim() }
+    if args.get_view("goal").is_some() { s.goal = mcode.j.text(args, "goal") }
+    if args.get_view("projects").is_some() { s.projects = mcode.j.get(args, "projects") }
+    s.updated = std.num.max(s.updated, now)
+    if !valid_label(s.name) { fail invalid("Space name must contain 1–80 printable characters.") }
+    if s.projects.encode().len() > 32768 { fail invalid("Project labels exceed 32 KiB.") }
+    let duplicate = rows(mut db, "SELECT id FROM spaces WHERE name=? AND id<>? AND deleted_ms IS NULL LIMIT 1",
+        [sql_text(s.name), sql_text(s.id)])?
+    if !duplicate.is_empty() {
+        fail failure("WORKLINE_ALREADY_EXISTS", "Active space already exists: ${string_at(duplicate, 0, 0)?}.")
+    }
+    let payload = std.json.object()
+    if previous is .Some(old) {
+        change(mut db, "UPDATE spaces SET name=?,goal=?,projects=?,updated_ms=? WHERE id=? AND deleted_ms IS NULL",
+            [sql_text(s.name), sql_text(s.goal), sql_text(s.projects.encode()), sql_int(s.updated), sql_text(s.id)])?
+        if s.name != old.name {
+            payload.push("previousName", .Str(old.name.clone()))
+            payload.push("name", .Str(s.name.clone()))
+        }
+        if s.goal != old.goal {
+            payload.push("previousGoal", .Str(old.goal.clone()))
+            payload.push("goal", .Str(s.goal.clone()))
+        }
+        if s.projects != old.projects { payload.push("projects", s.projects) }
+        record_space(mut db, s.id, "space.updated", payload.finish(), now)?
+    } else {
+        change(mut db, "INSERT INTO spaces (id,name,goal,projects,summary,created_ms,updated_ms) VALUES (?,?,?,?,?,?,?)", [
+            sql_text(s.id), sql_text(s.name), sql_text(s.goal), sql_text(s.projects.encode()),
+            sql_text(NEW_SUMMARY), sql_int(now), sql_int(now),
+        ])?
+        payload.push("name", .Str(s.name.clone()))
+        payload.push("goal", .Str(s.goal.clone()))
+        payload.push("projects", s.projects)
+        record_space(mut db, s.id, "space.created", payload.finish(), now)?
+    }
+    mcode.j.fields([("space", space_json(s))])
+}
+
+priv fn context_write(mut db: bsqlite.Database, s: Space, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let summary = replace_summary(s.summary, args)?
+    let changed = s.summary != summary
+    if changed {
+        change(mut db, "UPDATE spaces SET summary=?,updated_ms=? WHERE id=? AND summary=? AND deleted_ms IS NULL",
+            [sql_text(summary), sql_int(std.num.max(s.updated, now)), sql_text(s.id), sql_text(s.summary)])?
+    }
+    mcode.j.fields([("revision", .Str(revision(summary))), ("changed", .Bool(changed))])
+}
+
+priv fn space_tool(mut db: bsqlite.Database, name: str, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if name == "local_spaces" || name == "bunny_task_space_list" {
+        return spaces(mut db, name == "local_spaces")?
+    }
+    if name == "bunny_task_space_create" { return save_space(mut db, .None, args, now)? }
+    let id = mcode.j.text(args, "space_id").trim()
+    let .Some(s) = find_space(mut db, id)? else { fail failure("NOT_FOUND", "Active space not found.") }
+    match name {
+        "bunny_task_space_get" => {
+            let context_data = mcode.j.fields([
+                ("summary", .Str(s.summary.clone())), ("revision", .Str(revision(s.summary))), ("source", .Str("context")),
+            ])
+            let recent = activity(mut db, id, 10, "")?
+            mcode.j.fields([
+                ("space", space_json(s)), ("context", context_data), ("recentLedger", mcode.j.get(recent, "entries")),
+            ])
+        }
+        "bunny_task_space_update" => save_space(mut db, .Some(s.clone()), args, now)?,
+        "bunny_task_space_delete" => {
+            check_archivable(mut db, id)?
+            change(mut db, "UPDATE spaces SET deleted_ms=?,updated_ms=? WHERE id=? AND deleted_ms IS NULL",
+                [sql_int(now), sql_int(now), sql_text(id)])?
+            record_space(mut db, id, "space.deleted", mcode.j.obj(), now)?
+            mcode.j.fields([("deletedSpaceId", .Str(id.clone())), ("cancelledTaskIds", mcode.j.arr([]))])
+        }
+        "bunny_task_space_context_read" => mcode.j.fields([
+            ("goal", .Str(s.goal.clone())), ("summary", .Str(s.summary.clone())), ("revision", .Str(revision(s.summary))),
+        ]),
+        "bunny_task_space_context_write" => context_write(mut db, s, args, now)?,
+        "bunny_task_space_ledger_read" => activity(mut db, id, mcode.j.get(args, "limit").as_u64() ?? 20, mcode.j.text(args, "cursor"))?,
+        _ => fail invalid("Unknown Bunny space tool."),
+    }
+}

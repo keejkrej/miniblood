@@ -1,0 +1,501 @@
+namespace mcode.cli
+
+test "parse automation options from SDK and preserve order" {
+    let args = parse(["exec", "--output-format=stream-json", "--input=-", "--input-format=json",
+        "--cwd=/tmp/path", "--permission=smart", "--file=--arg", "--file", "two", "--timeout=2m",
+        "--max-steps=10", "--model=provider/model#fast"])?
+    assert args.action == "exec"
+    assert args.value("output-format") == "stream-json"
+    assert args.value("input") == "-"
+    assert args.value("model") == "provider/model#fast"
+    assert args.files.len() == 2
+    assert args.files[0] == "--arg"
+    assert args.files[1] == "two"
+}
+
+test "literal positional after double dash is never a subcommand" {
+    assert parse(["exec", "--", "review"])?.first() == "review"
+    assert parse(["exec", "--", "--input=no"])?.first() == "--input=no"
+    assert parse(["exec", "review", "-o", "result.txt"])?.action == "review"
+    assert parse(["--profile", "bob", "exec", "task"])?.value("profile") == "bob"
+    assert parse(["--session"])?.has("picker")
+    assert parse(["-c", "-m", "provider/m"])?.has("continue")
+}
+
+test "nearest prompt source overrides inherited source" {
+    let args = parse(["--system-prompt-file", "identity", "exec", "--system-prompt", "super", "task"])?
+    assert args.value("system-prompt") == "super"
+    assert !args.has("system-prompt-file")
+}
+
+test "reject incompatible execution options" {
+    let cases: Vec<Vec<str>> = [
+        ["exec", "--input", "fd", "task"], ["exec", "--input=-", "task"],
+        ["exec", "--session", "id", "--continue"], ["exec", "--mode=lightweight", "--session=s"],
+        ["exec", "--permission=ask", "task"], ["exec", "--output-format", "yml"],
+        ["exec", "--input-format", "yaml"], ["exec", "--prompt-mode", "unknown"],
+        ["exec", "--system-prompt=x", "--system-prompt-file=y"],
+        ["exec", "--ptc", "--no-ptc"], ["exec", "review", "--file", "x"],
+        ["--session", "--advisor", "provider/model"],
+        ["exec", "review", "prompt"], ["exec", "--unknown"], ["exec", "--model"],
+    ]
+    for argv in cases {
+        let invalid: Option<Args> = try parse(argv)
+        assert invalid.is_none()
+    }
+}
+
+test "bounded decimal options reject overflow before conversion" {
+    assert duration("1")? == 1
+    assert duration("500ms")? == 500
+    assert duration("30s")? == 30000
+    assert duration("2m")? == 120000
+    assert duration("1H")? == 3600000
+    assert duration("600h")? == 2160000000
+    assert duration("2147483648ms")? == 2147483648
+    for value in ["", "0", "ms", "1.5s", "-30s", "9007199254740992h", "18446744073709551616"] {
+        let n: Option<u64> = try duration(value)
+        assert n.is_none()
+    }
+    for value in ["0", "-1", "1.5", "9007199254740992", "18446744073709551616"] {
+        let n: Option<u64> = try positive(value, "max-steps")
+        assert n.is_none()
+    }
+}
+
+test "SDK JSON shapes preserve whitespace and reject non-string prompts" {
+    assert input_text(r#""open the file""#, "json")? == "open the file"
+    assert input_text(r#"{"prompt":"line 1\nline 2 ","other":true}"#, "json")? == "line 1\nline 2 "
+    assert input_text("  text\n", "text")? == "  text\n"
+    for raw in ["{invalid", "null", "[]", "true", r#"{"prompt":123}"#] {
+        let v: Option<str> = try input_text(raw, "json")
+        assert v.is_none()
+    }
+}
+
+test "media parts use the OpenAI input vocabulary" {
+    assert media_type("PEOPLE.PNG") == "image/png"
+    assert media_type("abc.md") == ""
+    let part = inline_media("photo.png", "image/png", "abc")
+    assert mcode.j.text(mcode.j.get(part, "image_url"), "url") == "data:image/png;base64,YWJj"
+    let pdf = inline_media("x/report.pdf", "application/pdf", "abc")
+    assert mcode.j.text(mcode.j.get(pdf, "file"), "filename") == "report.pdf"
+    let audio = inline_media("demo.wav", "audio/wav", "abc")
+    assert mcode.j.text(mcode.j.get(audio, "input_audio"), "format") == "wav"
+}
+
+priv fn parse_review(text: str) -> std.json.Value {
+    let anchors: Vec<std.json.Value> = []
+    candidates(text, mut anchors) ?? .Null
+}
+
+test "review passing result decodes XML with a single summary" {
+    let v = parse_review(r#"<review-candidates version="2" verdict="pass"><summary>Passed &amp; checked</summary><findings/></review-candidates>"#)
+    assert mcode.j.text(v, "type") == "review.result"
+    assert mcode.j.text(v, "verdict") == "pass"
+    assert mcode.j.text(v, "scope") == "local_changes"
+    assert mcode.j.get(v, "findings").is_array()
+    assert render_review(v) == "Passed & checked"
+}
+
+test "review finding projects inline priority and exact old or new location" {
+    let raw = """
+        <review-candidates version="2" verdict="needs-changes">
+            <summary>Issue found</summary><findings>
+                <finding priority="P2">
+                    <target type="line-range" path="readme.txt" side="new" start-line="1" end-line="1"/>
+                    <title>Review marker</title>
+                    <content>Describe the change.</content>
+                </finding>
+            </findings>
+        </review-candidates>
+        """
+    let v = parse_review(raw)
+    assert mcode.j.text(v, "verdict") == "needs_changes"
+    assert mcode.j.text(v, "mode") == "inline"
+    assert render_review(v) == "Issue found\n\n[P2] Review marker\nreadme.txt:1 (new)\nDescribe the change."
+    assert parse_review(raw.replace("readme.txt", "../other")).is_null()
+    assert parse_review(raw.replace("new", "maybe")).is_null()
+    assert parse_review(raw.replace("P2", "P9")).is_null()
+    assert parse_review(raw.replace("needs-changes", "pass")).is_null()
+    assert parse_review(raw.replace("start-line=\"1\"", "start-line=\"2\"")).is_null()
+}
+
+test "review candidates reject extra roots, markup and contradictory answers" {
+    let valid = r#"<review-candidates version="2" verdict="pass"><summary>Done</summary><findings/></review-candidates>"#
+    assert parse_review("$valid$valid").is_null()
+    assert parse_review("<!DOCTYPE x>$valid").is_null()
+    assert parse_review(valid.replace("pass", "needs-changes")).is_null()
+    assert parse_review(valid.replace("Done", "")).is_null()
+    assert parse_review(valid.replace("</summary>", "</other>")).is_null()
+    assert parse_review(valid.replace("Done", "<!--x-->Done")).is_null()
+    assert parse_review(valid.replace("Done", "<content>Invalid</content>")).is_null()
+}
+
+test "provider and MCP routes keep delegated arguments in source order" {
+    let args = parse(["provider", "add", "--name", "Demo", "--profile=work",
+        "--model", "first", "--model=second", "--cwd", "/tmp", "--use"])?
+    assert args.action == "provider"
+    assert args.value("profile") == "work"
+    assert args.value("cwd") == "/tmp"
+    assert std.text.join(args.forwarded, "|") == "add|--name|Demo|--model|first|--model=second|--use"
+    let server = parse(["--profile", "work", "mcp", "show", "server", "--json"])?
+    assert server.action == "mcp"
+    assert std.text.join(server.forwarded, "|") == "show|server|--json"
+}
+
+test "model and advisor identify providers and validate variants" {
+    assert parse(["exec", "--model", "custom_provider:work/path/model#variant", "task"])?.value("model") ==
+        "custom_provider:work/path/model#variant"
+    assert parse(["exec", "--advisor", "provider/model", "task"])?.value("advisor") == "provider/model"
+    assert parse(["exec", "--advisor=OFF", "task"])?.value("advisor") == "OFF"
+    for value in ["provider", "provider/", "/model", "provider/model#variant"] {
+        let v: Option<Args> = try parse(["exec", "--advisor", value.clone(), "task"])
+        assert v.is_none()
+    }
+    for value in ["provider", "provider/", "/model", "provider/model#"] {
+        let v: Option<Args> = try parse(["exec", "--model", value.clone(), "task"])
+        assert v.is_none()
+    }
+}
+
+test "workspace attachments defer reads while lightweight attachments include contents" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcode-cli-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("notes&more.txt")?
+        std.sys.write_text(path, "Details\n")?
+        let args = parse(["exec", "Inspect", "--file", "notes&more.txt"])?
+        let opts = mcode.j.fields([("cwd", .Str(std.sys.Fs.resolve(t.path())?))])
+        let first = prompt(args, mut opts)?
+        assert first.starts_with("<system-reminder>")
+        assert first.contains("notes&amp;more.txt")
+        assert !first.contains("Details")
+        assert first.ends_with("\n\nInspect")
+        opts = mcode.j.put(opts, "mode", .Str("lightweight"))
+        let second = prompt(args, mut opts)?
+        assert second.contains("Details")
+        let missing: Option<str> = try prompt(parse(["exec", "--file=missing"] )?, mut opts)
+        assert missing.is_none()
+    }
+}
+
+test "a repeated file count over twenty fails before any attachment can be read" {
+    let argv: Vec<str> = ["exec"]
+    for _i in 0..21 { argv.push("--file=a.txt") }
+    let parsed: Option<Args> = try parse(argv)
+    assert parsed.is_none()
+}
+
+test "last message target must be an existing directory and receives no newline" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcode-cli-output")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = last_message_path("answer.md", t.path())?
+        assert !std.sys.Fs.exists(path)?
+        last_message(path, "café")?
+        assert std.sys.Fs.read_text(path)? == "café"
+        let dir: Option<str> = try last_message_path(".", t.path())
+        let missing: Option<str> = try last_message_path("missing/answer.md", t.path())
+        assert dir.is_none()
+        assert missing.is_none()
+        if std.os.target_os() < 2 {
+            assert (std.sys.Fs.stat(path)?.mode & 511) == 384
+            let link = t.join("link")?
+            std.sys.Fs.symlink(path, link)?
+            last_message(link, "second")?
+            assert std.sys.Fs.read_text(link)? == "second"
+            assert std.sys.Fs.read_text(path)? == "café"
+        }
+    }
+}
+
+test "diagnostics contain only metadata and reject nonempty and symlink directories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcode-cli-diagnostics")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("log")?
+        let opts = mcode.j.parse(r#"{"apiKey":"TEST_OPAQUE","systemPrompt":"TEST_OPAQUE","timeoutMs":25}"#)
+        let log = record_start(dir, opts)?
+        let result = mcode.j.parse(r#"{"status":"failed","error":{"message":"TEST_OPAQUE","code":"ERR"},"output":"TEST_OPAQUE","durationMs":8}"#)
+        record_finish(log, result)?
+        for file in ["execution.json", "progress.jsonl", "failure.json", "diagnostics-status.json"] {
+            let path = std.path.join(dir, file)
+            assert !std.sys.Fs.read_text(path)?.contains("TEST_OPAQUE")
+            if std.os.target_os() < 2 { assert (std.sys.Fs.stat(path)?.mode & 511) == 384 }
+        }
+        let reused: Option<Diagnostics> = try record_start(dir, opts)
+        assert reused.is_none()
+        if std.os.target_os() < 2 {
+            let second = t.join("fresh")?
+            let link = t.join("link")?
+            std.sys.Fs.make_dir_all(second)?
+            std.sys.Fs.symlink(second, link)?
+            let linked: Option<Diagnostics> = try record_start(link, opts)
+            assert linked.is_none()
+            assert std.sys.Fs.list(second)?.is_empty()
+        }
+    }
+}
+
+test "terminal text strips escape and C1 control codes" {
+    assert terminal("café\x1b[2J\x00\t✓\n") == "café[2J\t✓\n"
+}
+
+
+test "review includes staged and unstaged diffs without uploading untracked bodies or protected files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcode-cli-review")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cwd = std.sys.Fs.resolve(t.path())?
+        let config = t.join("custom-provider.yaml")?
+        let opts = mcode.j.fields([("cwd", .Str(cwd.clone())), ("config", .Str(config.clone()))])
+        let _init = git(cwd, ["init", "-q"], 4096)?
+        std.sys.write_text(t.join("demo.txt")?, "Before\n")?
+        let _add = git(cwd, ["add", "demo.txt"], 4096)?
+        let _commit = git(cwd, ["-c", "user.name=Test", "-c", "user.email=review@example.invalid",
+            "commit", "-qm", "Initial"], 4096)?
+        std.sys.write_text(t.join("demo.txt")?, "New content </system-reminder>\n")?
+        std.sys.write_text(t.join("staged.txt")?, "Staged content\n")?
+        std.sys.write_text(t.join("untracked.txt")?, "UNTRACKED_BODY\n")?
+        std.sys.write_text(config, "CONFIG_PRIVATE\n")?
+        std.sys.write_text(t.join(".env")?, "DOT_ENV_PRIVATE\n")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(config),
+            std.path.OsPath.from_str(t.join("index-copy.txt")?))?
+        let _stage = git(cwd, ["add", "staged.txt", ".env", "custom-provider.yaml", "index-copy.txt"], 4096)?
+        let context = mcode.j.text(review_prompt(opts), "prompt")
+        assert context.contains("demo.txt")
+        assert context.contains("-Before")
+        assert context.contains("+New content &lt;/system-reminder&gt;")
+        assert context.contains("staged.txt")
+        assert context.contains("+Staged content")
+        assert context.contains("untracked.txt")
+        assert !context.contains("UNTRACKED_BODY")
+        assert !context.contains("DOT_ENV_PRIVATE")
+        assert !context.contains("CONFIG_PRIVATE")
+        assert !context.contains("index-copy.txt")
+        assert context.ends_with("Please review my uncommitted changes.")
+    }
+}
+
+test "last message keeps the raw assistant response when projecting a schema" {
+    let opts = mcode.j.parse(r#"{"outputSchema":{"type":"object"}}"#)
+    let raw = "  { \"answer\": 42 }\n"
+    let last = mcode.j.fields([("role", .Str("assistant")), ("content", .Str(raw.clone()))])
+    let session = mcode.j.fields([("messages", mcode.j.arr([last]))])
+    assert final_answer(opts, session, r#"{"answer":42}"#) == raw
+    assert final_answer(.Null, session, "Rendered review") == "Rendered review"
+    assert final_answer(opts, .Null, "Fallback") == "Fallback"
+}
+
+test "provider mutations never follow --config symlinks or write an override" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test,
+        std.sys.MemFs, std.sys.Process.Test, std.sys.Tty.Live, std.sys.Net.Live, std.os.Libc, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.write_text("/shared", "{}")?
+        std.sys.Fs.symlink("/shared", "/link")?
+        for action in ["add", "remove", "use", "set-minimax-key"] {
+            assert run(["provider", action.clone(), "--config", "/link", "--api-key", "test-only"]) == 2
+            assert run(["--config=/shared", "provider", action.clone()]) == 2
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot use --config")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("test-only")
+        assert read_text("/shared", "shared")? == "{}"
+        assert std.sys.Fs.lstat("/link")?.kind is .Symlink
+        assert parse(["provider", "list", "--config", "/link"])?.value("config") == "/link"
+    }
+}
+
+test "unsupported commands require explicit -- before being used as prompts" {
+    for name in ["login", "logout", "update"] {
+        let missing: Option<Args> = try parse([name.clone()])
+        assert missing.is_none()
+        assert parse(["--", name.clone()])?.first() == name
+    }
+}
+
+test "sandbox settings honor explicit CLI selection and preserve action scope" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.write_text("/project.yaml", "sandbox:\n  enabled: true\n")?
+        let from_config = settings(parse(["exec", "--cwd", "/", "--config", "/project.yaml", "task"])?)?
+        assert mcode.j.text(from_config, "sandbox") == "read-only"
+        let explicit = settings(parse(["exec", "--cwd", "/", "--config", "/project.yaml",
+            "--sandbox=workspace-write", "task"])?)?
+        assert mcode.j.text(explicit, "sandbox") == "workspace-write"
+        let invalid: Option<Args> = try parse(["exec", "--sandbox=unknown", "task"])
+        assert invalid.is_none()
+        let list = settings(parse(["provider", "list", "--cwd", "/", "--config", "/project.yaml"])?)?
+        assert mcode.j.get(list, "sandbox").is_null()
+    }
+}
+
+priv fn test_manifest(text: str) -> std.json.Value {
+    let open = std.text.split_once(text, "<review-context>\n") ?? return .Null
+    let close = std.text.split_once(open.after, "\n</review-context>") ?? return .Null
+    mcode.j.parse(close.before)
+}
+
+priv fn test_file(files: std.json.Value, name: str) -> std.json.Value {
+    for file in mcode.j.list(files) {
+        if mcode.j.text(file, "path") == name { return file.clone() }
+    }
+    .Null
+}
+
+test "review context matches Git HEAD with staged and unstaged hunks, deletion, rename and quoted paths" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mcode-cli-manifest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let cwd = std.sys.Fs.resolve(t.path())?
+        let opts = mcode.j.fields([("cwd", .Str(cwd.clone()))])
+        let unavailable = test_manifest(mcode.j.text(review_prompt(opts), "prompt"))
+        assert mcode.j.text(unavailable, "revisionStatus") == "unavailable"
+        assert mcode.j.get(unavailable, "warnings") == mcode.j.parse(r#"[{"code":"git_state_failed"}]"#)
+        let _init = git(cwd, ["init", "-q"], 4096)?
+        std.sys.write_text(t.join("both.txt")?, "First\nMiddle\nLast\n")?
+        std.sys.write_text(t.join("gone.txt")?, "Deleted1\nDeleted2\n")?
+        std.sys.write_text(t.join("old.txt")?, "In a renamed file\n")?
+        let _stage = git(cwd, ["add", "both.txt", "gone.txt", "old.txt"], 4096)?
+        let _commit = git(cwd, ["-c", "user.name=Test", "-c", "user.email=review@example.invalid",
+            "commit", "-qm", "Initial"], 4096)?
+        let clean = test_manifest(mcode.j.text(review_prompt(opts), "prompt"))
+        assert mcode.j.text(clean, "revisionStatus") == "available"
+        assert mcode.j.get(clean, "changedFiles") == mcode.j.arr([])
+        let _delete = git(cwd, ["rm", "-q", "--", "gone.txt"], 4096)?
+        let _rename = git(cwd, ["mv", "--", "old.txt", "new.txt"], 4096)?
+        std.sys.write_text(t.join("both.txt")?, "Staged\nMiddle\nLast\n")?
+        std.sys.write_text(t.join("*")?, "Star\n")?
+        let _add = git(cwd, ["add", "--", "both.txt", "*"], 4096)?
+        std.sys.write_text(t.join("both.txt")?, "Staged\nMiddle\nUnstaged\n")?
+        let name = "odd<&>\"\nfile.txt"
+        std.sys.write_text(t.join(name)?, "UNTRACKED_1\r\nUNTRACKED_2\rUNTRACKED_3")?
+        std.sys.write_text(t.join("empty")?, "")?
+        let message = mcode.j.text(review_prompt(opts), "prompt")
+        assert !message.contains("UNTRACKED_")
+        assert message.contains("odd\\u003c\\u0026\\u003e")
+        let manifest = test_manifest(message)
+        assert mcode.j.text(manifest, "revisionStatus") == "available"
+        assert mcode.j.text(manifest, "reviewRunId").starts_with("review_")
+        let files = mcode.j.get(manifest, "changedFiles")
+        assert files.len() == 6
+        let both = test_file(files, "both.txt")
+        assert mcode.j.text(both, "status") == "modified"
+        assert mcode.j.get(both, "ranges") == mcode.j.arr([
+            changed_range("old", "modified", 1, 1), changed_range("new", "modified", 1, 1),
+            changed_range("old", "modified", 3, 1), changed_range("new", "modified", 3, 1)])
+        let removed = test_file(files, "gone.txt")
+        assert mcode.j.text(removed, "status") == "deleted"
+        assert mcode.j.get(removed, "ranges") == mcode.j.arr([changed_range("old", "deleted", 1, 2)])
+        let renamed = test_file(files, "new.txt")
+        assert mcode.j.text(renamed, "previousPath") == "old.txt"
+        assert mcode.j.text(renamed, "status") == "renamed"
+        assert mcode.j.text(test_file(files, "*"), "status") == "added"
+        assert mcode.j.get(test_file(files, "*"), "ranges") == mcode.j.arr([changed_range("new", "added", 1, 1)])
+        assert mcode.j.get(test_file(files, name), "ranges") == mcode.j.arr([changed_range("new", "added", 1, 3)])
+        assert mcode.j.get(test_file(files, "empty"), "ranges") == mcode.j.arr([])
+    }
+}
+
+test "Bunny is interactive only and rejects the picker or lightweight context" {
+    provide { std.sys.Env.Test } {
+        assert !bunny_mode(parse([])?)?
+        assert bunny_mode(parse(["--bunny", "--session", "id"])?)?
+        let headless: Option<Args> = try parse(["exec", "--bunny", "ask"])
+        assert headless.is_none()
+        std.sys.Env.Test.set("MCODE_TUI_DEFAULT_AGENT", " bunny ")
+        assert bunny_mode(parse([])?)?
+        assert !bunny_mode(parse(["exec", "ask"])?)?
+        let picker: Option<bool> = try bunny_mode(parse(["--session"])?)
+        assert picker.is_none()
+        let lightweight: Option<bool> = try bunny_mode(parse(["--mode", "lightweight"])?)
+        assert lightweight.is_none()
+        std.sys.Env.Test.set("MCODE_TUI_DEFAULT_AGENT", "other")
+        let unknown: Option<bool> = try bunny_mode(parse([])?)
+        assert unknown.is_none()
+        std.sys.Env.Test.set("MCODE_TUI_DEFAULT_AGENT", "mavis")
+        assert !bunny_mode(parse([])?)?
+    }
+}
+
+priv fn issue_xml(target: str) -> str {
+    "<review-candidates version=\"2\" verdict=\"needs-changes\"><summary>Issue</summary><findings><finding priority=\"P1\">$target<title>Impact</title><content>Cause</content></finding></findings></review-candidates>"
+}
+
+test "review annotations require valid changed lines or a related changed location" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        std.sys.write_text("/src.txt", "a\nb\nc\n")?
+        std.sys.write_text("/related.txt", "a\nb\nc\n")?
+        std.sys.Fs.symlink("/related.txt", "/alias.txt")?
+        let context = mcode.j.parse(r#"{"cwd":"/","changedFiles":[{"path":"src.txt","status":"modified","ranges":[{"side":"new","startLine":2,"endLine":2},{"side":"old","startLine":2,"endLine":3}]},{"path":"gone","status":"deleted","ranges":[{"side":"old","startLine":1,"endLine":2}]}]}"#)
+        let changed = r#"<target type="line-range" path="src.txt" side="new" start-line="2" end-line="2"/>"#
+        let other = changed.replace("src.txt", "related.txt")
+        let anchor = r#"<related-change path="src.txt" side="old" start-line="3" end-line="3"/>"#
+        let removed = r#"<target type="file" path="gone" state="deleted"/>"#
+        for target in [changed.clone(), changed.replace("new", "old"), removed.clone(), "$other$anchor"] {
+            let result = parse_review_with_context(issue_xml(target), context)
+            assert mcode.j.text(result, "verdict") == "needs_changes"
+            assert !result.encode().contains("relatedChange")
+        }
+        let wrong_anchor = anchor.replace("src.txt", "related.txt")
+        let old_other = other.replace("new", "old")
+        let alias = other.replace("related.txt", "alias.txt")
+        for target in [other.clone(), "$other$wrong_anchor", "$removed$anchor",
+            removed.replace("gone", "src.txt"), changed.replace("src.txt", "missing.txt"),
+            changed.replace("2", "1"), changed.replace("end-line=\"2\"", "end-line=\"22\""),
+            "$old_other$anchor", "$alias$anchor"] {
+            assert parse_review_with_context(issue_xml(target), context).is_null()
+        }
+    }
+}
+
+test "programmatic calls require an installed worker and compatible mode" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        let opts = settings(parse(["exec", "--cwd", "/", "--no-ptc", "task"])?)?
+        assert !mcode.j.flag(opts, "ptc")
+        let unavailable = settings(parse(["exec", "--cwd", "/", "--ptc", "task"])?) catch {
+            Invalid { exit, message } => {
+                assert exit == 3
+                assert message.contains("MCODE_PTC_WORKER")
+                .Null
+            },
+        }
+        assert unavailable.is_null()
+        let cases: Vec<Vec<str>> = [["exec", "review", "--ptc"], ["acp", "--ptc"], ["--ptc", "--plan"],
+            ["exec", "--mode=lightweight", "--ptc"]]
+        for argv in cases {
+            let invalid: Option<Args> = try parse(argv)
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "local plugin routing preserves marketplace, name and switch order" {
+    let list = parse(["plugin", "list", "-m", "local", "--profile=work", "--available", "--json"])?
+    assert list.action == "plugin"
+    assert list.value("profile") == "work"
+    assert std.text.join(list.forwarded, "|") == "list|-m|local|--available|--json"
+    let enable = parse(["plugin", "enable", "example@local", "--json"])?
+    assert std.text.join(enable.forwarded, "|") == "enable|example@local|--json"
+    assert parse(["--plugin", "example", "prompt"])?.action == "interactive"
+}
+
+test "app and presentation subcommands retain their positional arguments" {
+    let ppt = parse(["ppt", "preview", "--cwd", "project", "--request", "-", "--connection", "task.json"])?
+    assert ppt.action == "ppt"
+    assert ppt.value("cwd") == "project"
+    assert std.text.join(ppt.forwarded, "|") == "preview|--request|-|--connection|task.json"
+    assert parse(["app-server", "--help"])?.action == "app-server"
+    assert parse(["app"])?.action == "app"
+}
+
+test "session import retains the source path and uses the selected workspace and profile" {
+    let args = parse(["session", "import", "logs/one file.jsonl", "--profile", "work", "--json", "--cwd=repo"])?
+    assert args.action == "session"
+    assert args.value("cwd") == "repo"
+    assert args.value("profile") == "work"
+    assert std.text.join(args.forwarded, "|") == "import|logs/one file.jsonl|--json"
+    assert parse(["--session", "prior", "prompt"])?.action == "interactive"
+    assert parse(["exec", "session"])?.first() == "session"
+}

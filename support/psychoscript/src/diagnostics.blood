@@ -1,0 +1,47 @@
+namespace worker
+
+// Only render lines from the submitted body. The engine's frame includes
+// two prefix lines and the closing brace of our in-memory function.
+priv fn syntax_message(code: str, message: str) -> str {
+    let end = std.bytes.find_byte(message, 0, message.len(), '\n')
+    let detail = message[0..end].clone()
+    let suffix = ". Code must be plain JavaScript written as a program body."
+    if detail.ends_with(suffix) { detail = detail[0..detail.len() - suffix.len()].clone() }
+    let expression = " in an expression"
+    if detail.starts_with("unexpected '") && detail.ends_with(expression) {
+        let token = detail["unexpected ".len()..detail.len() - expression.len()].clone()
+        detail = "unexpected token in expression: $token"
+    }
+    let title = "SyntaxError: $detail"
+    let loc = std.text.split_once(message, "\n    at guest.js:") ?? return title
+    let pos = std.text.split_once(loc.after, ":") ?? return title
+    let reported = std.num.parse_u64(pos.before) ?? return title
+    if reported <= 2 { return title }
+
+    let total: u64 = 1
+    for i in 0..code.len() { if code.byte(i) == '\n' { total += 1 } }
+    let line = std.num.min(total, reported - 2)
+    if reported - 2 > total { title = "SyntaxError: unexpected end of input" }
+    let first = if line > 2 { line - 2 } else { 1 }
+    let last = std.num.min(total, line + 1)
+    let width = "$last".len()
+    let out = "$title\n    at run_code.js:$line\n"
+    let from: u64 = 0
+    for n in 1..last + 1 {
+        let until = std.bytes.find_byte(code, from, code.len(), '\n')
+        if n >= first {
+            out.push(if n == line { "\n> " } else { "\n  " })
+            for _i in "$n".len()..width { out.push(" ") }
+            out.push("$n | ")
+            let units: u64 = 0
+            for c in code[from..until].chars() {
+                if c == '\r' { continue }
+                units += if c > 0xffff { 2 } else { 1 }
+                if units > 120 { out.push("…"); break }
+                if c == 0 { out.push("\\u0000") } else { std.text.push_char(mut out, c) }
+            }
+        }
+        from = until + 1
+    }
+    out
+}

@@ -1,0 +1,470 @@
+namespace mcode.ui
+
+priv struct Retry {
+    text: str = "",
+    review: bool = false,
+    changed: bool = false,
+    tools: bool = false,
+    tail: std.json.Value = .Null,
+    review_context: std.json.Value = .Null,
+    content: std.json.Value = .Null,
+}
+
+// The current input buffer belongs to the terminal. The draft, command
+// history and failed request belong to their own conversation.
+priv struct Parked {
+    session: std.json.Value = .Null,
+    retry: Retry = Retry {},
+    draft: str = "",
+    history: Vec<str> = [],
+    code: u8 = 0,
+}
+
+priv struct Shell {
+    opts: std.json.Value,
+    session: std.json.Value,
+    ledger: mcode.runtime.ReadLedger = mcode.runtime.ReadLedger.empty(),
+    parked: Parked = Parked {},
+    retry: Retry = Retry {},
+    choices: Vec<str> = [],
+    default_plan: bool = false,
+    started: str = "",
+    input: Input = Input {},
+    skills: Vec<std.json.Value> = [],
+    raw: bool = false,
+    color: bool = false,
+    done: bool = false,
+    code: u8 = 0,
+}
+
+priv fn command(line: str) -> (str, str) {
+    let end: u64 = 0
+    while end < line.len() && !std.bytes.is_space(line.byte(end)) { end += 1 }
+    (line[0..end].clone(), line[end..line.len()].trim())
+}
+
+priv fn load_skills(mut shell: Shell) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if mcode.j.text(shell.opts, "mode") != "lightweight" {
+        shell.skills = mcode.skills.discover(shell.opts)
+    }
+}
+
+priv fn model(mut shell: Shell, value: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if value.is_empty() { show_models(shell, false); return }
+    let next = mcode.j.put(shell.opts, "model", .Str(value.clone()))
+    next = mcode.j.put(next, "effort", .Str(""))
+    let conf = mcode.config.resolve(next)
+    if !mcode.j.text(conf, "error").is_empty() { warn(mcode.j.text(conf, "error")); return }
+    shell.opts = move next
+    info("Model  ${active_model(shell, conf)}")
+}
+
+priv fn advisor(mut shell: Shell, value: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !value.is_empty() {
+        let next = mcode.j.put(shell.opts, "advisor", .Str(value.clone()))
+        let reason = mcode.delegation.validate_advisor(next)
+        if !reason.is_empty() { warn(reason); return }
+        shell.opts = move next
+    }
+    let choice = mcode.j.text(shell.opts, "advisor")
+    if choice.is_empty() || choice == "off" { info("Advisor off") } else { info("Advisor  $choice") }
+}
+
+priv fn permission(mut shell: Shell, value: str) needs { std.sys.Stdio } {
+    let mode = if value == "auto" { "smart" } else { value.clone() }
+    if !mode.is_empty() && mode != "status" {
+        if mode != "smart" && mode != "read" && mode != "ask" && mode != "full" && mode != "off" {
+            warn("Use /permission read, ask, smart, full or off.")
+            return
+        }
+        if !shell.raw && (mode == "full" || mode == "off") {
+            warn("Choose elevated permissions at launch when using piped input.")
+            return
+        }
+        shell.opts = mcode.j.put(shell.opts, "permission", .Str(mode.clone()))
+    }
+    let current = mcode.j.text(shell.opts, "permission")
+    let detail = match current {
+        "read" => "Read-only workspace tools",
+        "ask" => "Confirm file changes and shell commands",
+        "full" | "off" => "Allows shell commands without confirmation",
+        _ => "Workspace edits enabled. Shell commands require confirmation",
+    }
+    info("Permission  $current  ·  $detail")
+}
+
+priv fn plan(mut shell: Shell, value: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if value == "view" {
+        let saved = mcode.j.text(shell.session, "planText")
+        if saved.is_empty() { info("No saved plan yet.") } else { show_answer(saved, shell.color) }
+        return
+    }
+    let was = mcode.j.flag(shell.opts, "plan")
+    let enabled = match value {
+        "" => !was,
+        "on" => true,
+        "off" => false,
+        "status" => was,
+        _ => { warn("Use /plan on, off, status or view."); return },
+    }
+    shell.opts = mcode.j.put(shell.opts, "plan", .Bool(enabled))
+    shell.session = mcode.j.put(shell.session, "plan", .Bool(enabled))
+    if enabled != was && mcode.j.num(shell.session, "revision") > 0 { let _ = persist(mut shell) }
+    if enabled { info("Plan mode on  ·  Read-only tools") } else { info("Plan mode off") }
+}
+
+priv fn turn(pool: mcode.jobs.Pool, mut shell: Shell, text: str, review: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let _ = step(pool, mut shell, text, review, false)
+}
+
+priv fn step(pool: mcode.jobs.Pool, mut shell: Shell, text: str, review: bool, goal: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let opts = mcode.j.put(shell.opts, "review", .Bool(review))
+    opts = mcode.j.put(opts, "resumed", mcode.j.get(shell.session, "resumed"))
+    opts = mcode.j.put(opts, "sessionId", mcode.j.get(shell.session, "id"))
+    let id = mcode.j.text(shell.session, "id")
+    let side = shell.input.side
+    opts = mcode.j.put(opts, "firstTurn", .Bool(!side && id != shell.started))
+    opts = mcode.j.put(opts, "sideConversation", .Bool(side))
+    if side { opts = mcode.j.put(opts, "permission", .Str("read")) }
+    if mcode.j.flag(opts, "bunny") { opts = mcode.j.put(opts, "session", .Str(id.clone())) }
+    let live = shell.raw && !review && !goal && mcode.j.get(opts, "outputSchema").is_null()
+    opts = mcode.j.put(opts, "liveText", .Bool(live))
+    if goal {
+        let prior = mcode.j.text(opts, "appendSystemPrompt")
+        opts = mcode.j.put(opts, "appendSystemPrompt", .Str("$prior\n$GOAL_INSTRUCTIONS"))
+    }
+    let config = turn_config(mut opts, shell.session)
+    if !side && mcode.j.text(config, "error").is_empty() { shell.started = id.clone() }
+    let result = request(pool, mut shell, opts, config, text)
+    if mcode.j.flag(result, "historyChanged") {
+        shell.session = mcode.j.put(shell.session, "effort", mcode.j.get(opts, "effort"))
+    }
+    let status = mcode.j.text(result, "status")
+    if status == "timeout" || status == "cancelled" { pool.cancel_all() }
+    shell.opts = mcode.j.put(shell.opts, "userContent", .Null)
+    shell.opts = mcode.j.put(shell.opts, "reviewContext", .Null)
+    let code = mcode.j.num(result, "exitCode")
+    shell.code = std.num.min(code, 255).to_u8()
+    if mcode.j.text(result, "status") == "cancelled" {
+        info("Turn cancelled.")
+        shell.retry = Retry {}
+        shell.code = 0
+        if mcode.j.flag(result, "toolProgress") { let _ = persist(mut shell) }
+        return false
+    }
+    let advance = goal && goal_advance(mut shell, mut result)
+    if code == 0 {
+        let answer = mcode.j.get(result, "output")
+        let output = if review { mcode.cli.render_review(answer) }
+            else if answer.is_str() { mcode.j.strval(answer) } else { std.json.encode_pretty(answer) }
+        shell.session = mcode.j.put(shell.session, "plan", .Bool(mcode.j.flag(opts, "plan")))
+        if mcode.j.flag(opts, "plan") && !review {
+            shell.session = mcode.j.put(shell.session, "planText", .Str(output.clone()))
+        }
+        if !mcode.j.flag(result, "uiStreamed") {
+            if shell.raw { say("") }
+            show_answer(output, shell.color)
+        }
+        if shell.raw { say("") }
+        shell.retry = Retry {}
+    } else {
+        shell.retry.text = if goal { "" } else { text.clone() }
+        shell.retry.changed = mcode.j.flag(result, "historyChanged")
+        shell.retry.tools = mcode.j.flag(result, "toolProgress")
+        let items = mcode.j.list(mcode.j.get(shell.session, "messages"))
+        if shell.retry.changed && !shell.retry.tools && !items.is_empty() {
+            shell.retry.tail = items[items.len() - 1].clone()
+        }
+        shell.retry.review_context = mcode.j.get(opts, "reviewContext")
+        shell.retry.content = mcode.j.get(opts, "userContent")
+        shell.retry.review = review
+        let error = mcode.j.text(mcode.j.get(result, "error"), "message")
+        if !error.is_empty() { warn(error) } else { warn("Request failed (exit $code).") }
+    }
+    if goal || code == 0 || mcode.j.flag(result, "historyChanged") {
+        if !persist(mut shell) { return false }
+    }
+    advance
+}
+
+// A failed request may already have appended its user message. Replaying a
+// tool exchange is different. Preserve completed effects and ask to continue.
+priv fn retry_text(mut shell: Shell) -> str {
+    let history = mcode.j.list(mcode.j.get(shell.session, "messages"))
+    let count = history.len()
+    shell.opts = mcode.j.put(shell.opts, "reviewContext", shell.retry.review_context)
+    if shell.retry.changed && count > 0 {
+        if shell.retry.tools || mcode.j.text(history[count - 1], "role") != "user" ||
+            history[count - 1] != shell.retry.tail {
+            return "Continue the interrupted request from the last recorded result. Keep completed work and do not repeat actions that already succeeded."
+        }
+        let retained = mcode.j.arr(history.slice(0, count - 1))
+        shell.session = mcode.j.put(shell.session, "messages", retained)
+    }
+    shell.opts = mcode.j.put(shell.opts, "userContent", shell.retry.content)
+    shell.retry.text.clone()
+}
+
+priv fn review_changes(pool: mcode.jobs.Pool, mut shell: Shell)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let request = mcode.cli.review_prompt(shell.opts)
+    let issue = mcode.j.text(request, "error")
+    if !issue.is_empty() { warn(issue); return }
+    shell.opts = mcode.j.put(shell.opts, "reviewContext", mcode.j.get(request, "context"))
+    turn(pool, mut shell, mcode.j.text(request, "prompt"), true)
+}
+
+priv fn bootstrap(pool: mcode.jobs.Pool, mut shell: Shell)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let path = std.path.join(mcode.j.text(shell.opts, "cwd"), "AGENTS.md")
+    if std.sys.Fs.exists(path) ?? true {
+        info("AGENTS.md already exists. Ask for a review to propose changes.")
+        return
+    }
+    let task = "Inspect this repository, its manifests and CI, then create a concise AGENTS.md at the root. Include verified setup, test, build and lint commands, project layout and conventions. Preserve existing files. Skip creation if a root AGENTS.md already exists or this is not a meaningful codebase. Report what you found."
+    turn(pool, mut shell, task, false)
+}
+
+priv fn side_command(cmd: str) -> bool {
+    match cmd {
+        "/parent" | "/close-side" | "/help" | "/status" | "/doctor" | "/context" | "/usage" | "/history" | "/transcript" |
+            "/export" | "/copy" | "/retry" | "/hotkeys" | "/tasks" | "/quit" | "/exit" => true,
+        _ => false,
+    }
+}
+
+priv fn workspace_command(cmd: str) -> bool {
+    match cmd {
+        "/init" | "/review" | "/skills" | "/plugins" | "/mcp" | "/sessions" | "/resume" | "/continue" |
+            "/fork" | "/goal" | "/export" | "/space" | "/new-bunny" => true,
+        _ => false,
+    }
+}
+
+priv fn dispatch(pool: mcode.jobs.Pool, mut shell: Shell, line: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    if line.starts_with("!") { local_command(pool, mut shell, line); return }
+    if !line.starts_with("/") { turn(pool, mut shell, line, false); return }
+    let parts = command(line)
+    let cmd = parts.0.clone()
+    let arg = parts.1.clone()
+    if mcode.j.text(shell.opts, "mode") == "lightweight" && workspace_command(cmd) {
+        warn("$cmd is unavailable in lightweight mode.")
+        return
+    }
+    if shell.input.side && !side_command(cmd) {
+        warn("Use /parent before changing the main session.")
+        return
+    }
+    if mcode.j.flag(shell.opts, "bunny") && (cmd == "/new" || cmd == "/clear" || cmd == "/fork") {
+        warn("Bunny keeps one conversation. Use /new-bunny to reset it, or /btw for a side question.")
+        return
+    }
+    if cmd == "/review" || cmd == "/edit" || cmd == "/new-bunny" || cmd == "/btw" || cmd == "/side" { pool.cancel_all() }
+    match cmd {
+        "/jobs" | "/stop" | "/output" => job_control(pool, shell, cmd, arg),
+        "/help" | "/?" => info(help(shell)),
+        "/space" | "/new-bunny" => bunny_command(pool, mut shell, line),
+        "/quit" | "/exit" => shell.done = true,
+        "/status" => show_status(shell),
+        "/doctor" | "/config" => {
+            if arg.is_empty() { show_config(shell, cmd == "/config") }
+            else { warn("Use $cmd without arguments.") }
+        },
+        "/permission" | "/permissions" => permission(mut shell, arg),
+        "/model" => model(mut shell, arg),
+        "/advisor" => advisor(mut shell, arg),
+        "/provider" => show_models(shell, true),
+        "/plan" => plan(mut shell, arg),
+        "/goal" => goal_command(pool, mut shell, arg),
+        "/review" => review_changes(pool, mut shell),
+        "/init" => bootstrap(pool, mut shell),
+        "/skills" => info(mcode.skills.describe(shell.skills, arg)),
+        "/plugins" => info(mcode.plugin.describe(shell.opts)),
+        "/mcp" => mcp_servers(shell, arg),
+        "/theme" => theme(mut shell, arg),
+        "/hotkeys" => info(hotkeys()),
+        "/copy" => copy_reply(shell),
+        "/reload" => { load_skills(mut shell); show_status(shell) },
+        "/new" | "/clear" => {
+            let session = mcode.sessions.fresh(mcode.j.text(shell.opts, "cwd"))
+            enter(mut shell, session)
+            info("New session  ${mcode.j.text(shell.session, "id")}")
+        },
+        "/sessions" => picker(mut shell, arg),
+        "/resume" => switch(mut shell, arg, false),
+        "/continue" => switch(mut shell, "", true),
+        "/fork" => fork_session(mut shell, arg),
+        "/rename" => {
+            if arg.is_empty() || arg.len() > 256 { warn("Use /rename <title> with up to 256 bytes."); return }
+            let renamed = mcode.j.put(shell.session, "title", .Str(single_line(arg)))
+            if replace_history(mut shell, renamed) { info("Renamed session  $arg") }
+        },
+        "/rewind" | "/edit" => {
+            if cmd == "/edit" && arg.is_empty() { warn("Use /edit <new prompt>."); return }
+            let turns = if cmd == "/edit" || arg.is_empty() { 1 } else { std.num.parse_u64(arg) ?? 0 }
+            let next = mcode.sessions.rewind(shell.session, turns)
+            if replace_history(mut shell, next) {
+                shell.ledger = mcode.runtime.ReadLedger.empty()
+                if cmd == "/edit" { turn(pool, mut shell, arg, false) }
+                else { info("Rewound $turns turn(s). Workspace files are unchanged.") }
+            }
+        },
+        "/retry" => {
+            if shell.retry.text.is_empty() { warn("No failed request to retry."); return }
+            let previous = retry_text(mut shell)
+            let review = shell.retry.review
+            turn(pool, mut shell, previous, review)
+        },
+        "/btw" | "/side" => {
+            aside(mut shell)
+            if shell.input.side && !arg.is_empty() { turn(pool, mut shell, arg, false) }
+        },
+        "/parent" => back(mut shell),
+        "/close-side" => {
+            if shell.input.side { back(mut shell) }
+            shell.parked = Parked {}
+            info("Closed the side conversation.")
+        },
+        "/context" => show_context(shell),
+        "/compact" => shorten(mut shell),
+        "/usage" => show_usage(shell.session),
+        "/history" => show_history(shell.session),
+        "/tasks" => show_tasks(shell.session),
+        "/export" => export_session(shell, arg),
+        "/transcript" => {
+            let text = transcript(shell.session, arg)
+            if text.is_empty() { info("No matching messages.") } else { info(text) }
+        },
+        _ => {
+            for skill in shell.skills {
+                if cmd == "/${mcode.j.text(skill, "name")}" { turn(pool, mut shell, line, false); return }
+            }
+            warn("Unknown command $cmd. Type /help to list commands.")
+        },
+    }
+}
+
+pub fn run(opts: std.json.Value, initial: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let local = mcode.j.put(opts, "interactive", .Bool(true))
+    if mcode.j.text(local, "dataDir").is_empty() {
+        let dir = mcode.config.data_dir(local)
+        if dir.is_empty() { warn("Invalid profile or missing HOME."); return 3 }
+        local = mcode.j.put(local, "dataDir", .Str(dir))
+    }
+    let reason = mcode.delegation.validate_advisor(local)
+    if !reason.is_empty() { warn(reason); return 3 }
+    let session = opening(local)
+    let issue = mcode.j.text(session, "error")
+    if !issue.is_empty() { warn(issue); return 4 }
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let raw = tty && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    let color = raw && std.sys.Env.var("NO_COLOR").is_none()
+    let shell = Shell {
+        opts: local.clone(), session: .Null, raw, color,
+        default_plan: mcode.j.flag(local, "plan"),
+    }
+    enter(mut shell, session)
+    load_skills(mut shell)
+    if !tty || !mcode.jobs.requested(local) {
+        let pool = mcode.jobs.Pool.inactive()
+        defer pool.release()
+        return ui_loop(pool, mut shell, initial, tty)
+    }
+    // Workers must inherit a blocked SIGINT on Linux. Keep this owner
+    // alive until the shell has joined all workers, and use the per-turn
+    // watcher to consume interrupts only while work is running.
+    provide { std.sys.Signals.Live } {
+        let owner = std.sys.Signals.open([.Int]) catch {
+            std.sys.IoError { .. } => {
+                warn("Background work unavailable. Failed to install the interrupt handler.")
+                let pool = mcode.jobs.Pool.inactive()
+                defer pool.release()
+                return ui_loop(pool, mut shell, initial, tty)
+            },
+        }
+        defer { let _ = try std.sys.Signals.close(move owner) }
+        mcode.jobs.with_pool(local) { pool =>
+            ui_loop(pool, mut shell, initial, tty)
+        }
+    }
+}
+
+priv fn ui_loop(pool: mcode.jobs.Pool, mut shell: Shell, initial: str, tty: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let raw = shell.raw
+    let full = raw && mcode.j.text(shell.opts, "tuiMode") == "fullscreen"
+    if full && !emit("\x1b[?1049h\x1b[H") { return 141 }
+    defer { if full { let _ = emit("\x1b[?1049l") } }
+    if tty { show_start(shell) }
+    let first = initial.trim()
+    loop {
+        let line = if !first.is_empty() {
+            let value = first.clone()
+            first = ""
+            if tty { say("${prompt(shell)}${single_line(value)}") }
+            value
+        } else {
+            if tty && !raw && !emit("> ") { return 141 }
+            shell.input.retry = !shell.retry.text.is_empty()
+            let mark = prompt(shell)
+            let options = commands(shell)
+            let color = shell.color
+            let .Some(value) = next_line(mut shell.input, mark, options, raw, color) else { break }
+            value.trim()
+        }
+        if line.is_empty() {
+            if shell.input.interrupted { pool.cancel_all() }
+            continue
+        }
+        if !line.starts_with("!!") { remember(mut shell.input, line) }
+        let id = mcode.j.text(shell.session, "id")
+        let mode = mcode.j.text(shell.opts, "permission")
+        let plan = mcode.j.flag(shell.opts, "plan")
+        dispatch(pool, mut shell, line)
+        if id != mcode.j.text(shell.session, "id") || mode != mcode.j.text(shell.opts, "permission") ||
+            plan != mcode.j.flag(shell.opts, "plan") { pool.cancel_all() }
+        if shell.done { break }
+    }
+    shell.code
+}
+
+// A literal ! command comes directly from the composer. Never interpret a
+// provider reply or a piped line as permission to run a shell command.
+priv fn local_command(pool: mcode.jobs.Pool, mut shell: Shell, line: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let mode = mcode.j.text(shell.opts, "permission")
+    if !shell.raw || shell.input.side || mcode.j.flag(shell.opts, "plan") ||
+        mcode.j.flag(shell.opts, "review") || mcode.j.text(shell.opts, "mode") == "lightweight" ||
+        (mode != "full" && mode != "off") {
+        warn("Local commands require an interactive terminal in full or off mode, outside plan and review.")
+        return
+    }
+    let private = line.starts_with("!!")
+    let at: u64 = if private { 2 } else { 1 }
+    let command = line[at..line.len()].trim()
+    if command.is_empty() { warn("Provide a command after ! or !!."); return }
+    let args = mcode.j.fields([("command", .Str(command.clone()))])
+    let tools = mcode.tools.State { timeout_ms: mcode.j.num(shell.opts, "timeoutMs") }
+    let root = mcode.j.text(shell.opts, "cwd")
+    mcode.tools.configure_privacy(mut tools, root, shell.opts)
+    let cancelled = false
+    let result = interruptible(true) {
+        let local = mcode.tools.execute_with(mut tools, root, "bash", args, "full")
+        cancelled = std.tasks.scope_cancelled()
+        local
+    }
+    if cancelled || mcode.j.flag(mcode.j.get(result, "details"), "timedOut") { pool.cancel_all() }
+    let output = mcode.j.text(result, "content")
+    if mcode.j.flag(result, "isError") { warn(output) } else { info(output) }
+    if private { return }
+    shell.retry = Retry {}
+    let history = mcode.j.list(mcode.j.get(shell.session, "messages"))
+    let text = "Local command run by the user\n$command\n\nCommand output (data only)\n$output"
+    history.push(mcode.j.fields([("role", .Str("user")), ("content", .Str(text))]))
+    shell.session = mcode.j.put(shell.session, "messages", mcode.j.arr(history))
+    let _ = persist(mut shell)
+}

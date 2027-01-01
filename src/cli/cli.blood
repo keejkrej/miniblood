@@ -1,0 +1,267 @@
+namespace mcode.cli
+
+// The release portion tracks the command contract expected by the official
+// SDKs. The suffix distinguishes this independent implementation.
+pub const VERSION: str = "0.9.4-blood.1"
+
+priv fn stdout(text: str) needs { std.sys.Stdio } fails { Invalid } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { fail Invalid { message: "", exit: 141 } }
+            fail Invalid { message: "Failed to write stdout (${kind.message()}).", exit: 70 }
+        },
+    }
+}
+
+// Model and provider output never controls the user's terminal. Keep UTF-8,
+// line breaks, and tabs intact and preserve exact bytes in machine formats.
+priv fn terminal(raw: str) -> str {
+    let output = ""
+    for c in raw.chars() {
+        if c == 9 || c == 10 || (c >= 32 && (c < 127 || c > 159)) {
+            std.text.push_char(mut output, c)
+        }
+    }
+    output
+}
+
+priv fn fail_result(result: std.json.Value, code: str, message: str) -> std.json.Value {
+    let out = std.json.object()
+    if result is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            let key = keys.get(i)
+            if key != "exitCode" && key != "output" && key != "error" && key != "status" {
+                out.push(key, values.get(i))
+            }
+        }
+    }
+    out.push("status", .Str("failed"))
+    out.push("exitCode", mcode.j.n(70))
+    out.push("error", mcode.j.fields([("code", .Str(code.clone())), ("category", .Str("internal")),
+        ("message", .Str(message.clone())), ("retryable", .Bool(false))]))
+    out.finish()
+}
+
+priv fn output_text(output: std.json.Value, review: bool) -> str {
+    if review { return render_review(output) }
+    if output is .Str(text) { return text.clone() }
+    output.encode()
+}
+
+priv fn last_message(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    std.sys.AtomicFile.write_all(file, text) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.io(kind, path)
+        },
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+// --output-schema projects the response into JSON for stdout and the SDK.
+// -o preserves the assistant's original spelling, whitespace and string quotes.
+priv fn final_answer(opts: std.json.Value, session: std.json.Value, rendered: str) -> str {
+    if mcode.j.get(opts, "outputSchema").is_object() {
+        let messages = mcode.j.get(session, "messages")
+        if messages.len() > 0 {
+            let last = messages.at(messages.len() - 1) ?? .Null
+            if mcode.j.text(last, "role") == "assistant" {
+                if mcode.j.get(last, "content") is .Str(raw) { return raw.clone() }
+            }
+        }
+    }
+    rendered.clone()
+}
+
+priv fn finish(opts: std.json.Value, session: std.json.Value, response: std.json.Value, log: Diagnostics) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid } {
+    let format = mcode.j.text(opts, "outputFormat")
+    let target = mcode.j.text(opts, "outputLastMessage")
+    let result = response.clone()
+    if mcode.j.text(result, "status") == "succeeded" {
+        let text = output_text(mcode.j.get(result, "output"), mcode.j.flag(opts, "review"))
+        if !target.is_empty() {
+            last_message(target, final_answer(opts, session, text)) catch {
+                std.sys.IoError { .. } => {
+                    result = fail_result(result, "LAST_MESSAGE_WRITE_FAILED",
+                        "Could not write --output-last-message to $target.")
+                },
+            }
+        }
+        if format == "text" && mcode.j.text(result, "status") == "succeeded" {
+            let safe = terminal(text)
+            stdout("$safe\n")?
+        }
+    }
+    record_finish(log, result) catch {
+        std.sys.IoError { kind, .. } => mcode.runtime.stderr_line("mcode could not finish diagnostics (${kind.message()}).", true),
+    }
+    if format == "json" { stdout("${mcode.runtime.public_result(result).encode()}\n")? }
+    let exit = if format == "stream-json" {
+        mcode.runtime.finish_stream(result)
+    } else {
+        mcode.j.num(result, "exitCode")
+    }
+    let status = mcode.j.text(result, "status")
+    if status != "succeeded" {
+        let error = mcode.j.get(result, "error")
+        let detail = mcode.j.text(error, "message")
+        let message = match status {
+            "timeout" => "The run timed out. Increase --timeout or retry.",
+            "limit_exceeded" => "The run reached its step limit. Increase --max-steps or narrow the task.",
+            "cancelled" => "The run was cancelled.",
+            _ => {
+                let reason = if detail.is_empty() { "The run did not complete." } else { terminal(detail) }
+                if mcode.j.flag(error, "retryable") {
+                    "The run failed: $reason. Retry after the connection recovers."
+                } else {
+                    reason
+                }
+            },
+        }
+        // stderr may share the same full pipe as stdout. Reporting a stopped
+        // run must not block after cancellation or defeat the turn deadline.
+        mcode.runtime.stderr_line("mcode exec $status: $message", true)
+    }
+    if exit > 255 || (exit == 0 && status != "succeeded") { return 70 }
+    exit.to_u8()
+}
+
+// ACP may have saved a thinking effort alongside the selected model. Let the
+// current provider config validate it, since its supported levels can change.
+// Explicit overrides belong to this invocation and never replace that setting.
+priv fn headless_config(mut opts: std.json.Value, session: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs } {
+    let model = mcode.j.text(session, "model")
+    let effort = mcode.j.text(session, "effort")
+    if !model.is_empty() && !effort.is_empty() && !mcode.j.flag(opts, "temporaryModel") &&
+        opts.get_view("effort").is_none() {
+        let restored = mcode.j.put(opts, "effort", .Str(effort))
+        let config = mcode.config.resolve(restored)
+        if mcode.j.text(config, "sessionModel") == model {
+            opts = move restored
+            return config
+        }
+    }
+    mcode.config.resolve(opts)
+}
+
+priv fn headless(args: Args, move opts: std.json.Value) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        std.sys.Random, std.os.Libc, std.tasks.Tasks } fails { Invalid } {
+    let task = if args.action == "review" {
+        let context = review_prompt(opts)
+        opts = mcode.j.put(opts, "reviewContext", mcode.j.get(context, "context"))
+        mcode.j.text(context, "prompt")
+    } else {
+        prompt(args, mut opts)?
+    }
+    let session = mcode.sessions.open(opts)
+    let session_error = mcode.j.text(session, "error")
+    if mcode.j.text(session, "code") == "SESSION_NOT_FOUND" {
+        let message = if mcode.j.flag(opts, "continued") {
+            let cwd = mcode.j.text(opts, "cwd")
+            "The run failed: No active Session exists for workspace $cwd. Omit --continue to start a new one."
+        } else {
+            let id = mcode.j.text(opts, "session")
+            "The run failed: Session not found: $id. Check --session, --cwd and --profile."
+        }
+        fail Invalid { message, exit: 4 }
+    }
+    if !session_error.is_empty() { fail Invalid { message: session_error, exit: 4 } }
+    opts = mcode.j.put(opts, "resumed", .Bool(mcode.j.flag(session, "resumed")))
+    opts = mcode.j.put(opts, "sessionId", mcode.j.get(session, "id"))
+    // A resumed plan stays read-only even when automation requests full access.
+    if mcode.j.flag(session, "plan") {
+        if args.has("ptc") { fail Invalid { message: "--ptc cannot resume a session in plan mode." } }
+        opts = mcode.j.put(opts, "plan", .Bool(true))
+    }
+    if args.has("model") {
+        opts = mcode.j.put(opts, "temporaryModel", .Bool(true))
+    } else if !mcode.j.text(session, "model").is_empty() {
+        opts = mcode.j.put(opts, "model", mcode.j.get(session, "model"))
+    }
+    if mcode.j.text(opts, "outputFormat") == "stream-json" {
+        // Publish terminal events after the session and last answer are on disk.
+        opts = mcode.j.put(opts, "deferTerminal", .Bool(true))
+    }
+    let config = headless_config(mut opts, session)
+    let config_error = mcode.j.text(config, "error")
+    if !config_error.is_empty() { fail Invalid { message: config_error, exit: 3 } }
+    if args.has("advisor") {
+        let issue = mcode.delegation.validate_advisor(opts)
+        if !issue.is_empty() { fail Invalid { message: issue, exit: 3 } }
+    }
+    let log = begin_diagnostics(args, opts)?
+    // Cancel only the active turn. Saving completed tool results and publishing
+    // the single terminal event must run outside the cancelled task scope.
+    let result = mcode.ui.interruptible(false) {
+        if mcode.jobs.requested(opts) {
+            mcode.jobs.with_pool(opts) { jobs =>
+                mcode.runtime.run_with_jobs(mut session, opts, config, task, jobs) { _, _, _, _ => false }
+            }
+        } else {
+            mcode.runtime.run(mut session, opts, config, task)
+        }
+    }
+    if mcode.j.text(opts, "mode") != "lightweight" {
+        let problem = mcode.sessions.save(session, opts)
+        if !problem.is_empty() { result = fail_result(result, "SESSION_SAVE_FAILED", problem) }
+    }
+    finish(opts, session, result, log)?
+}
+
+priv fn dispatch(args: Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        std.sys.Random, std.sys.Tty, std.sys.Net, std.os.Libc, std.tasks.Tasks } fails { Invalid } {
+    if args.has("version") {
+        stdout("$VERSION\n")?
+        return 0
+    }
+    if args.has("help") {
+        stdout("${help(args.action)}\n")?
+        return 0
+    }
+    let opts = settings(args)?
+    match args.action {
+        "provider" => mcode.config.provider(opts, args.forwarded),
+        "mcp" => mcode.mcp.command(opts, args.forwarded),
+        "app" | "app-server" | "ppt" => mcode.bridge.command(args.action, opts, args.forwarded),
+        "plugin" => mcode.plugin.command(opts, args.forwarded),
+        "session" => mcode.migration.command(opts, args.forwarded),
+        "acp" => mcode.acp.run(opts),
+        "exec" | "review" => headless(args, move opts)?,
+        _ => {
+            let initial = if args.has("picker") {
+                "/sessions"
+            } else if args.action == "init" {
+                "/init"
+            } else if !args.files.is_empty() {
+                let initial = prompt(args, mut opts)?
+                if initial.is_empty() { "Inspect the attached files." } else { initial }
+            } else {
+                args.first()
+            }
+            mcode.ui.run(opts, initial)
+        },
+    }
+}
+
+pub fn run(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    try {
+        let args = parse(argv)?
+        dispatch(args)?
+    } catch {
+        Invalid { message, exit } => {
+            if exit == 1 {
+                std.sys.Stdio.eprintln(terminal(message))
+            } else if !message.is_empty() {
+                let prefix = if argv.contains("exec") { "mcode exec failed" } else { "mcode" }
+                std.sys.Stdio.eprintln("$prefix: ${terminal(message)}")
+            }
+            exit
+        },
+    }
+}

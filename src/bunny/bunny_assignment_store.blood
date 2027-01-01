@@ -1,0 +1,150 @@
+namespace mcode.bunny
+
+priv fn reserve_assignment(mut db: bsqlite.Database, ticket: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let spec = mcode.j.get(ticket, "spec")
+    let space_id = mcode.j.text(spec, "space")
+    let key = mcode.j.text(ticket, "key")
+    let fingerprint = mcode.j.text(ticket, "fingerprint")
+    // Lazily add the request log so databases created by space-only builds
+    // need no migration or writes during a read-only turn.
+    let _ = db.exec(r#"
+        CREATE TABLE IF NOT EXISTS assignments (
+            request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, space_id TEXT NOT NULL,
+            outcome TEXT NOT NULL, created_ms INTEGER NOT NULL, settled_ms INTEGER
+        )
+    "#) catch { e => fail db_problem(e) }
+    let prior = rows(mut db, "SELECT fingerprint,outcome FROM assignments WHERE request_id=? LIMIT 1", [sql_text(key)])?
+    if !prior.is_empty() {
+        if string_at(prior, 0, 0)? != fingerprint {
+            fail failure("ASSIGNMENT_REQUEST_CONFLICT", "This request_id belongs to a different assignment.")
+        }
+        let stored = string_at(prior, 0, 1)?
+        if stored.is_empty() {
+            fail failure("ASSIGNMENT_PENDING", "This request was already reserved. Completion is unconfirmed. No child was started again.")
+        }
+        let outcome = mcode.j.parse(stored)
+        if !outcome.is_object() || !mcode.j.get(outcome, "ok").is_bool() {
+            fail storage("The assignment result is unreadable. No child was started again.")
+        }
+        return mcode.j.fields([("outcome", outcome)])
+    }
+    // A replay reads its existing receipt even after archival. Only a new
+    // reservation needs permission to start work in an active space.
+    let .Some(s) = find_space(mut db, space_id)? else { fail failure("NOT_FOUND", "Active task space not found.") }
+    let snapshot = working_context(mut db, space_id, now)?
+    let task = task_args(spec, snapshot)?
+    change(mut db, "INSERT INTO assignments (request_id,fingerprint,space_id,outcome,created_ms) VALUES (?,?,?,'',?)",
+        [sql_text(key), sql_text(fingerprint), sql_text(space_id), sql_int(now)])?
+    mcode.j.fields([
+        ("task", task), ("title", mcode.j.get(spec, "title")),
+        ("space", mcode.j.fields([("id", .Str(s.id.clone())), ("name", .Str(s.name.clone()))])),
+    ])
+}
+
+// BEGIN IMMEDIATE serializes this check and the soft delete against
+// concurrent reservations and settlements for the same space.
+priv fn check_archivable(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { Problem } {
+    let log = rows(mut db, "SELECT name FROM sqlite_schema WHERE name='assignments' LIMIT 1", [])?
+    if log.is_empty() { return }
+    let pending = rows(mut db, "SELECT 1 FROM assignments WHERE space_id=? AND settled_ms IS NULL LIMIT 1", [sql_text(id)])?
+    if !pending.is_empty() {
+        fail failure("ASSIGNMENT_PENDING", "This space has an unconfirmed assignment. Wait for its result before archiving.")
+    }
+}
+
+// A child runner can reject before creating a session. A successful tool call
+// alone is not evidence that a session ran. Only use its structured report.
+priv fn assignment_outcome(prepared: std.json.Value, response: std.json.Value, cwd: str) -> std.json.Value {
+    let details = mcode.j.get(response, "details")
+    let id = mcode.j.text(details, "sub_session_id")
+    let status = mcode.j.text(details, "status")
+    if !valid_label(id) || status.is_empty() || status.len() > 64 {
+        let err = mcode.j.fields([
+            ("code", .Str("ASSIGNMENT_NOT_STARTED")),
+            ("message", .Str("The foreground runner did not confirm a child session. Check permissions, requested model and turn budget.")),
+        ])
+        return mcode.j.fields([("ok", .Bool(false)), ("error", err)])
+    }
+    let success = mcode.j.get(response, "isError") == .Bool(false) && status == "succeeded"
+    let task = mcode.j.get(prepared, "task")
+    let space = mcode.j.get(prepared, "space")
+    let report = mcode.j.fields([
+        ("status", .Str(status)), ("summary", .Str(excerpt(mcode.j.text(details, "final_text"), 16384))),
+    ])
+    let observed = mcode.j.get(details, "verification")
+    for field in ["fileChange", "modelVerdict"] {
+        let value = mcode.j.text(observed, field)
+        if !value.is_empty() && value.len() <= 64 { report = mcode.j.put(report, field, .Str(value)) }
+    }
+    let state = if success { "completed" } else { "failed" }
+    let value = mcode.j.fields([
+        ("sessionId", .Str(id)), ("title", mcode.j.get(prepared, "title")),
+        ("projectDir", .Str(cwd.clone())), ("agentName", mcode.j.get(task, "agent_name")),
+        ("space", space.clone()), ("worklineId", mcode.j.get(space, "id")),
+        ("executionLocation", mcode.j.fields([("directory", .Str(cwd.clone())), ("label", .Str("Current workspace"))])),
+        ("status", .Str(if success { "accepted" } else { "failed" })), ("state", .Str(state)),
+        ("reused", .Bool(false)), ("queued", .Bool(false)), ("reportBack", .Bool(true)), ("report", report),
+    ])
+    let out = mcode.j.fields([("ok", .Bool(success)), ("result", value)])
+    if !success {
+        let reason = excerpt(mcode.j.text(details, "error_message"), 1024)
+        if reason.is_empty() { reason = "The child session did not succeed." }
+        out = mcode.j.put(out, "error", mcode.j.fields([("code", .Str("ASSIGNMENT_FAILED")), ("message", .Str(reason))]))
+    }
+    out
+}
+
+priv fn resolve_questions(mut db: bsqlite.Database, spec: std.json.Value, now: u64)
+    needs { std.sys.Fs } fails { Problem } {
+    let scope = "space:${mcode.j.text(spec, "space")}"
+    let note = "Completed assignment: ${mcode.j.text(spec, "title")}"
+    for item in mcode.j.list(mcode.j.get(spec, "closes_question_ids")) {
+        let id = mcode.j.strval(item).trim()
+        let found = rows(mut db, r#"
+            SELECT id FROM entries WHERE id=? AND kind='open_question' AND status='active'
+            AND scope IN ('global',?) AND (expires_ms=0 OR expires_ms>?) LIMIT 1
+        "#, [sql_text(id), sql_text(scope), sql_int(now)])?
+        if found.is_empty() { continue }
+        let _ = close_entry(mut db, mcode.j.fields([
+            ("entry_id", .Str(id)), ("reason", .Str("answered")), ("note", .Str(note.clone())),
+        ]), now)?
+    }
+}
+
+priv fn settle_assignment(mut db: bsqlite.Database, receipt: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { Problem } {
+    let spec = mcode.j.get(receipt, "spec")
+    let id = mcode.j.text(spec, "space")
+    let outcome = mcode.j.get(receipt, "outcome")
+    let key = mcode.j.text(receipt, "key")
+    // Fail closed on an inconsistent or older store. No receipt, activity
+    // or question closure may settle against an already archived space.
+    let record = rows(mut db, r#"
+        SELECT a.created_ms FROM assignments AS a JOIN spaces AS s ON s.id=a.space_id
+        WHERE a.request_id=? AND a.outcome='' AND a.settled_ms IS NULL AND s.deleted_ms IS NULL LIMIT 1
+    "#, [sql_text(key)])?
+    if record.is_empty() { fail storage("The assignment reservation or active space is unavailable.") }
+    change(mut db, r#"
+        UPDATE assignments SET outcome=?,settled_ms=?
+        WHERE request_id=? AND fingerprint=? AND outcome='' AND space_id=?
+    "#, [
+        sql_text(outcome.encode()), sql_int(now), sql_text(key),
+        sql_text(mcode.j.text(receipt, "fingerprint")), sql_text(id),
+    ])?
+    let task = mcode.j.get(outcome, "result")
+    if task.is_object() {
+        let event = mcode.j.fields([
+            ("sessionId", mcode.j.get(task, "sessionId")), ("title", mcode.j.get(task, "title")),
+            ("agentName", mcode.j.get(task, "agentName")),
+        ])
+        record_space(mut db, id, "task.dispatched", event, uint_at(record, 0, 0)?)?
+        let ok = mcode.j.flag(outcome, "ok")
+        let action = if ok { "task.completed" } else { "task.failed" }
+        event = mcode.j.put(event, "report", mcode.j.get(task, "report"))
+        if !ok { event = mcode.j.put(event, "error", mcode.j.get(outcome, "error")) }
+        record_space(mut db, id, action, event, now)?
+        if ok { resolve_questions(mut db, spec, now)? }
+    }
+    outcome
+}

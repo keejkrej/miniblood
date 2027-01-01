@@ -1,0 +1,191 @@
+namespace mcode.bridge
+
+priv const REQUEST_LIMIT: u64 = 256 * 1024
+priv const OVERSIZE_REQUEST: str = "PPT request exceeds limits"
+priv const FILE_ERROR: str = "Cannot read PPT input. Expected a bounded regular file."
+priv const RESPONSE_LIMIT: u64 = 16 * 1024 * 1024
+priv const DEADLINE_MS: u64 = 35000
+priv const TIMED_OUT: str = "PPT request timed out; query the same requestId before retrying"
+priv const INVALID_CONNECTION: str = "Invalid current-task PPT connection"
+
+priv fn read_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Issue } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail problem("ENOENT: no such file or directory, open '$path'") }
+            fail problem(FILE_ERROR)
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail problem(FILE_ERROR) }
+    if !(info.kind is .File) { fail problem(FILE_ERROR) }
+    if info.len > limit { fail problem(if limit == REQUEST_LIMIT { OVERSIZE_REQUEST } else { FILE_ERROR }) }
+    std.sys.Fs.read_regular_bounded_fd(fd, limit) catch {
+        std.sys.IoError { .. } => fail problem(FILE_ERROR),
+    }
+}
+
+priv fn request_input(arg: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { Issue } {
+    let bytes = std.bytes.Bytes.new()
+    let base = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { .. } => fail problem("Cannot determine the current directory."),
+    }
+    if arg == "-" {
+        loop {
+            let count = std.sys.Stdio.read_in_max(mut bytes, REQUEST_LIMIT + 1 - bytes.len()) catch {
+                std.sys.IoError { .. } => fail problem("Cannot read PPT request from stdin."),
+            }
+            if bytes.len() > REQUEST_LIMIT { fail problem(OVERSIZE_REQUEST) }
+            if count == 0 { break }
+        }
+    } else if arg.starts_with("@") {
+        let file = arg[1..arg.len()].clone()
+        let path = std.path.normalize(if std.path.is_abs(file) { file.clone() } else { std.path.join(base, file) })
+        bytes = read_file(path, REQUEST_LIMIT)?
+        base = std.path.parent(path) ?? base.clone()
+    } else {
+        if arg.len() > REQUEST_LIMIT { fail problem(OVERSIZE_REQUEST) }
+        bytes.push_str(arg)
+    }
+    let request = std.json.decode_value_bytes(bytes, 64) catch {
+        std.json.Bad { .. } => fail problem("Invalid JSON in PPT request"),
+    }
+    validate_request(request)?
+    // An @file owns the base directory for a relative deck reference. Resolve
+    // lexically only, since the current task is responsible for opening it.
+    let deck = mcode.j.text(request, "pptx")
+    if !deck.is_empty() {
+        let path = if std.path.is_abs(deck) { deck.clone() } else { std.path.join(base, deck) }
+        return mcode.j.put(request, "pptx", .Str(std.path.normalize(path)))
+    }
+    request
+}
+
+priv struct Connection {
+    port: u16
+    token: str
+}
+
+priv fn connection(path: str) -> Connection needs { std.sys.Fs } fails { Issue } {
+    let bytes = read_file(path, 64 * 1024)?
+    let data = std.json.decode_value_bytes(bytes, 16) ?? .Null
+    let token = mcode.j.text(data, "token")
+    let port = integer(mcode.j.get(data, "port"))
+    if mcode.j.text(data, "schema") != "minimax.ppt-preview.connection.v1" ||
+        mcode.j.text(data, "host") != "127.0.0.1" || port == 0 || port > 65535 || token.len() != 64 {
+        fail problem(INVALID_CONNECTION)
+    }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { fail problem(INVALID_CONNECTION) }
+    }
+    if data is .Object { keys, .. } {
+        for field in ["schema", "host", "port", "token"] {
+            let count: u64 = 0
+            for i in 0..keys.len() { if keys.get(i) == field { count += 1 } }
+            if count != 1 { fail problem(INVALID_CONNECTION) }
+        }
+    }
+    Connection { port: port.to_u16(), token }
+}
+
+// Share one monotonic deadline across connect, partial writes and all reads.
+// Waiting only for the next byte would let a trickling peer keep the CLI alive.
+priv fn wait_socket(fd: std.os.Fd, timer: std.time.Timer, events: i16)
+    needs { std.sys.Clock, std.os.Libc } fails { Issue } {
+    loop {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= DEADLINE_MS { fail problem(TIMED_OUT) }
+        let poll = std.os.poll_batch_fd(fd.borrow(), events)
+        let ready = std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), (DEADLINE_MS - elapsed).to_i32()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail problem("PPT connection failed")
+            },
+        }
+        if ready == 0 { fail problem(TIMED_OUT) }
+        return
+    }
+}
+
+priv fn exchange(conn: Connection, request: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Issue } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(mcode.j.fields([("token", .Str(conn.token.clone())), ("request", request.clone())]).encode())
+    tx.push_byte('\n')
+    if tx.len() > REQUEST_LIMIT + 128 { fail problem(OVERSIZE_REQUEST) }
+    let timer = std.time.Timer.start()
+    // Never resolve a supplied host, use a proxy or consult profile credentials.
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(conn.port),
+        .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail problem(TIMED_OUT) }
+            if kind is .Other { code } {
+                if code == 111 || code == 61 { fail problem("connect ECONNREFUSED 127.0.0.1:${conn.port}") }
+            }
+            fail problem("Could not connect to the current Desktop task")
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => fail problem("PPT connection failed"),
+    }
+    let sent: u64 = 0
+    while sent < tx.len() {
+        wait_socket(fd, timer, std.os.POLLOUT)?
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { continue }
+                fail problem("Cannot send PPT request")
+            },
+        }
+        if n == 0 { fail problem("Cannot send PPT request") }
+        sent += n
+    }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        wait_socket(fd, timer, std.os.POLLIN)?
+        let start = rx.len()
+        let max = std.num.min(65536, RESPONSE_LIMIT + 1 - start)
+        let n = std.sys.Net.recv_upto(fd, mut rx, max) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { continue }
+                fail problem("Cannot read PPT response")
+            },
+        }
+        if n == 0 { fail problem("PPT connection closed before a response") }
+        let bytes = rx.view_of()
+        let end = std.bytes.find_byte(bytes, start, rx.len(), '\n')
+        if end > RESPONSE_LIMIT { fail problem("PPT response exceeds the 16 MiB limit") }
+        if end < rx.len() {
+            return std.json.decode_value_bytes(bytes[0..end], 64) catch {
+                std.json.Bad { .. } => fail problem("Invalid JSON in PPT response"),
+            }
+        }
+    }
+}
+
+priv fn preview(flags: Map<str, str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc } fails { Issue } {
+    let .Some(path) = flags.lookup("--connection") else {
+        fail problem("error: required option '--connection <path>' not specified\n\n$PREVIEW_HELP")
+    }
+    if flags.contains("--request") == flags.contains("--input") {
+        fail problem("Specify exactly one of --request or --input")
+    }
+    let arg = flags.get("--request") ?? flags.get("--input") ?? ""
+    let request = request_input(arg)?
+    let conn = connection(path)?
+    let reply = exchange(conn, request)?
+    if !mcode.j.flag(reply, "ok") {
+        let raw = mcode.j.text(mcode.j.get(reply, "error"), "message")
+        // Check before truncating so a diagnostic cannot expose a token prefix.
+        if raw.contains(conn.token) { fail problem("PPT request failed") }
+        let message = terminal(raw)
+        if message.is_empty() || message.contains(conn.token) { fail problem("PPT request failed") }
+        fail problem(message)
+    }
+    let .Some(result) = reply.get_view("result") else { fail problem("Missing PPT result") }
+    let text = result.encode()
+    if text.contains(conn.token) { fail problem("PPT response exposed the connection token") }
+    output(text)?
+}

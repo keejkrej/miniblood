@@ -1,0 +1,274 @@
+namespace mcode.sessions
+
+priv fn options(root: str) -> std.json.Value {
+    mcode.j.fields([("dataDir", .Str(root.clone())), ("cwd", .Str("/workspace"))])
+}
+
+priv fn with_turn(session: std.json.Value) -> std.json.Value {
+    let messages = mcode.j.parse(r#"[{"role":"user","content":"Hi 👋\nwith detail"},{"role":"assistant","content":"Hello"}]"#)
+    mcode.j.put(session, "messages", messages)
+}
+
+test "save privately, resume from an exact ID, and continue by workspace" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-session")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let active = with_turn(open(opts))
+        active = mcode.j.put(active, "apiKey", .Str("must remain transient"))
+        let id = mcode.j.text(active, "id")
+        assert allowed_id(id)
+        assert save(active, opts) == ""
+        let dir = directory(opts, false)?
+        let path = std.path.join(dir, "${id}.json")
+        if std.os.target_os() < 2 {
+            assert (std.sys.Fs.stat(path)?.mode & 511) == 384
+            assert (std.sys.Fs.stat(dir)?.mode & 511) == 448
+        }
+        let raw = std.sys.Fs.read_text(path)?
+        assert !raw.contains("must remain transient")
+        let same = mcode.j.put(opts, "session", .Str(id.clone()))
+        let latest = mcode.j.put(opts, "continued", .Bool(true))
+        let found = open(same)
+        assert mcode.j.flag(found, "resumed")
+        assert mcode.j.num(found, "revision") == 1
+        assert mcode.j.get(found, "messages") == mcode.j.get(active, "messages")
+        assert mcode.j.text(open(latest), "id") == id
+        assert mcode.j.text(found, "title") == "Hi 👋…"
+        assert mcode.j.text(open(mcode.j.put(same, "cwd", .Str("/elsewhere"))), "code") == "SESSION_NOT_FOUND"
+        assert mcode.j.text(open(mcode.j.put(latest, "cwd", .Str("/elsewhere"))), "code") == "SESSION_NOT_FOUND"
+        assert list(opts).len() == 1
+        if std.os.target_os() < 2 {
+            let alias = temp.join("alias")?
+            std.sys.Fs.symlink(temp.path(), alias)?
+            let linked = mcode.j.put(same, "dataDir", .Str(alias))
+            assert list(linked).is_empty()
+            assert mcode.j.text(open(linked), "code") == "SESSION_READ_FAILED"
+        }
+    }
+}
+
+test "session IDs reject traversal and invalid mode combinations" {
+    for unsafe in ["", ".", "..", "a/b", "/absolute", "a\\b", "bad.json", "x\x00y", "x\ny"] {
+        assert !allowed_id(unsafe)
+    }
+    assert allowed_id("sess-42_az")
+    provide { std.sys.Host } {
+        let opts = mcode.j.put(options("/never-created"), "session", .Str("../bad"))
+        assert mcode.j.text(open(opts), "code") == "INVALID_SESSION"
+        let fresh_opts = options("/never-created")
+        let light = mcode.j.put(fresh_opts, "mode", .Str("lightweight"))
+        let session = open(light)
+        assert !mcode.j.text(session, "id").is_empty()
+        assert checkpoint(mut session, light) == ""
+        assert mcode.j.num(session, "revision") == 0
+        assert mcode.j.text(open(mcode.j.put(light, "continued", .Bool(true))), "code") == "INVALID_SESSION"
+    }
+}
+
+test "stale writes cannot clobber another process or replace corrupt records" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-stale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let first = with_turn(open(opts))
+        let id = mcode.j.text(first, "id")
+        let same = mcode.j.put(opts, "session", .Str(id.clone()))
+        assert checkpoint(mut first, opts) == ""
+        let stale = open(same)
+        first = mcode.j.put(first, "title", .Str("Winner"))
+        assert checkpoint(mut first, opts) == ""
+        assert save(stale, opts).contains("changed")
+        assert mcode.j.text(open(same), "title") == "Winner"
+        assert mcode.j.num(open(same), "revision") == 2
+        let path = std.path.join(directory(opts, false)?, "${id}.json")
+        std.sys.write_text(path, "{broken")?
+        assert mcode.j.text(open(same), "code") == "INVALID_SESSION"
+        assert save(first, opts).contains("corrupt")
+        assert list(opts).is_empty()
+        assert std.sys.Fs.read_text(path)? == "{broken"
+    }
+}
+
+test "session locations never follow symlinks" {
+    provide { std.sys.Host } {
+        if std.os.target_os() >= 2 { return }
+        let temp = std.r#test.TempDir.with_prefix("mcode-links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let active = with_turn(open(opts))
+        let id = mcode.j.text(active, "id")
+        let dir = directory(opts, true)?
+        let path = std.path.join(dir, "${id}.json")
+        let external = temp.join("elsewhere")?
+        std.sys.write_text(external, "unchanged")?
+        std.sys.Fs.symlink(external, path)?
+        assert !save(active, opts).is_empty()
+        assert mcode.j.text(open(mcode.j.put(opts, "session", .Str(id))), "code") == "SESSION_READ_FAILED"
+        assert std.sys.Fs.read_text(external)? == "unchanged"
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.symlink(temp.path(), dir)?
+        assert !save(active, opts).is_empty()
+        assert list(opts).is_empty()
+    }
+}
+
+test "fork and rewind preserve complete tool exchanges and the parent snapshot" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-branch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let before = open(opts)
+        let turns = mcode.j.parse(r#"[{"role":"user","content":"start"},{"role":"assistant","tool_calls":[]},{"role":"tool","content":"ok"},{"role":"assistant","content":"done"},{"role":"user","content":"try again"},{"role":"assistant","content":"done"}]"#)
+        before = mcode.j.put(before, "messages", turns)
+        assert checkpoint(mut before, opts) == ""
+        let child = branch(before, "Branch")
+        assert mcode.j.get(child, "parentId") == mcode.j.get(before, "id")
+        assert mcode.j.get(child, "id") != mcode.j.get(before, "id")
+        assert mcode.j.num(child, "revision") == 0
+        assert mcode.j.text(rewind(child, 3), "code") == "INVALID_TURN"
+        assert mcode.j.get(rewind(child, 2), "messages").len() == 0
+        child = rewind(child, 1)
+        assert mcode.j.get(child, "messages").len() == 4
+        assert checkpoint(mut child, opts) == ""
+        assert list(opts).len() == 2
+        let parent = open(mcode.j.put(opts, "session", mcode.j.get(before, "id")))
+        assert mcode.j.get(parent, "messages") == turns
+        child = mcode.j.put(child, "archived", .Bool(true))
+        assert checkpoint(mut child, opts) == ""
+        assert list(opts).len() == 1
+        assert mcode.j.get(open(mcode.j.put(opts, "continued", .Bool(true))), "id") == mcode.j.get(before, "id")
+    }
+}
+
+priv layer NoDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, dir.display_safe())
+    }
+    ..
+}
+
+priv layer NoFileSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "temporary snapshot")
+    }
+    ..
+}
+
+test "session revision changes only after the rename has published the snapshot" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-durability")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let active = with_turn(open(opts))
+        let same = mcode.j.put(opts, "session", mcode.j.get(active, "id"))
+        let before = provide { NoFileSync } { checkpoint(mut active, opts) }
+        assert !before.is_empty()
+        assert mcode.j.num(active, "revision") == 0
+        assert list(opts).is_empty()
+        let after = provide { NoDirectorySync } { checkpoint(mut active, opts) }
+        assert after.contains("saved")
+        assert mcode.j.num(active, "revision") == 1
+        assert mcode.j.num(open(same), "revision") == 1
+        assert checkpoint(mut active, opts) == ""
+        assert mcode.j.num(open(same), "revision") == 2
+    }
+}
+
+test "never expose nested provider credentials from the saved model or session listing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-nested")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let active = with_turn(open(opts))
+        let secret = mcode.j.parse(r#"{"apiKey":"private-token","headers":{"Authorization":"private-token"},"providerId":"fixture","modelId":"demo","totalTokens":42}"#)
+        active = mcode.j.put(active, "model", secret)
+        active = mcode.j.put(active, "usage", secret)
+        active = mcode.j.put(active, "todos", mcode.j.arr([secret.clone()]))
+        assert checkpoint(mut active, opts) == ""
+        let id = mcode.j.text(active, "id")
+        let path = std.path.join(directory(opts, false)?, "${id}.json")
+        let raw = std.sys.Fs.read_text(path)?
+        assert !raw.contains("private-token")
+        assert mcode.j.text(active, "model") == "fixture/demo"
+        assert mcode.j.num(mcode.j.get(active, "usage"), "totalTokens") == 42
+        // A snapshot from an older writer must receive the same projection.
+        let old = mcode.j.put(mcode.j.parse(raw), "model", secret)
+        std.sys.write_text(path, old.encode())?
+        assert !std.json.encode(list(opts)).contains("private-token")
+        let resumed = open(mcode.j.put(opts, "session", .Str(id)))
+        assert mcode.j.text(resumed, "model") == "fixture/demo"
+        assert !resumed.encode().contains("private-token")
+        assert checkpoint(mut resumed, opts) == ""
+        assert !std.sys.Fs.read_text(path)?.contains("private-token")
+    }
+}
+
+test "ACP plan mode and the interactive plan body survive in distinct fields" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-plan")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let active = with_turn(open(opts))
+        active = mcode.j.put(active, "plan", .Bool(true))
+        active = mcode.j.put(active, "planText", .Str("Read and test."))
+        assert checkpoint(mut active, opts) == ""
+        let restored = open(mcode.j.put(opts, "continued", .Bool(true)))
+        assert mcode.j.flag(restored, "plan")
+        assert mcode.j.text(restored, "planText") == "Read and test."
+        let shifted = rewind(restored, 1)
+        assert mcode.j.flag(shifted, "plan")
+        assert mcode.j.get(shifted, "planText").is_null()
+    }
+}
+
+test "goal metadata cannot persist executable state or additional provider fields" {
+    let source = mcode.j.parse(r#"{"goal":{"objective":"check docs","usedTokens":17,"status":"running","headers":{"Authorization":"private"}}}"#)
+    let safe = snapshot(source, 1, 200)
+    let goal = mcode.j.get(safe, "goal")
+    assert mcode.j.text(goal, "objective") == "check docs"
+    assert mcode.j.num(goal, "usedTokens") == 17
+    assert mcode.j.text(goal, "status") == "paused"
+    assert !std.json.encode(safe).contains("private")
+}
+
+test "sub-millisecond save order wins over UUID order and attachment titles use prompt text" {
+    let a = mcode.j.parse(r#"{"id":"a","updatedAt":10,"updatedSubMs":200,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"private"}},{"type":"text","text":"Describe the view"}]}]}"#)
+    let z = mcode.j.parse(r#"{"id":"z","updatedAt":10,"updatedSubMs":199}"#)
+    let first = summary(snapshot(a, 2, 10))
+    assert mcode.j.text(first, "title") == "Describe the view"
+    assert !std.json.encode(first).contains("private")
+    assert newest(first, z) is .Less
+    assert newest(z, first) is .Greater
+}
+
+test "ACP effort follows explicit forks, clears on auto and rejects untrusted fields" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-effort")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = options(temp.path())
+        let state = mcode.j.put(with_turn(open(opts)), "effort", .Str("high"))
+        assert checkpoint(mut state, opts) == ""
+        let selector = mcode.j.put(opts, "session", mcode.j.get(state, "id"))
+        assert mcode.j.text(open(selector), "effort") == "high"
+        assert mcode.j.get(open(opts), "effort").is_null()
+        assert mcode.j.text(branch(state, "fork"), "effort") == "high"
+        for level in ["default", "none", "none-thinking", "off", "disabled", "on", "thinking", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let item = mcode.j.put(state, "effort", .Str(level.clone()))
+            assert mcode.j.text(snapshot(item, 3, 10), "effort") == level
+            assert mcode.j.text(branch(item, ""), "effort") == level
+        }
+        for bad in [".", "auto", "", "unexpected", "high\n", "high#variant", "low/../../other", "x\x1b[2J"] {
+            let item = mcode.j.put(state, "effort", .Str(bad.clone()))
+            assert mcode.j.get(snapshot(item, 3, 10), "effort").is_null()
+            assert mcode.j.get(branch(item, ""), "effort").is_null()
+        }
+        let malicious = mcode.j.parse(r#"{"effort":{"apiKey":"private"}}"#)
+        assert !std.json.encode(snapshot(malicious, 3, 10)).contains("private")
+        assert mcode.j.get(branch(malicious, ""), "effort").is_null()
+        assert mcode.j.get(snapshot(mcode.j.parse(r#"{"effort":["high"]}"#), 3, 10), "effort").is_null()
+        state = mcode.j.put(state, "effort", .Str(""))
+        assert checkpoint(mut state, opts) == ""
+        assert mcode.j.get(open(selector), "effort").is_null()
+    }
+}

@@ -1,0 +1,119 @@
+namespace mcode.web
+
+priv const HEADER_LIMIT: u64 = 65_536
+priv const BODY_LIMIT: u64 = 2_097_152
+priv const MAX_TIMEOUT_MS: u64 = 30_000
+
+priv struct Reply {
+    status: u64 = 0
+    media: str = ""
+    body: str = ""
+    error: str = ""
+}
+
+priv fn network_error(reason: str) -> Reply { Reply { error: reason.clone() } }
+
+priv fn io_failure(error: std.sys.IoError) -> Reply {
+    if std.tasks.scope_cancelled() { return network_error("Request cancelled.") }
+    match error.kind {
+        .TimedOut => network_error("Web request timed out.")
+        .NotFound => network_error("System curl is unavailable.")
+        _ => network_error("Web request failed.")
+    }
+}
+
+priv fn mime_type(header: str) -> str {
+    let mime = std.text.ascii_lower_str(header[0..header.find(";") ?? header.len()].trim().clone())
+    let slash = mime.find("/") ?? return ""
+    if mime.len() > 128 || slash == 0 || slash + 1 == mime.len() { return "" }
+    for i in 0..mime.len() {
+        let c = mime.byte(i)
+        if i != slash && !std.text.is_ascii_alnum(c) && c != '.' && c != '+' && c != '-' && c != '_' { return "" }
+    }
+    mime
+}
+
+priv fn read_response(bytes: std.bytes.Bytes, head: bool) -> Reply {
+    let from: u64 = 0
+    let invalid = "Invalid HTTP response."
+    loop {
+        // Skip e.g. 103 Early Hints. Never treat a body as more headers.
+        let end = std.bytes.find(bytes, from, std.num.min(bytes.len(), HEADER_LIMIT), "\r\n\r\n")
+        if end == bytes.len() || end + 4 > HEADER_LIMIT { return network_error(invalid) }
+        let headers = std.text.from_utf8_lossy(bytes.view_of()[from..end])
+        let first = headers[0..headers.find("\r\n") ?? headers.len()].clone()
+        let status = std.num.parse_u64(first.split(" ").get(1) ?? "") ?? 0
+        if !first.starts_with("HTTP/") || status < 100 || status > 599 { return network_error(invalid) }
+        from = end + 4
+        if status < 200 { continue }
+        if status >= 300 && status < 400 {
+            return Reply { status, error: "HTTP $status. Redirects are disabled." }
+        }
+        if status >= 400 { return Reply { status, error: "HTTP $status." } }
+        let reply = Reply { status }
+        for line in headers.lines() {
+            let .Ok(colon) = try line.find(":") else { continue }
+            let name = std.text.ascii_lower_str(line[0..colon].trim().clone())
+            if name == "content-type" {
+                if !reply.media.is_empty() { return network_error(invalid) }
+                reply.media = mime_type(line[colon + 1..line.len()])
+                if reply.media.is_empty() { return network_error(invalid) }
+            }
+        }
+        if head { return reply }
+        if bytes.len() - from > BODY_LIMIT { return network_error("Response exceeds the 2 MiB limit.") }
+        if std.bytes.find_byte(bytes, from, bytes.len(), 0) < bytes.len() {
+            return network_error("Response contains binary data.")
+        }
+        reply.body = bytes.to_str_range(from, bytes.len()) ?? return network_error("Response is not valid UTF-8.")
+        return reply
+    }
+}
+
+// Send only one validated URL over stdin. No shell, inherited proxies, user
+// curlrc, netrc, credentials, query in argv, glob expansion, or redirects.
+priv fn request(url: str, head: bool, opts: std.json.Value) -> Reply
+    needs { std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return network_error("Request cancelled.") }
+    let budget = mcode.j.num(opts, "timeoutMs")
+    let ms = if budget > 0 { std.num.min(budget, MAX_TIMEOUT_MS) } else { MAX_TIMEOUT_MS }
+    let fraction = ""
+    std.text.push_u64_pad_start(mut fraction, ms % 1000, 3, std.text.Char('0'))
+    let command = std.sys.command("/usr/bin/curl")
+    command.cwd = "/"
+    command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    command.args = [
+        "--disable", "--silent", "--globoff", "--no-buffer", "--include", "--suppress-connect-headers",
+        "--proto", "=http,https", "--noproxy", "*", "--disallow-username-in-url", "--max-redirs", "0",
+        "--user-agent", "MiniMaxAgent", "--max-time", "${ms / 1000}.$fraction", "--config", "-"
+    ]
+    if head { command.args.push("--head") } else {
+        command.args.push("--max-filesize")
+        command.args.push("$BODY_LIMIT")
+    }
+    std.sys.timeout(mut command, ms * 1_000_000)
+    let timer = std.time.Timer.start()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch { e => return io_failure(e) }
+    defer child.abort()
+    let escaped = url.replace("\\", "\\\\").replace("\"", "\\\"")
+    child.write_all("url = \"$escaped\"\n") catch { e => return io_failure(e) }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.tasks.scope_cancelled() { return network_error("Request cancelled.") }
+        if timer.elapsed_ms() >= ms { return network_error("Web request timed out.") }
+        let count = child.read_stdout_some(mut bytes) catch { e => return io_failure(e) }
+        if count == 0 { break }
+        // Also bound chunked bodies, servers with inaccurate Content-Length
+        // and older curl versions that check only the declared length.
+        if bytes.len() > BODY_LIMIT + HEADER_LIMIT { return network_error("Response exceeds the 2 MiB limit.") }
+    }
+    let status = child.wait_within(ms * 1_000_000) catch { e => return io_failure(e) }
+    if std.tasks.scope_cancelled() { return network_error("Request cancelled.") }
+    match status {
+        .Some(.Code(0)) => read_response(bytes, head)
+        .Some(.Code(28)) | .None => network_error("Web request timed out.")
+        .Some(.Code(63)) => network_error("Response exceeds the 2 MiB limit.")
+        _ => network_error("Web request failed.")
+    }
+}

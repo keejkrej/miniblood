@@ -1,0 +1,136 @@
+namespace mcode.cli
+
+priv fn help(action: str) -> str {
+    let model = if action == "interactive" { "-m, --model" } else { "--model" }
+    let common = """
+      --cwd <path>                    Workspace for files, sessions and tools
+      --profile <name>                Use ~/.minimax-<name> (default uses ~/.minimax)
+      --config <path>                 Read a YAML or JSON config relative to --cwd
+      $model <provider/model>        Select a model for this run
+      --effort <level>                Request a reasoning effort
+      --system-prompt <text>          Replace the agent identity for this process
+      --system-prompt-file <path>     Read the identity from a file
+      --append-system-prompt <text>   Append to the agent identity
+      --append-system-prompt-file <path>
+                                      Read the appended text from a file
+      -h, --help                      Show help
+    """
+    let extensions = """
+      --advisor <provider/model|off>  Select or disable the advisor
+      --ptc                           Run read-only JavaScript tools with PsychoScript
+                                      Set MCODE_PTC_WORKER to its absolute path
+      --no-ptc                        Use direct tool calls (default in Blood)
+      --plugin <path>                 Load local plugin skills (Blood extension, repeatable)
+      --sandbox <mode>                Linux Bash isolation via /usr/bin/bwrap
+                                      read-only, workspace-write or off. Active modes
+                                      disable network access and do not grant shell access.
+    """
+    let access = if action == "review" {
+        "Reviews always use read-only tools"
+    } else {
+        "full and off allow shell commands without approval"
+    }
+    let execution = """
+      --permission <policy>           smart (default), read, full or off
+                                      $access
+      --timeout <duration>            Positive duration, such as 500ms, 30s or 2m
+      --max-steps <count>             Limit assistant steps
+      --output-format <format>        text (default), json or stream-json
+      -o, --output-last-message <path>
+                                      Atomically write the successful final answer
+    """
+    if action == "review" {
+        return """
+        Usage: mcode exec review [options]
+
+        Review staged, unstaged and untracked changes in the current Git workspace.
+        The reviewer can inspect files. It cannot change them or execute shell commands.
+
+        Options
+        $execution
+        $common
+        """
+    }
+    if action == "exec" {
+        return """
+        Usage: mcode exec [options] [command] [prompt]
+               mcode exec review [options]
+
+        Run one prompt without starting the terminal UI. Use -- before a prompt
+        that starts with a dash. The JSON formats follow the MiniMax Code SDK.
+
+        Input and sessions
+          --input -                       Read stdin instead of a prompt argument
+          --input-format <format>         text (default) or json (string or {"prompt":"..."})
+          --file <path>                   Attach a file (repeatable, at most 20)
+          --mode <mode>                   standard or lightweight (new, without tools)
+          --prompt-mode <mode>            tui (default), coding or work
+          --session <id>                  Resume an existing workspace session
+          -c, --continue                  Resume the latest workspace session
+          --plan                          Limit tools to read-only work
+          --diagnostics-dir <path>        Save run metadata in a fresh directory
+          --output-schema <schema>        Validate the answer against a JSON object or schema file
+
+        Execution
+        $execution
+        $extensions
+        $common
+
+        Examples
+          mcode exec "Summarize this repository"
+          mcode exec --input - --output-format stream-json < task.txt
+          mcode exec review --cwd ./project -o report.md
+
+        Commands:
+          review      Review staged, unstaged and untracked changes
+        """
+    }
+    if action == "acp" {
+        return """
+        Usage: mcode acp [options]
+
+        Serve Agent Client Protocol messages on stdin and stdout.
+        Workspace access is read-only by default. Shell and MCP tools are disabled.
+
+        Options
+          --permission ask                Ask the host before each write or edit
+        $common
+        """
+    }
+    if action == "init" {
+        return "Usage: mcode init [directory]\n\nOpen the workspace and start the /init task to prepare AGENTS.md."
+    }
+    """
+    Usage: mcode [options] [command] [prompt]
+
+    MiniMax Code for Blood
+
+    Commands:
+      exec [prompt]                   Run a single headless task
+      exec review                     Review local Git changes
+      init [directory]                Prepare project instructions
+      provider                        Manage model providers and API keys
+      mcp                             Inspect and test configured MCP servers
+      plugin                          List, enable or disable local skill plugins
+      session import <path> [--json]  Import a trusted MiniMax v2 conversation (Blood extension)
+      acp                             Run an Agent Client Protocol server
+      app-server                      Serve read-only app requests on standard input
+      app                             Check desktop availability (unsupported on Linux)
+      ppt preview                     Send a preview request to a local desktop task
+
+    Start without a command for an interactive session. Type /help for commands.
+
+    Options
+      --bunny                         Open Bunny with local Spaces and working state
+      --session [id]                  Resume a session or browse sessions
+      --file <path>                   Attach to the first prompt (repeatable)
+      -c, --continue                  Continue the latest session in this workspace
+      --mode <mode>                   standard (default) or lightweight
+      --permission <policy>           smart, ask, read, full or off
+      --plan                          Limit tools to read-only work
+      --tui-mode <mode>               regular (default) or fullscreen
+      -V, --version                   Show the compatibility version
+    $extensions
+    $common
+    """
+}

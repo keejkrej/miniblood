@@ -1,0 +1,184 @@
+namespace mcode.acp
+
+priv struct Prompt {
+    text: str
+    images: Vec<std.json.Value>
+    single_text: bool
+}
+
+priv fn image_type(mime: str) -> bool {
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+}
+
+priv fn prompt_image(block: std.json.Value) -> std.json.Value fails { Fault } {
+    let value = mcode.j.text(block, "mimeType")
+    let end = value.find(";") ?? value.len()
+    let mime = std.text.ascii_lower_str(value[0..end].trim())
+    if !image_type(mime) { fail invalid("Use a PNG, JPEG, GIF, or WebP image.") }
+    let raw = mcode.j.text(block, "data")
+    let data = raw.replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
+    if data.is_empty() || data.len() % 4 == 1 { fail invalid("Invalid base64 image data.") }
+    while data.len() % 4 != 0 { data.push("=") }
+    let decoded = std.enc.base64_decode_vec(data, .Standard) ?? fail invalid("Invalid base64 image data.")
+    if decoded.is_empty() { fail invalid("An image cannot be empty.") }
+    let image = mcode.j.fields([("url", .Str("data:$mime;base64,$data"))])
+    mcode.j.fields([("type", .Str("image_url")), ("image_url", image)])
+}
+
+priv fn prepare(params: std.json.Value) -> Prompt fails { Fault } {
+    let .Some(blocks) = params.get_view("prompt") else { fail invalid("Expected an array of prompt content blocks.") }
+    if !blocks.is_array() { fail invalid("Expected an array of prompt content blocks.") }
+    let text: Vec<str> = []
+    let images: Vec<std.json.Value> = []
+    let single_text = false
+    for i in 0..blocks.len() {
+        let .Some(block) = blocks.at_view(i) else { fail invalid("Malformed content block.") }
+        match mcode.j.text(block, "type") {
+            "text" => {
+                let .Str(value) = mcode.j.get(block, "text") else { fail invalid("A text block requires a text string.") }
+                text.push(value)
+                single_text = blocks.len() == 1
+            }
+            "resource_link" => {
+                let title = mcode.j.text(block, "title")
+                let name = if title.is_empty() { mcode.j.text(block, "name") } else { title }
+                let uri = mcode.j.text(block, "uri")
+                if name.is_empty() || uri.is_empty() { fail invalid("A resource link requires a name and a URI.") }
+                // A reference is never a request to read the client's file or URL.
+                text.push("Referenced resource: $name ($uri)")
+            }
+            "image" => {
+                if images.len() >= 20 { fail invalid("A prompt can include at most 20 images.") }
+                images.push(prompt_image(block)?)
+            }
+            _ => fail invalid("Unsupported prompt content type.")
+        }
+    }
+    let body = std.text.join(text, "\n\n")
+    if body.trim().is_empty() && images.is_empty() { fail invalid("The prompt is empty.") }
+    Prompt { text: body, images, single_text }
+}
+
+priv fn prompt_options(opts: std.json.Value, content: Prompt) -> std.json.Value {
+    if content.images.is_empty() { return opts.clone() }
+    let parts: Vec<std.json.Value> = []
+    if !content.text.is_empty() { parts.push(text_block(content.text)) }
+    for image in content.images { parts.push(image.clone()) }
+    mcode.j.put(opts, "userContent", mcode.j.arr(parts))
+}
+
+priv fn stop(reason: str) -> std.json.Value {
+    mcode.j.fields([("stopReason", .Str(reason.clone()))])
+}
+
+priv fn acp_usage(usage: std.json.Value) -> std.json.Value {
+    let output = std.json.object()
+    for key in ["inputTokens", "outputTokens", "totalTokens"] {
+        let value = mcode.j.get(usage, key)
+        if value.as_u64().is_none() { return .Null }
+        output.push(key, value)
+    }
+    for entry in [("reasoningTokens", "thoughtTokens"), ("cacheReadTokens", "cachedReadTokens"), ("cacheWriteTokens", "cachedWriteTokens")] {
+        let value = mcode.j.get(usage, entry.0)
+        if value.as_u64().is_some() { output.push(entry.1, value) }
+    }
+    output.finish()
+}
+
+priv fn turn_response(run: std.json.Value) -> std.json.Value fails { Fault } {
+    let error = mcode.j.get(run, "error")
+    let reason = match mcode.j.text(run, "status") {
+        "succeeded" => "end_turn"
+        "cancelled" => return stop("cancelled")
+        "limit_exceeded" => "max_turn_requests"
+        "timeout" => fail internal("The prompt timed out.")
+        _ => match mcode.j.text(error, "code") {
+            "filtered" => "refusal"
+            "truncated_call" => "max_tokens"
+            "authentication" | "API_KEY_MISSING" | "AUTH_UNSUPPORTED" => fail Fault { code: -32000, message: mcode.j.text(error, "message") }
+            _ => {
+                let message = mcode.j.text(error, "message")
+                fail internal(if message.is_empty() { "The runtime failed to complete the prompt." } else { message })
+            }
+        }
+    }
+    let result = std.json.object()
+    result.push("stopReason", .Str(reason))
+    let usage = acp_usage(mcode.j.get(run, "usage"))
+    if !usage.is_null() { result.push("usage", usage) }
+    let turn = mcode.j.text(run, "turnId")
+    if !turn.is_empty() {
+        let meta = std.json.object()
+        meta.push("turnId", .Str(turn.clone()))
+        meta.push("runId", .Str("acp_$turn"))
+        meta.push("durationMs", mcode.j.get(run, "durationMs"))
+        meta.push("usageIncomplete", .Bool(usage.is_null() || mcode.j.flag(run, "usageIncomplete")))
+        if mcode.j.get(run, "model").is_object() { meta.push("model", mcode.j.get(run, "model")) }
+        result.push("_meta", mcode.j.fields([("minimax-code/turn", meta.finish())]))
+    }
+    result.finish()
+}
+
+priv fn execute_turn(mut staged: std.json.Value, inbox: Inbox, sequence: u64, opts: std.json.Value,
+    config: std.json.Value, text: str, mut ledger: mcode.runtime.ReadLedger) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
+    let (run, cancelled) = scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { watch_prompt(inbox, sequence, token) }
+        let outcome = mcode.runtime.run_with_ledger(mut staged, opts, config, text, mut ledger) { id, name, args, remaining =>
+            let change = Change { tool_id: id.clone(), name: name.clone(), args: args.clone() }
+            request_permission(inbox, sequence, opts, change, remaining)
+        }
+        let interrupted = finish_ticket(inbox, sequence)
+        watcher.join_ok()
+        (outcome, interrupted)
+    }
+    if cancelled { return mcode.j.fields([("status", .Str("cancelled"))]) }
+    run
+}
+
+priv fn prompt(mut active: Active, inbox: Inbox, sequence: u64, sid: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks }
+    fails { Fault, std.sys.IoError } {
+    if ticket_status(inbox, sequence) == .Some(true) { return stop("cancelled") }
+    let prepared = prepare(params)?
+    if prepared.single_text && prepared.text.starts_with("/") {
+        let cmd = parse_command(prepared.text)
+        if cmd.name == "side" || cmd.name == "btw" {
+            let .Some(answer) = aside(active, inbox, sequence, cmd.arg)? else { return stop("cancelled") }
+            notify(sid, message_chunk("agent_message_chunk", "", text_block(answer)))?
+            return stop("end_turn")
+        }
+        let staged = active.clone()
+        if command(mut staged, sid, cmd)? is .Some(message) {
+            return publish_command(mut active, move staged, inbox, sequence, sid, cmd, message)?
+        }
+    }
+    let opts = prompt_options(active.opts, prepared)
+    let config = mcode.config.resolve(opts)
+    if !prepared.images.is_empty() && !mcode.j.flag(config, "supportImage") && config.get_view("error").is_none() {
+        fail invalid("The selected model does not advertise image support.")
+    }
+    // Stage both the transcript and verified reads. Cancellation or a failed
+    // checkpoint must not authorize later overwrites based on this turn.
+    let staged = active.session.clone()
+    let ledger = active.ledger.clone()
+    let run = execute_turn(mut staged, inbox, sequence, opts, config, prepared.text, mut ledger)
+    if mcode.j.text(run, "status") == "cancelled" { return stop("cancelled") }
+    if !workspace_current(opts) { fail invalid("Session workspace changed.") }
+    let result = turn_response(run)?
+    let plan = mcode.j.flag(opts, "plan")
+    let changed = mcode.j.flag(active.session, "plan") != plan
+    active.session = mcode.j.put(staged, "plan", .Bool(plan))
+    if plan && mcode.j.text(run, "status") == "succeeded" && mcode.j.get(run, "output").is_str() {
+        active.session = mcode.j.put(active.session, "planText", mcode.j.get(run, "output"))
+    }
+    commit(mut active)?
+    active.ledger = move ledger
+    if changed {
+        notify(sid, mcode.j.fields([
+            ("sessionUpdate", .Str("current_mode_update")), ("currentModeId", .Str(if plan { "plan" } else { "default" })),
+        ]))?
+    }
+    result
+}

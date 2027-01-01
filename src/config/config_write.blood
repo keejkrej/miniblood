@@ -1,0 +1,166 @@
+namespace mcode.config
+
+// Serialize new settings as ordinary YAML mappings. JSON quoting is valid for
+// YAML scalars and prevents tokens such as "yes", "#" and ":" changing type.
+priv fn yaml_key(key: str) -> str {
+    if !key.is_empty() {
+        for i in 0..key.len() {
+            let b = key.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return std.json.encode(key) }
+        }
+        if std.text.is_ascii_alpha(key.byte(0)) { return key.clone() }
+    }
+    std.json.encode(key)
+}
+
+priv fn emit_pair(key: str, value: std.json.Value, indent: str) -> str {
+    let line = "$indent${yaml_key(key)}:"
+    let children = keys(value)
+    if children.is_empty() { return "$line ${std.json.encode(value)}\n" }
+    line.push("\n")
+    for child in children {
+        line.push(emit_pair(child, mcode.j.get(value, child), "$indent  "))
+    }
+    line
+}
+
+priv fn matching_key(line: str, key: str) -> bool {
+    for name in [key.clone(), std.json.encode(key), "'$key'"] {
+        let prefix = "$name:"
+        if !line.starts_with(prefix) { continue }
+        if line.len() == prefix.len() || std.text.is_ascii_space(line.byte(prefix.len())) { return true }
+    }
+    false
+}
+
+priv fn split_block(text: str, key: str, indent: str) -> Option<(u64, u64)> {
+    let start = text.len()
+    let end: u64 = 0
+    let pos: u64 = 0
+    for line in text.split("\n") {
+        let limit = std.num.min(pos + line.len() + 1, text.len())
+        if start == text.len() {
+            if line.starts_with(indent) && matching_key(line[indent.len()..line.len()], key) {
+                start = pos
+                end = limit
+            }
+        } else if !line.trim().is_empty() && !line.trim_start().starts_with("#") {
+            if !line.starts_with("$indent ") { break }
+            end = limit
+        }
+        pos = limit
+    }
+    if start < text.len() { .Some((start, end)) } else { .None }
+}
+
+priv fn splice(text: str, start: u64, end: u64, replacement: str) -> str {
+    let out = text[0..start].clone()
+    if !out.is_empty() && !out.ends_with("\n") && !replacement.is_empty() { out.push("\n") }
+    out.push(replacement)
+    out.push(text[end..text.len()])
+    out
+}
+
+priv fn edit_key(text: str, key: str, old: std.json.Value, updated: std.json.Value, indent: str) -> str {
+    let before = mcode.j.get(old, key)
+    let after = mcode.j.get(updated, key)
+    let replacement = if keys(updated).contains(key) { emit_pair(key, after, indent) } else { "" }
+    let .Some((start, end)) = split_block(text, key, indent) else {
+        return splice(text, text.len(), text.len(), replacement)
+    }
+    // Preserve other provider definitions, including comments and credentials.
+    if !keys(before).is_empty() && !keys(after).is_empty() {
+        let block = text[start..end].clone()
+        let split = block.find("\n") ?? block.len()
+        if split < block.len() && block[0..split].trim_end().ends_with(":") {
+            let body = block[split + 1..block.len()].clone()
+            let nested = "$indent  "
+            for line in body.split("\n") {
+                if line.trim().is_empty() || line.trim_start().starts_with("#") { continue }
+                nested = line[0..line.len() - line.trim_start().len()].clone()
+                break
+            }
+            if nested.len() > indent.len() {
+                let updated_body = edit_mapping(body, before, after, nested)
+                return splice(text, start + split + 1, end, updated_body)
+            }
+        }
+    }
+    splice(text, start, end, replacement)
+}
+
+priv fn edit_mapping(text: str, old: std.json.Value, updated: std.json.Value, indent: str) -> str {
+    let result = text.clone()
+    let wanted = keys(updated)
+    for key in keys(old) {
+        if !wanted.contains(key) { result = edit_key(result, key, old, updated, indent) }
+    }
+    for key in wanted {
+        if mcode.j.get(old, key) != mcode.j.get(updated, key) { result = edit_key(result, key, old, updated, indent) }
+    }
+    result
+}
+
+priv fn encode_update(file: Profile, root: std.json.Value) -> str fails { Problem } {
+    let json = file.path.ends_with(".json") || file.source.trim_start().starts_with("{") && mcode.j.parse(file.source) is .Object { .. }
+    let updated = if json { "${std.json.encode_pretty(root)}\n" } else { edit_mapping(file.source, file.root, root, "") }
+    if document(updated) != root {
+        fail problem("Cannot preserve this configuration safely. No settings were changed. Edit the provider in the config file directly.")
+    }
+    updated
+}
+
+priv fn private_write(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    staged.write_all(text) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit_durable_staged(move staged, .Stable) catch {
+        error => {
+            if error.is_published() { return false }
+            fail std.sys.AtomicCommitError.into_io_error(move error)
+        },
+    }
+    true
+}
+
+priv fn commit_update(file: Profile, updated: str) -> Option<bool>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, UnsafeProfile } {
+    let exists = std.sys.Fs.exists(file.path)?
+    if exists != file.present { return .None }
+    if exists {
+        let fd = open_profile(file.path, false)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Replacing a file would silently make its contents ours. Check the
+        // original owner on this descriptor, even for an already-private file.
+        if !(std.os.target() is .Windows) && std.sys.Fs.native_fd(fd).is_some() {
+            let raw = fd.fstat() catch { std.os.Errno { code } => fail std.sys.io_of(code, file.path) }
+            if std.os.current_euid() != .Some(std.sys.stat_uid(raw)) {
+                fail UnsafeProfile { message: "Refusing to replace a profile owned by another user at ${file.path}." }
+            }
+        }
+        let current = std.sys.Fs.read_regular_bounded_fd(fd, INPUT_LIMIT)?
+        if (current.to_str() ?? "\0") != file.source { return .None }
+    }
+    .Some(private_write(file.path, updated)?)
+}
+
+priv fn save(file: Profile, root: std.json.Value) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    let updated = encode_update(file, root)?
+    let parent = std.path.parent(file.path) ?? "."
+    let committed = try {
+        if !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.make_dir_all(std.path.parent(parent) ?? ".")?
+            std.sys.Fs.create_dir_mode(parent, 0o700)?
+        }
+        std.sys.Fs.with_lock("${file.path}.mcode.lock", .Exclusive) { commit_update(file, updated)? }?
+    } catch {
+        UnsafeProfile { message } => fail problem(message),
+        std.sys.IoError { .. } => fail problem("Cannot write private settings at ${file.path}. Check file permissions and symbolic links."),
+    }
+    let .Some(synced) = committed else { fail problem("Config changed during this command. Rerun it to use the current settings.") }
+    if !synced { fail problem("Settings were saved, but syncing the profile directory to disk failed. Check the saved profile before retrying.") }
+}

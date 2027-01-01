@@ -1,0 +1,77 @@
+namespace mcode.web
+
+priv fn json_media(media: str) -> bool {
+    media == "application/json" || media.ends_with("+json")
+}
+
+priv fn text_media(media: str) -> bool {
+    media.starts_with("text/") || json_media(media) || media == "application/xml" || media.ends_with("+xml") ||
+        media == "application/javascript" || media == "application/x-javascript" || media == "application/x-www-form-urlencoded"
+}
+
+priv fn fetch_error(url: str, status: u64, message: str) -> std.json.Value {
+    let details = mcode.j.fields([("ok", .Bool(false)), ("url", .Str(url.clone()))])
+    let data = mcode.j.fields([("url", .Str(url.clone()))])
+    if status != 0 {
+        details = mcode.j.put(details, "http_status", mcode.j.n(status))
+        data = mcode.j.put(data, "httpStatus", mcode.j.n(status))
+    }
+    let result = failure("web_fetch: $message")
+    mcode.j.put(mcode.j.put(result, "data", data), "details", details)
+}
+
+priv fn fetched(url: str, reply: Reply, head: bool) -> std.json.Value {
+    if !reply.error.is_empty() { return fetch_error(url, reply.status, reply.error) }
+    let text = "Source: $url\n"
+    if head {
+        text.push("HTTP ${reply.status}")
+        if !reply.media.is_empty() { text.push("\nContent-Type: ${reply.media}") }
+    } else if reply.media == "text/html" || reply.media == "application/xhtml+xml" {
+        let page = extract(reply.body)
+        text.push("[web_fetch: extracted page text]\n")
+        if !page.title.is_empty() { text.push("# ${page.title}\n") }
+        text.push("\n${page.body}")
+    } else if text_media(reply.media) {
+        text.push("\n${clean(reply.body)}")
+    } else {
+        return fetch_error(url, reply.status, "Received non-text content or a missing Content-Type.")
+    }
+    let content = clip(text)
+    let data = mcode.j.fields([
+        ("url", .Str(url.clone())), ("finalUrl", .Str(url.clone())), ("httpStatus", mcode.j.n(reply.status)),
+        ("contentType", .Str(reply.media.clone())), ("bytes", mcode.j.n(reply.body.len())), ("content", .Str(content.clone())),
+    ])
+    // A mostly CJK page can actually grow in bytes when the ASCII marker
+    // replaces the omitted middle. Byte length alone cannot indicate a cut.
+    let cut = content != text
+    let details = std.json.object()
+    details.push("ok", .Bool(true))
+    details.push("url", .Str(url.clone()))
+    details.push("final_url", .Str(url.clone()))
+    details.push("http_status", mcode.j.n(reply.status))
+    details.push("content_type", .Str(reply.media.clone()))
+    details.push("bytes", mcode.j.n(reply.body.len()))
+    details.push("truncated", .Bool(cut))
+    if cut {
+        let tokens = estimate(text)
+        details.push("token_truncated", .Bool(tokens > 16_000))
+        details.push("original_estimated_tokens", mcode.j.n(tokens))
+        details.push("returned_estimated_tokens", mcode.j.n(estimate(content)))
+        details.push("max_result_tokens", mcode.j.n(16_000))
+    }
+    success(content, data, details.finish())
+}
+
+priv fn fetch(args: std.json.Value, opts: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    // Older cloud prompts send these two ignored fields on the local path.
+    if !known_fields(args, ["url", "method", "prompt", "fetch_mode"]) { return failure("Invalid web_fetch arguments.") }
+    let method = optional(args, "method", "GET")
+    if method != "GET" && method != "HEAD" { return failure("web_fetch method must be GET or HEAD.") }
+    let allowed = configured_origins()
+    let target = address(mcode.j.text(args, "url"))
+    let .Some(url) = target else { return failure("web_fetch requires a valid credential-free URL on an approved origin.") }
+    if !allowed.contains(url.origin()) { return failure("This origin is not approved for web_fetch.") }
+    let head = method == "HEAD"
+    fetched(url.text, request(url.text, head, opts), head)
+}

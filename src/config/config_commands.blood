@@ -1,0 +1,215 @@
+namespace mcode.config
+
+priv const HELP: str = """
+Usage: mcode provider [options] [command]
+
+Manage model providers and API keys
+
+Options:
+  --profile <name>                account and configuration profile
+  -h, --help                      display help for command
+
+Commands:
+  list [options]                  List configured providers
+  add [options]                   Add a custom provider
+  remove [options] <provider-id>  Remove a custom provider
+  test [options] <provider-id>    Test a provider or one configured model
+  use [options] <source>          Choose the MiniMax credential source
+  set-minimax-key [options]       Save and use a MiniMax API key
+
+Detailed usage:
+    mcode provider list [--json]
+    mcode provider add --name NAME --base-url URL --model ID [--model ID ...]
+                       [--api-format FORMAT] [--api-key-env VAR] [--reference]
+                       [--context-limit N] [--output-limit N] [--support-image] [--use]
+    mcode provider test PROVIDER [--model ID] [--json]
+    mcode provider discover PROVIDER [--json]
+    mcode provider remove custom_provider:ID --yes
+    mcode provider set-minimax-key [--api-key-env VAR] [--reference]
+    mcode provider use api-key
+
+Supported formats
+    anthropic-messages (default), openai-completions, openai-responses,
+    google-generative-ai
+
+The default key variable is MCODE_PROVIDER_API_KEY. Adding a provider or
+setting a MiniMax key saves the key in plaintext in the profile config file
+with mode 0600. To save only an environment reference, use --reference.
+The referenced variable must be set on each run.
+
+Adding --use sends a test prompt to the first model before saving and selecting it.
+A failed test leaves the profile unchanged. Managed sign-in is unavailable.
+"""
+
+priv struct Request {
+    action: str,
+    target: str = "",
+    flags: Map<str, str>,
+    models: Vec<str>,
+}
+
+priv fn option(request: Request, key: str, fallback: str) -> str {
+    request.flags.get(key) ?? fallback.clone()
+}
+
+priv fn switch_flag(key: str) -> bool {
+    match key {
+        "--json" | "--support-image" | "--use" | "--reference" | "--yes" => true,
+        _ => false,
+    }
+}
+
+priv fn allows(action: str, key: str) -> bool {
+    match action {
+        "list" | "discover" => key == "--json",
+        "test" => key == "--json" || key == "--model",
+        "remove" => key == "--yes",
+        "set-minimax-key" => key == "--api-key-env" || key == "--reference",
+        "add" => match key {
+            "--name" | "--base-url" | "--api-format" | "--model" | "--api-key-env" |
+            "--context-limit" | "--output-limit" | "--support-image" | "--use" | "--reference" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_request(args: Vec<str>) -> Request fails { Problem } {
+    let action = args.get(0) ?? "list"
+    let needs_id = action == "test" || action == "discover" || action == "remove" || action == "use"
+    if !needs_id && action != "list" && action != "add" && action != "set-minimax-key" {
+        fail problem("Unknown provider command. See mcode provider --help.")
+    }
+    let req = Request { action: action.clone(), flags: Map.new(), models: [] }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") {
+            if !needs_id || !req.target.is_empty() || arg.trim().is_empty() || !safe_value(arg) {
+                fail problem("Unexpected provider argument. See mcode provider --help.")
+            }
+            req.target = arg.trim()
+            continue
+        }
+        let split = arg.find("=") ?? arg.len()
+        let key = arg[0..split].clone()
+        if !allows(action, key) { fail problem("Unsupported option for provider $action. See mcode provider --help.") }
+        if req.flags.contains(key) { fail problem("Duplicate option $key.") }
+        if switch_flag(key) {
+            if split != arg.len() { fail problem("$key does not accept a value.") }
+            req.flags.insert(key, "")
+            continue
+        }
+        let value = ""
+        if split < arg.len() {
+            value = arg[split + 1..arg.len()].trim()
+        } else if i < args.len() && !args[i].starts_with("--") {
+            value = args[i].trim()
+            i += 1
+        }
+        if value.is_empty() || !safe_value(value) { fail problem("$key needs a nonempty value.") }
+        if key == "--model" {
+            if action == "test" && !req.models.is_empty() { fail problem("Test accepts only one --model.") }
+            if value.contains("#") { fail problem("Provider model IDs must not contain a #variant suffix.") }
+            if !req.models.contains(value) { req.models.push(value) }
+        } else {
+            req.flags.insert(key, value)
+        }
+    }
+    if needs_id && req.target.is_empty() { fail problem("Missing argument for provider $action.") }
+    if action == "remove" && !req.flags.contains("--yes") { fail problem("Refusing to remove a provider without --yes.") }
+    if action == "add" {
+        if !req.flags.contains("--name") || !req.flags.contains("--base-url") || req.models.is_empty() {
+            fail problem("Provider add requires --name, --base-url and at least one --model.")
+        }
+        if !valid_api(option(req, "--api-format", "anthropic-messages")) { fail problem("Unsupported --api-format.") }
+        if !checked_url(option(req, "--base-url", "")) { fail problem("Invalid provider --base-url.") }
+    }
+    req
+}
+
+priv fn key_from_env(req: Request) -> str needs { std.sys.Env } fails { Problem } {
+    let name = option(req, "--api-key-env", "MCODE_PROVIDER_API_KEY")
+    if !valid_env_name(name) { fail problem("--api-key-env must name an environment variable.") }
+    let key = env(name)
+    if key.is_empty() { fail problem("Provider API key is missing. Set $name or pass --api-key-env <name>.") }
+    if !safe_value(key) || key.contains("****") || key.starts_with(r"${") { fail problem("Expected an unmasked, single-line provider API key.") }
+    if req.flags.contains("--reference") {
+        let reference = r"${"
+        reference.push(name)
+        reference.push("}")
+        return reference
+    }
+    key
+}
+
+priv fn positive_limit(req: Request, flag: str) -> u64 fails { Problem } {
+    if !req.flags.contains(flag) { return 0 }
+    let text = option(req, flag, "")
+    let number = std.num.parse_u64(text) ?? 0
+    if number == 0 || number > 9_007_199_254_740_991 {
+        fail problem("$flag must be a positive integer no greater than 9007199254740991.")
+    }
+    number
+}
+
+priv fn slug_for(name: str, seed: u64) -> str {
+    let slug = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) {
+            if dash && !slug.is_empty() { slug.push_byte('-') }
+            dash = false
+            slug.push_byte(std.text.ascii_lower(c))
+        } else if c == '-' || c == '_' || c == ' ' {
+            dash = true
+        } else {
+            slug.clear()
+            break
+        }
+    }
+    if !slug.is_empty() { return slug.to_str() ?? "provider" }
+    let suffix = std.bytes.Bytes.new()
+    for i in 0..6 { suffix.push_byte(std.enc.hex_digit_lower((seed >> (4 * i)) & 15)) }
+    "provider-${suffix.to_str() ?? "custom"}"
+}
+
+priv fn unique_id(name: str, existing: std.json.Value, seed: u64) -> str {
+    let base = slug_for(name, seed)
+    let id = base.clone()
+    let used = keys(existing)
+    let suffix: u64 = 2
+    while id == "minimax" || id == "openai-codex" || id == "provider" || used.contains(id) {
+        id = "$base-$suffix"
+        suffix += 1
+    }
+    id
+}
+
+priv fn candidate(req: Request) -> std.json.Value needs { std.sys.Env } fails { Problem } {
+    let context = positive_limit(req, "--context-limit")?
+    let output = positive_limit(req, "--output-limit")?
+    let model = std.json.object()
+    model.push("reasoning", .Bool(true))
+    model.push("thinking_config", mcode.j.fields([("mode", .Str("switchable")), ("default_value", .Str("true"))]))
+    if req.flags.contains("--support-image") { model.push("capabilities", mcode.j.fields([("support_image", .Bool(true))])) }
+    if context > 0 || output > 0 { model.push("limit", limits(context, output)) }
+    let common = model.finish()
+    let models = std.json.object()
+    for id in req.models { models.push(id, common) }
+    let options = mcode.j.fields([
+        ("baseURL", .Str(option(req, "--base-url", ""))),
+        ("authMode", .Str("api-key")),
+        ("apiKey", .Str(key_from_env(req)?)),
+    ])
+    mcode.j.fields([
+        ("name", .Str(option(req, "--name", ""))),
+        ("kind", .Str("custom")),
+        ("enabled", .Bool(true)),
+        ("api", .Str(option(req, "--api-format", "anthropic-messages"))),
+        ("options", options),
+        ("models", models.finish()),
+    ])
+}

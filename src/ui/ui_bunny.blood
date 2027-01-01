@@ -1,0 +1,46 @@
+namespace mcode.ui
+
+// Bunny has one main conversation per workspace. Its chat snapshot lives
+// separately from ordinary sessions and from the durable SQLite workspace.
+priv fn opening(opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if mcode.j.flag(opts, "bunny") && mcode.j.text(opts, "session").is_empty() && !mcode.j.flag(opts, "continued") {
+        let saved = mcode.sessions.open(mcode.j.put(opts, "continued", .Bool(true)))
+        if mcode.j.text(saved, "code") != "SESSION_NOT_FOUND" { return saved }
+    }
+    mcode.sessions.open(opts)
+}
+
+priv fn reset_bunny(session: std.json.Value) -> std.json.Value {
+    let next = std.json.object()
+    for key in ["version", "id", "cwd", "createdAt", "revision", "model", "effort", "spaceId", "plan"] {
+        let value = mcode.j.get(session, key)
+        if !value.is_null() { next.push(key, value) }
+    }
+    next.push("messages", mcode.j.arr([]))
+    next.finish()
+}
+
+priv fn bunny_command(pool: mcode.jobs.Pool, mut shell: Shell, line: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Tty, std.os.Libc, std.tasks.Tasks } {
+    let opts = mcode.j.put(shell.opts, "session", mcode.j.get(shell.session, "id"))
+    let outcome = mcode.bunny.command(mut opts, line)
+    if !mcode.j.flag(outcome, "handled") { warn("Start MiniMax Code with --bunny to use this command."); return }
+    let selected = mcode.j.text(opts, "spaceId")
+    if mcode.j.flag(outcome, "reset") {
+        let next = reset_bunny(shell.session)
+        if !replace_history(mut shell, next) { return }
+        shell.ledger = mcode.runtime.ReadLedger.empty()
+        shell.parked = Parked {}
+        shell.input.history.clear()
+        shell.input.draft = ""
+        shell.started = ""
+        shell.code = 0
+    } else if selected != mcode.j.text(shell.session, "spaceId") {
+        let next = mcode.j.put(shell.session, "spaceId", .Str(selected))
+        if !replace_history(mut shell, next) { return }
+    }
+    shell.opts = move opts
+    info(mcode.j.text(outcome, "message"))
+    let prompt = mcode.j.text(outcome, "prompt")
+    if !prompt.is_empty() { turn(pool, mut shell, prompt, false) }
+}

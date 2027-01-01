@@ -1,0 +1,492 @@
+namespace mcode.runtime
+
+@derive(Copy)
+priv struct Policy {
+    enabled: bool = true
+    write: bool = false
+    shell: bool = false
+    ask_write: bool = false
+    ask_shell: bool = false
+    external: bool = false
+}
+
+priv fn is_acp(opts: std.json.Value) -> bool {
+    mcode.j.flag(opts, "acp") || mcode.j.text(opts, "outputFormat") == "acp"
+}
+
+priv fn sandboxed(opts: std.json.Value) -> bool {
+    let sandbox = mcode.j.text(opts, "sandbox")
+    !sandbox.is_empty() && sandbox != "off"
+}
+
+priv fn policy(opts: std.json.Value, can_prompt: bool) -> Policy {
+    if mcode.j.text(opts, "mode") == "lightweight" { return Policy { enabled: false } }
+    if mcode.j.flag(opts, "plan") || mcode.j.flag(opts, "review") { return Policy {} }
+    let permission = mcode.j.text(opts, "permission")
+    let writable = mcode.j.text(opts, "sandbox") != "read-only"
+    if is_acp(opts) {
+        return Policy { ask_write: writable && permission == "ask" && mcode.j.flag(opts, "acp") }
+    }
+    match permission {
+        "full" | "off" => Policy { write: writable, shell: true, external: delegate_enabled(opts) }
+        "smart" | "" => Policy { write: writable, ask_shell: can_prompt }
+        "ask" => Policy { ask_write: writable && can_prompt, ask_shell: can_prompt }
+        _ => Policy {}
+    }
+}
+
+priv fn permits(access: Policy, kind: str) -> bool {
+    if !access.enabled { return false }
+    match kind {
+        "read" => true
+        "write" => access.write || access.ask_write
+        "shell" => access.shell || access.ask_shell
+        _ => false
+    }
+}
+
+priv struct Toolbox {
+    root: str
+    access: Policy
+    definitions: Vec<std.json.Value> = []
+    skills: Vec<std.json.Value> = []
+    ptc: bool = false
+    background: bool = false
+    job_controls: Vec<str> = []
+    bunny: std.json.Value = .Null
+    bunny_names: Vec<str> = []
+    bunny_context: str = ""
+    delegation_names: Vec<str> = []
+    advisor: std.json.Value = .Null
+    web_names: Vec<str> = []
+    external_names: Vec<str> = []
+    catalog: std.json.Value = .Null
+    state: mcode.tools.State = mcode.tools.State {}
+}
+
+priv fn setup_tools(root: str, opts: std.json.Value, todos: std.json.Value, events: Timeline, guarded: bool, jobs: bool) -> Toolbox
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    let access = policy(opts, events.interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2))
+    let toolbox = Toolbox { root: root.clone(), access }
+    if !access.enabled { return toolbox }
+    mcode.tools.configure_privacy(mut toolbox.state, root, opts)
+    toolbox.state.todos = todos.clone()
+    toolbox.background = jobs && mcode.jobs.requested(opts) && !guarded && permits(access, "shell") &&
+        !mcode.j.flag(opts, "child") && !events.session.is_empty()
+    for definition in mcode.tools.schemas_with_background(toolbox.background) {
+        let name = mcode.j.text(mcode.j.get(definition, "function"), "name")
+        if permits(access, mcode.tools.policy(name)) { toolbox.definitions.push(definition.clone()) }
+    }
+    if toolbox.background {
+        for definition in mcode.jobs.schemas() {
+            let name = mcode.j.text(mcode.j.get(definition, "function"), "name")
+            if name != "task_output" && name != "task_query" && name != "task_stop" { continue }
+            toolbox.job_controls.push(move name)
+            toolbox.definitions.push(definition.clone())
+        }
+    }
+    toolbox.skills = mcode.skills.discover(opts)
+    if !toolbox.skills.is_empty() { toolbox.definitions.push(mcode.skills.schema(toolbox.skills)) }
+    if mcode.j.flag(opts, "bunny") && events.interactive && !events.session.is_empty() && delegate_enabled(opts) {
+        // Only a few public fields reach the private per-workspace store.
+        toolbox.bunny = mcode.j.fields([
+            ("bunny", .Bool(true)), ("session", .Str(events.session.clone())), ("cwd", .Str(root.clone())),
+            ("dataDir", mcode.j.get(opts, "dataDir")), ("spaceId", mcode.j.get(opts, "spaceId")),
+            ("permission", mcode.j.get(opts, "permission")),
+        ])
+        toolbox.bunny_context = mcode.bunny.context(toolbox.bunny)
+        let list = mcode.j.fields([("action", .Str("list"))])
+        for definition in mcode.bunny.schemas() {
+            let name = mcode.j.text(mcode.j.get(definition, "function"), "name")
+            if !permits(access, mcode.bunny.policy(name, list)) { continue }
+            toolbox.bunny_names.push(move name)
+            toolbox.definitions.push(definition.clone())
+        }
+    }
+    if !guarded && delegate_enabled(opts) {
+        if mcode.j.flag(opts, "ptc") && mcode.ptc.available() {
+            toolbox.ptc = true
+            toolbox.definitions.push(mcode.ptc.schema())
+        }
+        // Bind before a workspace write can change the selected advisor.
+        toolbox.advisor = mcode.delegation.resolve_advisor(opts)
+        for definition in mcode.delegation.schemas(opts) {
+            let name = mcode.j.text(mcode.j.get(definition, "function"), "name")
+            if name != "task" && name != "task_append" && name != "advisor" { continue }
+            if name == "advisor" && toolbox.advisor.is_null() { continue }
+            toolbox.delegation_names.push(move name)
+            toolbox.definitions.push(definition.clone())
+        }
+        if !toolbox.bunny.is_null() && permits(access, "write") && toolbox.delegation_names.contains("task") {
+            toolbox.bunny_names.push("assignment_create")
+            toolbox.definitions.push(mcode.bunny.assignment_schema())
+        }
+    }
+    if access.external {
+        for definition in mcode.web.schemas() {
+            let name = mcode.j.text(mcode.j.get(definition, "function"), "name")
+            if name != "web_fetch" && name != "web_search" { continue }
+            toolbox.web_names.push(move name)
+            toolbox.definitions.push(definition.clone())
+        }
+        let budget = Budget { timer: events.timer, timeout: mcode.j.num(opts, "timeoutMs") }
+        if expired(budget) || std.tasks.scope_cancelled() { return toolbox }
+        toolbox.catalog = mcode.mcp.discover(bounded_settings(opts, budget))
+        for definition in mcode.j.list(mcode.j.get(toolbox.catalog, "tools")) {
+            let name = mcode.j.text(mcode.j.get(definition, "function"), "name")
+            let generic = name == "tool_search" || name == "mcp_invoke"
+            if (!generic && !name.starts_with("mcp__")) || toolbox.external_names.contains(name) { continue }
+            toolbox.external_names.push(move name)
+            toolbox.definitions.push(definition.clone())
+        }
+    }
+    toolbox
+}
+
+priv fn rejected(message: str) -> std.json.Value {
+    mcode.j.fields([("content", .Str(message.clone())), ("isError", .Bool(true))])
+}
+
+priv fn quoted(text: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    std.json.push_str_with(mut safe, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    safe.to_str() ?? ""
+}
+
+// Switch briefly to noncanonical input so a partially typed "yes", as well
+// as complete pasted lines, can be discarded before showing a new action.
+priv fn discard_typeahead() -> bool needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let saved = std.sys.Tty.raw_mode(fd) catch { std.sys.IoError { .. } => return false }
+    let pending = std.bytes.Bytes.new()
+    let clear = loop {
+        let ready = std.os.term_poll(0, 1, 0)
+        if ready == 0 { break true }
+        if ready < 0 || pending.len() >= 65536 { break false }
+        let n = std.sys.Stdio.read_in_max(mut pending, 4096) ?? 0
+        if n == 0 { break false }
+    }
+    std.sys.Tty.restore(fd, saved) catch { std.sys.IoError { .. } => return false }
+    clear
+}
+
+pub fn approve_tty(name: str, args: std.json.Value, root: str, remaining_ms: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
+    let budget = Budget { timer: std.time.Timer.start(), timeout: remaining_ms }
+    terminal_approval(name, args, root, budget, true)
+}
+
+priv fn terminal_approval(name: str, args: std.json.Value, root: str, budget: Budget, poll: bool) -> bool
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return false }
+    // Never truncate an approval, execute only the arguments the user saw.
+    let action = quoted(args.encode())
+    if action.is_empty() || action.len() > 32768 {
+        std.sys.Stdio.eprintln("Refusing a tool request too large to preview safely.")
+        return false
+    }
+    let question = "Allow ${quoted(name)} in ${quoted(root)}?\n$action\nApprove once [y/N] "
+    if poll && !discard_typeahead() { return false }
+    if expired(budget) || std.tasks.scope_cancelled() { return false }
+    std.sys.Stdio.write_err_bytes(question) catch { std.sys.IoError { .. } => return false }
+    let response = std.bytes.Bytes.new()
+    while response.len() < 128 {
+        if std.tasks.scope_cancelled() || expired(budget) { return false }
+        if poll {
+            let time = remaining(budget)
+            let wait: i32 = if time == 0 { 100 } else { std.num.min<u64>(time, 100).to_i32() }
+            let ready = std.os.term_poll(0, 1, wait)
+            if ready < 0 { return false }
+            if ready == 0 { continue }
+        }
+        let n = std.sys.Stdio.read_in_max(mut response, 1) ?? 0
+        if n == 0 { return false }
+        if response.view_of()[response.len() - 1] == '\n' {
+            let answer = std.text.ascii_lower_str((response.to_str() ?? "").trim())
+            return answer == "y" || answer == "yes"
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Budget {
+    timer: std.time.Timer
+    timeout: u64
+}
+
+priv fn expired(budget: Budget) -> bool needs { std.sys.Clock } {
+    budget.timeout != 0 && budget.timer.elapsed_ms() >= budget.timeout
+}
+
+priv fn remaining(budget: Budget) -> u64 needs { std.sys.Clock } {
+    if budget.timeout == 0 { return 0 }
+    let elapsed = budget.timer.elapsed_ms()
+    if elapsed >= budget.timeout { return 1 }
+    budget.timeout - elapsed
+}
+
+priv fn eligible_approval(name: str, opts: std.json.Value) -> bool {
+    !is_acp(opts) || name == "write" || name == "edit"
+}
+
+priv fn authorize(access: Policy, kind: str, id: str, name: str, args: std.json.Value, opts: std.json.Value,
+    budget: Budget, approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() || expired(budget) { return rejected("Turn interrupted before tool execution.") }
+    if !permits(access, kind) {
+        return rejected("Permission denied: $name is unavailable in this mode.")
+    }
+    let ask = (kind == "shell" && access.ask_shell) || (kind == "write" && access.ask_write)
+    if ask {
+        let accepted = eligible_approval(name, opts) && approve(id, name, args, remaining(budget))
+        if !accepted { return rejected("The user denied this tool request.") }
+    }
+    if std.tasks.scope_cancelled() { return rejected("Turn cancelled while waiting for permission.") }
+    if expired(budget) { return rejected("Turn timed out while waiting for permission.") }
+    .Null
+}
+
+priv fn dispatch(mut tools: Toolbox, id: str, name: str, args: std.json.Value, opts: std.json.Value,
+    budget: Budget, jobs: mcode.jobs.Pool, owner: str, approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !args.is_object() { return rejected("Tool arguments must be a JSON object.") }
+    if std.tasks.scope_cancelled() { return rejected("Turn cancelled before this tool could run.") }
+    if expired(budget) { return rejected("Turn timed out before this tool could run.") }
+    if tools.background && tools.job_controls.contains(name) {
+        return mcode.jobs.control(jobs, owner, name, args, remaining(budget))
+    }
+    if name == "skill" && tools.access.enabled && !tools.skills.is_empty() {
+        return mcode.skills.execute(tools.skills, args)
+    }
+    if name == "run_code" && tools.ptc {
+        // A program cannot inherit smart write access or an approval for a
+        // different call. The PTC engine additionally allowlists every child.
+        let permission = if tools.access.external { "full" } else { "read" }
+        tools.state.timeout_ms = remaining(budget)
+        return mcode.ptc.execute(mut tools.state, bounded_settings(opts, budget), args, permission)
+    }
+    let bunny = tools.bunny_names.contains(name)
+    let kind = if bunny { mcode.bunny.policy(name, args) } else { mcode.tools.policy(name) }
+    if kind == "unknown" {
+        if tools.access.external && tools.web_names.contains(name) {
+            return mcode.web.execute(name, args, bounded_settings(opts, budget))
+        }
+        if tools.access.external && tools.external_names.contains(name) {
+            return mcode.mcp.execute(tools.catalog, name, args, bounded_settings(opts, budget))
+        }
+        return rejected("Unknown tool: $name")
+    }
+    let background = kind == "shell" && mcode.j.flag(args, "run_in_background")
+    if background && !tools.background { return rejected("Background shell execution is unavailable.") }
+    // Capture only file mutations which can actually reach the user. Recheck
+    // the same target on the executor's open descriptors after the prompt.
+    let bind = !bunny && kind == "write" && tools.access.ask_write &&
+        permits(tools.access, kind) && eligible_approval(name, opts)
+    let target = if bind {
+        tools.state.timeout_ms = remaining(budget)
+        mcode.tools.approval_target(tools.state, tools.root, name, args)
+    } else { std.json.Value.Null }
+    if mcode.j.flag(target, "isError") { return target }
+    let refusal = authorize(tools.access, kind, id, name, args, opts, budget, approve)
+    if !refusal.is_null() { return refusal }
+    if bunny { return mcode.bunny.execute(name, args, tools.bunny) }
+    let permission = match kind {
+        "shell" => "full"
+        "write" => "write"
+        _ => "read"
+    }
+    tools.state.timeout_ms = remaining(budget)
+    if bind {
+        return mcode.tools.execute_approved(mut tools.state, tools.root, name, args, permission, target)
+    }
+    if background {
+        return mcode.jobs.start(jobs, owner, tools.root, tools.state, args, permission)
+    }
+    // The executor validates the original timeout first, then caps it with
+    // state.timeout_ms. Never turn malformed arguments into a runnable command.
+    mcode.tools.execute_with(mut tools.state, tools.root, name, args, permission)
+}
+
+priv fn call_tool(mut turn: Turn, mut events: Timeline, call: std.json.Value, opts: std.json.Value,
+    config: std.json.Value, history: Vec<std.json.Value>, jobs: mcode.jobs.Pool,
+    approve: (str, str, std.json.Value, u64) -> bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    let function = mcode.j.get(call, "function")
+    let name = mcode.j.text(function, "name")
+    let raw = mcode.j.get(function, "arguments")
+    let args = if raw.is_str() { mcode.j.parse(mcode.j.strval(raw)) } else { raw.clone() }
+    let id = mcode.j.text(call, "id")
+    if turn.end_turn {
+        return tool_reply(id, true, "Error: An earlier tool ended this turn.")
+    }
+    let info = mcode.j.fields([("id", .Str(id.clone())), ("name", .Str(name.clone()))])
+    if events.stream {
+        let loading = mcode.j.put(info, "status", mcode.j.n(4))
+        // Match MCode's identity, arguments, pending and running snapshots.
+        tool_event(mut events, loading, "item.started")
+        tool_event(mut events, loading, "item.updated")
+        tool_event(mut events, mcode.j.put(info, "status", mcode.j.n(5)), "item.updated")
+        info = mcode.j.put(info, "input", args)
+        let proposed = preview(name, args, "proposed")
+        if proposed.is_object() { info = mcode.j.put(info, "structuredPreview", proposed) }
+        tool_event(mut events, mcode.j.put(info, "status", mcode.j.n(1)), "item.updated")
+    }
+    if events.interactive {
+        std.sys.Stdio.eprintln(mcode.ui.tool_summary(name, args))
+    }
+    let before = if events.io_error == 0 {
+        tool_hook(turn, "PreToolUse", id, name, args, .Null)
+    } else { std.json.Value.Null }
+    let blocked = mcode.j.flag(before, "blocked")
+    let result = if events.io_error != 0 || std.tasks.scope_cancelled() {
+        rejected("Turn interrupted before tool execution.")
+    } else if blocked {
+        rejected(mcode.j.text(before, "reason"))
+    } else if name == "assignment_create" && turn.tools.bunny_names.contains(name) {
+        let refusal = authorize(turn.tools.access, "write", id, name, args, opts, turn.budget, approve)
+        if !refusal.is_null() {
+            refusal
+        } else {
+            // Reserve an idempotent assignment before creating a child. The
+            // normal task path charges steps only if the child actually runs.
+            let coordinator = turn.tools.bunny.clone()
+            mcode.bunny.assign(args, coordinator) { task =>
+                delegate(mut turn, "assignment_create", task, opts, config, history, events.session)
+            }
+        }
+    } else if turn.tools.delegation_names.contains(name) {
+        delegate(mut turn, name, args, opts, config, history, events.session)
+    } else {
+        dispatch(mut turn.tools, id, name, args, opts, turn.budget, jobs, events.session, approve)
+    }
+    let after = if !blocked && events.io_error == 0 {
+        tool_hook(turn, "PostToolUse", id, name, args, result)
+    } else { std.json.Value.Null }
+    turn.meter.calls += 1
+    if name == "advisor" && turn.tools.delegation_names.contains(name) {
+        let facts = mcode.j.get(result, "advisor")
+        if facts.is_object() { info = mcode.j.put(info, "advisor", facts) }
+        let consultation = mcode.j.put(facts, "toolCallId", .Str(id.clone()))
+        consultation = mcode.j.put(consultation, "stepNumber", mcode.j.n(turn.meter.main_steps))
+        consultation = mcode.j.put(consultation, "toolCallNumber", mcode.j.n(turn.meter.calls))
+        turn.meter.consultations.push(move consultation)
+    }
+    let failed = mcode.j.flag(result, "isError")
+    let content = mcode.j.text(result, "content")
+    if !failed && turn.tools.bunny_names.contains(name) && mcode.j.flag(result, "endTurn") {
+        turn.end_turn = true
+    }
+    if events.stream {
+        let status: u64 = if failed { 3 } else { 2 }
+        let done = mcode.j.put(info, "status", mcode.j.n(status))
+        let part = mcode.j.fields([("type", .Str("text")), ("text", .Str(content.clone()))])
+        let output = mcode.j.fields([
+            ("content", mcode.j.arr([part])),
+            ("details", result.get("details") ?? mcode.j.obj()),
+        ])
+        done = mcode.j.put(done, "output", output)
+        let applied = preview(name, args, if failed { "not-applied" } else { "applied" })
+        if applied.is_object() { done = mcode.j.put(done, "structuredPreview", applied) }
+        tool_event(mut events, done, "item.updated")
+        tool_event(mut events, done, "item.completed")
+    } else if events.interactive && failed {
+        std.sys.Stdio.eprintln("    ${quoted(abbreviated(content, 240))}")
+    }
+    let rendered = tool_text(name, failed, content)
+    tool_reply(id, failed, include_feedback(rendered, before, after))
+}
+
+priv fn tool_text(name: str, failed: bool, content: str) -> str {
+    // Programmatic tool errors already carry a machine-readable envelope.
+    let envelope = name == "run_code" && (content.starts_with("<ptc_error") || content.starts_with("<ptc_console>"))
+    if failed && !envelope && !content.starts_with("Error:") { "Error: $content" } else { content.clone() }
+}
+
+priv fn tool_reply(id: str, failed: bool, answer: str) -> std.json.Value {
+    mcode.j.fields([
+        ("role", .Str("tool")), ("tool_call_id", .Str(id.clone())), ("content", .Str(answer.clone())), ("is_error", .Bool(failed)),
+    ])
+}
+
+
+priv fn preview(name: str, args: std.json.Value, state: str) -> std.json.Value {
+    let block = std.json.object()
+    if name == "write" {
+        let text = mcode.j.text(args, "content")
+        block.push("kind", .Str("file"))
+        block.push("path", mcode.j.get(args, "path"))
+        block.push("content", .Str(abbreviated(text, 4096)))
+        block.push("lineCount", mcode.j.n(text.split("\n").len()))
+        block.push("truncated", .Bool(text.len() > 4096))
+    } else if name == "edit" {
+        let before = mcode.j.text(args, "old_string")
+        let after = mcode.j.text(args, "new_string")
+        let removed = abbreviated(before, 2048).replace("\n", "\n- ")
+        let added = abbreviated(after, 2048).replace("\n", "\n+ ")
+        block.push("kind", .Str("diff"))
+        block.push("path", mcode.j.get(args, "file_path"))
+        block.push("diff", .Str("- $removed\n+ $added"))
+        block.push("addedLines", mcode.j.n(after.split("\n").len()))
+        block.push("removedLines", mcode.j.n(before.split("\n").len()))
+        block.push("truncated", .Bool(before.len() > 2048 || after.len() > 2048))
+    } else {
+        return .Null
+    }
+    mcode.j.fields([
+        ("schemaVersion", mcode.j.n(1)),
+        ("state", .Str(state.clone())),
+        ("blocks", mcode.j.arr([block.finish()])),
+    ])
+}
+
+priv fn delegate_enabled(opts: std.json.Value) -> bool {
+    !mcode.j.flag(opts, "noDelegation") && !mcode.j.flag(opts, "child") && !mcode.j.flag(opts, "plan") &&
+        !mcode.j.flag(opts, "review") && !mcode.j.flag(opts, "sideConversation") &&
+        !is_acp(opts) && !sandboxed(opts) &&
+        mcode.j.text(opts, "mode") != "lightweight"
+}
+
+// The advisor gets the committed transcript before the current group, never
+// a pending tool call without its matching replies or the host's system text.
+priv fn committed_history(history: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let end = history.len()
+    while end > 1 && mcode.j.text(history[end - 1], "role") == "tool" { end -= 1 }
+    if end > 1 && mcode.j.text(history[end - 1], "role") == "assistant" { end -= 1 }
+    if end <= 1 { return [] }
+    history.slice(1, end)
+}
+
+priv fn delegate(mut turn: Turn, name: str, args: std.json.Value, opts: std.json.Value,
+    config: std.json.Value, history: Vec<std.json.Value>, session_id: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    if !delegate_enabled(opts) || !args.is_object() || expired(turn.budget) {
+        return rejected("Delegation is unavailable in this turn.")
+    }
+    if turn.children >= 4 { return rejected("This turn has used its four child calls.") }
+    if turn.limit - turn.steps < 2 { return rejected("Not enough steps remain for a child and a final answer.") }
+    let time = remaining(turn.budget)
+    let timeout: u64 = if time == 0 { 120000 } else { std.num.min(time, 120000) }
+    let cap = std.num.min<u64>(turn.limit - turn.steps - 1, 8)
+    let bounded = mcode.j.put(opts, "timeoutMs", mcode.j.n(timeout))
+    bounded = mcode.j.put(bounded, "maxSteps", mcode.j.n(cap))
+    bounded = mcode.j.put(bounded, "sessionId", .Str(session_id.clone()))
+    bounded = mcode.j.put(bounded, "workspaceIdentity", .Str(turn.tools.state.workspace_identity.clone()))
+    let context: Vec<std.json.Value> = []
+    if name == "advisor" {
+        bounded = mcode.j.put(bounded, "advisorBinding", turn.tools.advisor)
+        context = committed_history(history)
+    }
+    turn.children += 1
+    let response = if name == "assignment_create" {
+        // Assignment children are managed by Bunny, outside direct task follow-ups.
+        let private = mcode.delegation.Registry.empty()
+        mcode.delegation.execute(mut private, "task", args, bounded, config, context)
+    } else {
+        mcode.delegation.execute(mut turn.agents, name, args, bounded, config, context)
+    }
+    turn.steps += std.num.min(cap, mcode.j.num(response, "steps"))
+    // Children consume the shared step budget. Their separate conversations
+    // and advisor consultations do not contribute to main-model token totals.
+    response
+}

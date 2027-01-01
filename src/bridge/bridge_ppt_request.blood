@@ -1,0 +1,136 @@
+namespace mcode.bridge
+
+priv fn has(value: std.json.Value, field: str) -> bool {
+    value.get_view(field).is_some()
+}
+
+// JavaScript accepts 1.0 and 1e0 as integers. Use an out-of-range sentinel
+// for missing fields, wrong types, nonintegers and numbers that may round.
+priv fn integer(value: std.json.Value) -> u64 {
+    let n = value.as_f64() ?? return std.u64.MAX
+    if n < 0.0 || n > 9007199254740991.0 { return std.u64.MAX }
+    let whole = n.to_u64()
+    if whole.to_f64() == n { whole } else { std.u64.MAX }
+}
+
+priv fn bounded(value: std.json.Value, max_units: u64, blank: bool) -> bool {
+    let .Some(s) = value.as_str_view() else { return false }
+    if s.len() > max_units * 3 { return false }
+    let content = blank
+    // The reference bounds strings in UTF-16 code units.
+    let units: u64 = 0
+    for ch in s.chars() {
+        // ECMAScript trim includes the byte order mark and excludes U+0085.
+        if ch == 133 || (ch != 65279 && !std.text.is_whitespace(std.text.Char(ch))) { content = true }
+        units += if ch > 65535 { 2 } else { 1 }
+        if units > max_units { return false }
+    }
+    content
+}
+
+priv fn allowed_fields(obj: std.json.Value, allowed: Vec<str>, message: str) fails { Issue } {
+    let .Object { keys, .. } = obj else { fail problem("Expected an object") }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !allowed.contains(key) { fail problem(message) }
+        if seen.contains(key) { fail problem("Duplicate JSON field") }
+        seen.push(key.clone())
+    }
+}
+
+priv fn manifest(pages: std.json.Value) fails { Issue } {
+    if !pages.is_array() || pages.len() == 0 || pages.len() > 200 {
+        fail problem("Expected a bounded complete page manifest")
+    }
+    let ids: Vec<str> = []
+    let slides: Vec<u64> = []
+    for i in 0..pages.len() {
+        let .Some(page) = pages.at_view(i) else { fail problem("Invalid page") }
+        if !page.is_object() { fail problem("Invalid page") }
+        allowed_fields(page, ["pageId", "sourceSlide", "title", "contentState"], "Unknown page field")?
+        let slide = integer(mcode.j.get(page, "sourceSlide"))
+        let state = mcode.j.text(page, "contentState")
+        if !bounded(mcode.j.get(page, "pageId"), 256, false) || slide == 0 || slide == std.u64.MAX ||
+            (state != "ready" && state != "draft") ||
+            (has(page, "title") && !bounded(mcode.j.get(page, "title"), 1024, true)) {
+            fail problem("Invalid page metadata")
+        }
+        let id = mcode.j.text(page, "pageId")
+        if ids.contains(id) || slides.contains(slide) { fail problem("Duplicate page identity or source slide") }
+        ids.push(id.clone())
+        slides.push(slide)
+    }
+}
+
+priv fn start_mode(request: std.json.Value) fails { Issue } {
+    let modes: u64 = 0
+    for field in ["artifactKey", "artifactId", "adoptArtifactId"] {
+        if has(request, field) { modes += 1 }
+    }
+    if modes != 1 { fail problem("Choose initial creation, revision or adoption") }
+    if has(request, "artifactId") && !has(request, "previousGenerationId") {
+        fail problem("Revision requires previousGenerationId")
+    }
+    if has(request, "adoptArtifactId") &&
+        (!has(request, "expectedGenerationId") || !has(request, "expectedRevision")) {
+        fail problem("Adoption requires expected generation and revision")
+    }
+}
+
+// Validate the v1 publication contract before reading any connection token.
+// The client forwards a normalized pptx path and leaves opening the deck to Desktop.
+priv fn validate_request(request: std.json.Value) fails { Issue } {
+    let text = ["requestId", "artifactKey", "title", "artifactId", "generationId",
+        "previousGenerationId", "fromSnapshotId", "adoptArtifactId", "expectedGenerationId",
+        "pptx", "phase", "message", "snapshotId", "queryRequestId"]
+    let counts = ["expectedPages", "expectedRevision", "baseRevision", "eventCursor"]
+    let fields: Vec<str> = ["schema", "action", "aspectRatio", "pages"]
+    for field in text { fields.push(field.clone()) }
+    for field in counts { fields.push(field.clone()) }
+    allowed_fields(request, fields, "Unknown request field")?
+    let action = mcode.j.text(request, "action")
+    let write = match action {
+        "start" | "publish" | "progress" | "complete" | "cancel" => true,
+        "capabilities" | "status" | "list" | "events" => false,
+        _ => fail problem("Unknown preview action"),
+    }
+    if mcode.j.text(request, "schema") != "minimax.ppt-preview.${action}.v1" {
+        fail problem("Unsupported PPT preview schema")
+    }
+    for field in text {
+        if has(request, field) && !bounded(mcode.j.get(request, field), 4096, false) {
+            fail problem("Expected a nonempty bounded string")
+        }
+    }
+    for field in counts {
+        if has(request, field) && integer(mcode.j.get(request, field)) == std.u64.MAX {
+            fail problem("Expected a nonnegative integer")
+        }
+    }
+    if has(request, "aspectRatio") {
+        let ratio = mcode.j.get(request, "aspectRatio").as_f64() ?? 0.0
+        if ratio < 0.25 || ratio > 4.0 { fail problem("Invalid aspect ratio") }
+    }
+    if has(request, "expectedPages") && integer(mcode.j.get(request, "expectedPages")) > 200 {
+        fail problem("Too many pages")
+    }
+    if !write { return }
+    if !has(request, "requestId") { fail problem("Write requests require requestId") }
+    if action == "start" {
+        start_mode(request)?
+        return
+    }
+    if !has(request, "artifactId") || !has(request, "generationId") {
+        fail problem("artifactId and generationId are required")
+    }
+    if action == "publish" {
+        if !has(request, "pptx") || !has(request, "baseRevision") {
+            fail problem("publish requires pptx and baseRevision")
+        }
+        manifest(mcode.j.get(request, "pages"))?
+    }
+    if action == "complete" && (!has(request, "snapshotId") || !has(request, "expectedRevision")) {
+        fail problem("complete requires snapshotId and expectedRevision")
+    }
+}

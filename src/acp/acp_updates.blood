@@ -1,0 +1,164 @@
+namespace mcode.acp
+
+priv fn text_block(value: str) -> std.json.Value {
+    mcode.j.fields([("type", .Str("text")), ("text", .Str(value.clone()))])
+}
+
+priv fn message_chunk(kind: str, id: str, content: std.json.Value) -> std.json.Value {
+    let update = std.json.object()
+    update.push("sessionUpdate", .Str(kind.clone()))
+    if !id.is_empty() { update.push("messageId", .Str(id.clone())) }
+    update.push("content", content)
+    update.finish()
+}
+
+priv fn tool_kind(name: str) -> str {
+    let key = std.text.ascii_lower_str(name)
+    if key.contains("read") || key.contains("view") { return "read" }
+    if key.contains("edit") || key.contains("write") || key.contains("patch") { return "edit" }
+    if key.contains("delete") || key.contains("remove") { return "delete" }
+    if key.contains("rename") || key.contains("move") { return "move" }
+    if key.contains("grep") || key.contains("search") || key.contains("find") || key.contains("glob") { return "search" }
+    if key.contains("fetch") || key.contains("web") || key.contains("http") { return "fetch" }
+    if key.contains("think") || key.contains("plan") { return "think" }
+    if key.contains("bash") || key.contains("shell") || key.contains("exec") { return "execute" }
+    "other"
+}
+
+priv fn tool_update(id: str, name: str, status: str, initial: bool, input: std.json.Value, output: std.json.Value) -> std.json.Value {
+    let update = std.json.object()
+    update.push("sessionUpdate", .Str(if initial { "tool_call" } else { "tool_call_update" }))
+    update.push("toolCallId", .Str(id.clone()))
+    update.push("status", .Str(status.clone()))
+    if initial {
+        update.push("title", .Str(name.clone()))
+        update.push("name", .Str(name.clone()))
+        update.push("kind", .Str(tool_kind(name)))
+    }
+    if input.is_object() {
+        update.push("rawInput", input)
+        for key in ["path", "filePath", "file_path"] {
+            let path = mcode.j.text(input, key)
+            if std.path.is_abs(path) {
+                update.push("locations", mcode.j.arr([mcode.j.fields([("path", .Str(path))])]))
+                break
+            }
+        }
+    }
+    if output.is_object() {
+        update.push("rawOutput", output)
+        let content: Vec<std.json.Value> = []
+        for part in mcode.j.list(mcode.j.get(output, "content")) {
+            if mcode.j.text(part, "type") == "text" {
+                content.push(mcode.j.fields([("type", .Str("content")), ("content", part.clone())]))
+            }
+        }
+        if !content.is_empty() { update.push("content", mcode.j.arr(content)) }
+    }
+    update.finish()
+}
+
+// The runtime's terminal item repeats the complete accumulated text, and it
+// reports a tool's final status twice. Project each change exactly once.
+priv fn project(msg: std.json.Value) -> std.json.Value {
+    let kind = mcode.j.text(msg, "type")
+    if !kind.starts_with("item.") { return .Null }
+    let item = mcode.j.get(msg, "item")
+    let id = mcode.j.text(item, "id")
+    let item_type = mcode.j.text(item, "type")
+    if item_type == "agent_message" || item_type == "reasoning" {
+        let delta = mcode.j.text(item, "contentDelta")
+        if delta.is_empty() || kind == "item.completed" { return .Null }
+        let channel = if item_type == "reasoning" { "agent_thought_chunk" } else { "agent_message_chunk" }
+        return message_chunk(channel, id, text_block(delta))
+    }
+    if item_type != "tool_call" || id.is_empty() { return .Null }
+    let call = mcode.j.get(item, "toolCall")
+    let state = match mcode.j.num(call, "status") {
+        4 if kind == "item.started" => "pending"
+        1 if kind == "item.updated" => "in_progress"
+        2 if kind == "item.completed" => "completed"
+        3 if kind == "item.completed" => "failed"
+        _ => return .Null
+    }
+    tool_update(id, mcode.j.text(call, "name"), state, kind == "item.started", mcode.j.get(call, "input"), mcode.j.get(call, "output"))
+}
+
+// Invoked directly by mcode.runtime while outputFormat is "acp". A failed
+// writer is reported by the dispatcher on the final response for this turn.
+pub fn event(msg: std.json.Value) needs { std.sys.Stdio } {
+    if std.tasks.scope_cancelled() { return }
+    let update = project(msg)
+    if update.is_null() { return }
+    let sid = mcode.j.text(msg, "sessionId")
+    if sid.is_empty() { return }
+    notify(sid, update) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn history_image(part: std.json.Value) -> std.json.Value {
+    let url = mcode.j.text(mcode.j.get(part, "image_url"), "url")
+    if url.starts_with("data:image/") && url.len() < 14_000_000 {
+        let cut = url.find(";base64,") ?? url.len()
+        if cut < url.len() && image_type(url[5..cut]) {
+            return mcode.j.fields([
+                ("type", .Str("image")), ("mimeType", .Str(url[5..cut].clone())),
+                ("data", .Str(url[cut + 8..url.len()].clone())),
+            ])
+        }
+    }
+    text_block("[Image]")
+}
+
+priv fn history_message(sid: str, message: std.json.Value)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let role = mcode.j.text(message, "role")
+    let id = mcode.j.text(message, "id")
+    let content = mcode.j.get(message, "content")
+    if role == "tool" {
+        let call_id = mcode.j.text(message, "tool_call_id")
+        if call_id.is_empty() { return }
+        let text = mcode.j.strval(content)
+        let failed = match mcode.j.get(message, "is_error") {
+            .Bool(value) => value
+            _ => text.starts_with("Error: ")
+        }
+        let status = if failed { "failed" } else { "completed" }
+        let output = mcode.j.fields([("content", mcode.j.arr([text_block(text)]))])
+        notify(sid, tool_update(call_id, "", status, false, .Null, output))?
+        return
+    }
+    if role != "user" && role != "assistant" { return }
+    if role == "assistant" {
+        let reasoning = mcode.j.text(message, "reasoning_content")
+        if !reasoning.is_empty() { notify(sid, message_chunk("agent_thought_chunk", id, text_block(reasoning)))? }
+    }
+    let channel = if role == "user" { "user_message_chunk" } else { "agent_message_chunk" }
+    if content.is_str() && !mcode.j.strval(content).is_empty() {
+        notify(sid, message_chunk(channel, id, text_block(mcode.j.strval(content))))?
+    }
+    for part in mcode.j.list(content) {
+        let block = match mcode.j.text(part, "type") {
+            "text" => text_block(mcode.j.text(part, "text"))
+            "image_url" => history_image(part)
+            _ => text_block("[Attachment]")
+        }
+        notify(sid, message_chunk(channel, id, block))?
+    }
+    if role == "assistant" {
+        for call in mcode.j.list(mcode.j.get(message, "tool_calls")) {
+            let call_id = mcode.j.text(call, "id")
+            if call_id.is_empty() { continue }
+            let function = mcode.j.get(call, "function")
+            let raw = mcode.j.get(function, "arguments")
+            let args = if raw.is_str() { mcode.j.parse(mcode.j.strval(raw)) } else { raw }
+            notify(sid, tool_update(call_id, mcode.j.text(function, "name"), "in_progress", true, args, .Null))?
+        }
+    }
+}
+
+priv fn replay(sid: str, record: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(messages) = record.get_view("messages") else { return }
+    for i in 0..messages.len() {
+        if messages.at_view(i) is .Some(message) { history_message(sid, message)? }
+    }
+}

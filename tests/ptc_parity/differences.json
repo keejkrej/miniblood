@@ -1,0 +1,82 @@
+{
+  "catalog.guest": {
+    "native": [
+      "read",
+      "glob",
+      "grep",
+      "ls"
+    ],
+    "reason": "The native guest exposes ls and read-only search. It cannot run other programs, shell commands or writes."
+  },
+  "catalog.host": {
+    "native": [
+      "read",
+      "write",
+      "edit",
+      "glob",
+      "grep",
+      "ls",
+      "todowrite",
+      "run_code",
+      "task",
+      "task_append"
+    ],
+    "reason": "Direct tools stay available for actions outside the read-only guest."
+  },
+  "failed.read": {
+    "native": {
+      "data": {
+        "kind": "text"
+      },
+      "error": {
+        "code": "PTC_TOOL_EXECUTION_FAILED",
+        "message": "Error: File not found: missing.txt",
+        "toolCallId": "ptc-1"
+      },
+      "isError": true,
+      "output": "Error: File not found: missing.txt",
+      "status": "failed",
+      "truncation": {
+        "truncated": "unknown"
+      }
+    },
+    "reason": "The worker returns a relative filename and per-program child ID. It omits the absolute path and duplicate warning text."
+  },
+  "missing.tool": {
+    "native": "<ptc_error code=\"guest_error\">tools.does_not_exist is not a function.</ptc_error>",
+    "reason": "PsychoScript identifies the missing function by name."
+  },
+  "schema": {
+    "native": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "description": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "inputs": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "timeout_ms": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "code",
+        "description"
+      ],
+      "type": "object"
+    },
+    "reason": "The native host rejects undeclared fields and omits the empty inputs.properties map."
+  },
+  "thrown": {
+    "native": "<ptc_error code=\"guest_error\">marker oops</ptc_error>",
+    "reason": "PsychoScript preserves the thrown message without QuickJS stack frames."
+  }
+}

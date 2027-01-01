@@ -1,0 +1,155 @@
+namespace mcode.bunny
+
+priv fn assignment_fixture(id: str) -> std.json.Value {
+    let base = mcode.j.parse(r#"{
+        "title":"Inspect release notes",
+        "content":"Check the local release notes",
+        "user_words":"Can you check this release?",
+        "done_when":["Report what is missing"],
+        "agent_name":"explore",
+        "request_id":"one-request"
+    }"#)
+    mcode.j.put(base, "space", .Str(id.clone()))
+}
+
+priv fn child_report(ok: bool) -> std.json.Value {
+    let status = if ok { "succeeded" } else { "failed" }
+    let details = mcode.j.fields([
+        ("sub_session_id", .Str("child-1")), ("status", .Str(status)),
+        ("final_text", .Str("Checked notes.")), ("error_message", .Str("Out of steps.")),
+    ])
+    mcode.j.fields([("details", details), ("isError", .Bool(!ok))])
+}
+
+priv fn assignment_body(output: std.json.Value) -> std.json.Value {
+    mcode.j.parse(mcode.j.text(output, "content"))
+}
+
+test "foreground dispatch reserves request IDs, injects only the task space and records the real child result" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let space = create(opts, "Green")
+        let other = create(opts, "Red")
+        let question = mcode.j.parse(r#"{"action":"add","kind":"open_question","text":"Check notes?"}"#)
+        let one = working(opts, mcode.j.put(question, "scope", .Str("space:$space")))
+        let two = working(opts, mcode.j.put(question, "scope", .Str("space:$other")))
+        let ids = mcode.j.arr([mcode.j.get(one, "id"), mcode.j.get(two, "id"), .Str("missing")])
+        let args = mcode.j.put(assignment_fixture(space), "closes_question_ids", ids)
+        let calls: u64 = 0
+        let sent = assign(args, opts) { task =>
+            calls += 1
+            assert mcode.j.text(task, "agent_name") == "explore"
+            assert mcode.j.text(task, "prompt").contains("Green")
+            assert !mcode.j.text(task, "prompt").contains("Red")
+            assert mcode.j.text(task, "prompt").contains("Report what is missing")
+            let racing = assign(args, opts) { _child => child_report(false) }
+            assert error_code(assignment_body(racing)) == "ASSIGNMENT_PENDING"
+            child_report(true)
+        }
+        let receipt = mcode.j.get(assignment_body(sent), "result")
+        assert !mcode.j.flag(sent, "isError") && mcode.j.text(receipt, "sessionId") == "child-1"
+        assert mcode.j.text(mcode.j.get(receipt, "report"), "summary") == "Checked notes."
+        let duplicate = assign(args, opts) { _child => calls += 1; child_report(false) }
+        assert mcode.j.flag(mcode.j.get(assignment_body(duplicate), "result"), "reused")
+        let edited = mcode.j.put(args, "content", .Str("changed request"))
+        let conflict = assign(edited, opts) { _child => calls += 1; child_report(false) }
+        assert error_code(assignment_body(conflict)) == "ASSIGNMENT_REQUEST_CONFLICT"
+        assert calls == 1
+        let page = space_op(opts, "ledger_read", id_args(space))
+        let events = mcode.j.list(mcode.j.get(page, "entries"))
+        assert events.len() == 3
+        assert mcode.j.text(events[0], "action") == "task.completed"
+        assert mcode.j.text(events[1], "action") == "task.dispatched"
+        assert mcode.j.text(mcode.j.get(events[0], "payload"), "sessionId") == "child-1"
+        let active = entries(opts, mcode.j.parse(r#"{"status":"active"}"#))
+        assert mcode.j.get(active, "entries").len() == 1
+        assert mcode.j.get(mcode.j.list(mcode.j.get(active, "entries"))[0], "id") == mcode.j.get(two, "id")
+    }
+}
+
+test "assignment validation, callback rejection and failure never fabricate successful work" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let space = create(opts, "Inbox")
+        let args = assignment_fixture(space)
+        let calls: u64 = 0
+        for bad in [
+            mcode.j.put(args, "space", .Str("missing")),
+            mcode.j.put(args, "worktree", .Bool(true)),
+            mcode.j.put(args, "project", .Str("/outside")),
+            mcode.j.put(args, "executor", mcode.j.obj()),
+            mcode.j.put(args, "attachments", mcode.j.arr([.Str("../secret")])),
+            mcode.j.put(args, "done_when", mcode.j.arr([])),
+            mcode.j.put(args, "user_words", .Str(" ")),
+        ] {
+            let out = assign(bad, opts) { _child => calls += 1; child_report(true) }
+            assert mcode.j.flag(out, "isError")
+        }
+        for disabled in [
+            mcode.j.put(opts, "bunny", .Bool(false)), mcode.j.put(opts, "plan", .Bool(true)),
+            mcode.j.put(opts, "child", .Bool(true)), mcode.j.put(opts, "sideConversation", .Bool(true)),
+            mcode.j.put(opts, "noDelegation", .Bool(true)), mcode.j.put(opts, "permission", .Str("read")),
+            mcode.j.put(opts, "sandbox", .Str("read-only")),
+        ] {
+            let out = assign(args, disabled) { _child => calls += 1; child_report(true) }
+            assert mcode.j.flag(out, "isError")
+        }
+        assert calls == 0
+        let refused = assign(args, opts) { _child => mcode.j.parse(r#"{"isError":true,"content":"denied"}"#) }
+        assert error_code(assignment_body(refused)) == "ASSIGNMENT_NOT_STARTED"
+        assert mcode.j.get(space_op(opts, "ledger_read", id_args(space)), "entries").len() == 1
+        let retry = mcode.j.put(args, "request_id", .Str("another-request"))
+        let failed = assign(retry, opts) { _child => child_report(false) }
+        assert error_code(assignment_body(failed)) == "ASSIGNMENT_FAILED"
+        let events = mcode.j.list(mcode.j.get(space_op(opts, "ledger_read", id_args(space)), "entries"))
+        assert events.len() == 3
+        assert mcode.j.text(events[0], "action") == "task.failed"
+        assert mcode.j.text(mcode.j.get(events[0], "payload"), "sessionId") == "child-1"
+    }
+}
+
+test "pending assignments block only their own archive and receipts remain reusable after archival" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-bunny")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opts = test_opts(temp.path())
+        let space = create(opts, "Release")
+        let other = create(opts, "Separate")
+        let unrelated = create(opts, "Unrelated")
+        let q = mcode.j.parse(r#"{"action":"add","kind":"open_question","text":"Which build?"}"#)
+        let global_question = working(opts, q)
+        let target = working(opts, mcode.j.put(q, "scope", .Str("space:$space")))
+        let separate = working(opts, mcode.j.put(q, "scope", .Str("space:$other")))
+        let ids = mcode.j.arr([mcode.j.get(global_question, "id"), mcode.j.get(target, "id"), mcode.j.get(separate, "id")])
+        let args = mcode.j.put(assignment_fixture(space), "closes_question_ids", ids)
+        let calls: u64 = 0
+        let sent = assign(args, opts) { _task =>
+            calls += 1
+            let blocked = invoke(opts, "bunny_task_space_delete", id_args(space))
+            assert error_code(blocked) == "ASSIGNMENT_PENDING"
+            assert mcode.j.text(space_op(opts, "delete", id_args(unrelated)), "deletedSpaceId") == unrelated
+            assert mcode.j.get(space_op(opts, "ledger_read", id_args(space)), "entries").len() == 1
+            assert mcode.j.get(entries(opts, mcode.j.parse(r#"{"status":"active"}"#)), "entries").len() == 3
+            child_report(true)
+        }
+        assert mcode.j.flag(assignment_body(sent), "ok")
+        let active = entries(opts, mcode.j.parse(r#"{"status":"active"}"#))
+        assert mcode.j.get(active, "entries").len() == 1
+        assert mcode.j.get(mcode.j.list(mcode.j.get(active, "entries"))[0], "id") == mcode.j.get(separate, "id")
+        let done = entries(opts, mcode.j.parse(r#"{"status":"done"}"#))
+        assert mcode.j.get(done, "entries").len() == 2
+        assert mcode.j.text(space_op(opts, "delete", id_args(space)), "deletedSpaceId") == space
+        let replay = assign(args, opts) { _task => calls += 1; child_report(false) }
+        let receipt = mcode.j.get(assignment_body(replay), "result")
+        assert mcode.j.flag(receipt, "reused") && mcode.j.text(receipt, "sessionId") == "child-1"
+        assert mcode.j.get(entries(opts, mcode.j.obj()), "revision") == mcode.j.get(done, "revision")
+        let fresh = mcode.j.put(args, "request_id", .Str("second"))
+        let refused = assign(fresh, opts) { _task => calls += 1; child_report(true) }
+        assert error_code(assignment_body(refused)) == "NOT_FOUND"
+        assert calls == 1
+    }
+}

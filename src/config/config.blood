@@ -1,0 +1,205 @@
+namespace mcode.config
+
+priv struct Problem {
+    message: str,
+    code: str = "CONFIG_SECTION_INVALID",
+}
+
+priv fn problem(message: str) -> Problem {
+    Problem { message: message.clone() }
+}
+
+priv fn report(issue: Problem) -> std.json.Value {
+    mcode.j.fields([("error", .Str(issue.message.clone())), ("code", .Str(issue.code.clone()))])
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim()
+}
+
+priv fn first(items: Vec<str>) -> str {
+    for s in items { if !s.trim().is_empty() { return s.trim() } }
+    ""
+}
+
+priv fn valid_profile(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    if name.contains("..") || name.ends_with(".") { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' { return false }
+    }
+    let stem = std.text.ascii_lower_str(name.split(".")[0])
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let last = stem.byte(3)
+        if last >= '1' && last <= '9' { return false }
+    }
+    true
+}
+
+priv fn home() -> str needs { std.sys.Env } {
+    first([env("HOME"), env("USERPROFILE")])
+}
+
+/// Resolve the same profile directory for configuration, sessions and tools.
+/// An explicit data-directory override is the directory itself, without a suffix.
+pub fn data_dir(opts: std.json.Value) -> str needs { std.sys.Env } {
+    let explicit = mcode.j.text(opts, "profile")
+    let profile = if explicit.is_empty() { std.sys.Env.var("MINIMAX_PROFILE") ?? "" } else { explicit.clone() }
+    if !profile.is_empty() && !valid_profile(profile) { return "" }
+    if explicit.is_empty() || env("__MAVIS_RUNTIME_MANAGED") != "1" {
+        let override = first([env("MINIMAX_DATA_DIR"), env("MAVIS_DATA_DIR")])
+        if !override.is_empty() { return override }
+    }
+    let base = home()
+    if base.is_empty() { return "" }
+    let leaf = if profile.is_empty() || profile == "default" { ".minimax" } else { ".minimax-$profile" }
+    std.path.join(base, leaf)
+}
+
+priv struct Profile {
+    path: str,
+    source: str,
+    present: bool = true,
+    root: std.json.Value,
+}
+
+priv fn config_path(opts: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = mcode.j.text(opts, "config").trim()
+    if !path.is_empty() {
+        if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+            let base = home()
+            if base.is_empty() { fail problem("Set HOME to use ~ in --config.") }
+            if path == "~" { return base }
+            return std.path.join(base, path[2..path.len()].clone())
+        }
+        if std.path.is_abs(path) { return path }
+        return std.path.join(mcode.j.text(opts, "cwd"), path)
+    }
+    let base = first([mcode.j.text(opts, "dataDir"), data_dir(opts)])
+    if base.is_empty() { fail problem("Invalid profile or missing HOME. Check --profile and MINIMAX_DATA_DIR.") }
+    for file in ["config.yaml", "config.yml", "config.json", "settings.json"] {
+        let candidate = std.path.join(base, file)
+        if std.sys.Fs.exists(candidate) ?? true { return candidate }
+    }
+    std.path.join(base, "config.yaml")
+}
+
+priv fn load(opts: std.json.Value) -> Profile needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    load_for(opts, false)?
+}
+
+priv fn load_for(opts: std.json.Value, read_only: bool) -> Profile needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = config_path(opts)?
+    let active = mcode.j.text(opts, "config").trim().is_empty()
+    load_path(move path, active, read_only)?
+}
+
+priv fn load_path(move path: str, active: bool, read_only: bool) -> Profile needs { std.sys.Fs } fails { Problem } {
+    if active && !(std.sys.Fs.exists(path) ?? true) {
+        return Profile { path, source: "", present: false, root: mcode.j.obj() }
+    }
+    let data = try {
+        if active {
+            let fd = open_profile(path, !read_only)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.read_regular_bounded_fd(fd, INPUT_LIMIT)?
+        } else if read_only {
+            std.sys.Fs.read_regular_bounded_nofollow(path, INPUT_LIMIT)?
+        } else {
+            std.sys.Fs.read_regular_bounded(path, INPUT_LIMIT)?
+        }
+    } catch {
+        UnsafeProfile { message } => fail Problem { message, code: "CONFIG_READ_FAILED" },
+        std.sys.IoError { .. } => fail Problem { message: "Cannot read config file $path. Expected a readable regular file up to 8 MiB. Check permissions and symbolic links.", code: "CONFIG_READ_FAILED" },
+    }
+    let source = data.to_str() catch {
+        std.Malformed { .. } => fail Problem { message: "Config must contain UTF-8 text: $path", code: "CONFIG_PARSE_FAILED" },
+    }
+    let empty = for line in source.split("\n") {
+        if !line.trim().is_empty() && !line.trim_start().starts_with("#") { break false }
+    } else { true }
+    if empty { return Profile { path, source, root: mcode.j.obj() } }
+    let root = decode_document(source) catch {
+        std.Malformed { .. } => fail Problem { message: "Config is not valid YAML: $path", code: "CONFIG_PARSE_FAILED" },
+    }
+    if !(root is .Object { .. }) { fail Problem { message: "Config root must be an object: $path", code: "CONFIG_ROOT_INVALID" } }
+    check_sections(root)?
+    Profile { path, source, root }
+}
+
+/// Read-only terminal inspection. Only copy public identifiers and fixed error
+/// codes. The resolved transport and detailed errors can contain private data.
+pub fn inspect(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let view = std.json.object()
+    let path = config_path(opts) catch {
+        Problem { code, .. } => return mcode.j.fields([("code", .Str(code))]),
+    }
+    view.push("path", .Str(path.clone()))
+    let active = mcode.j.text(opts, "config").trim().is_empty()
+    let file = load_path(move path, active, true) catch {
+        Problem { code, .. } => {
+            if code != "CONFIG_READ_FAILED" { view.push("present", .Bool(true)) }
+            view.push("code", .Str(code))
+            return view.finish()
+        },
+    }
+    view.push("present", .Bool(file.present))
+    let root = runtime_settings(file, opts)
+    view.push("customProviders", mcode.j.n(keys(mcode.j.get(root, "custom_provider")).len()))
+    match try resolve_from(root, opts) {
+        .Ok(config) => {
+            for key in ["sessionModel", "providerId", "api"] { view.push(key, mcode.j.get(config, key)) }
+        },
+        .Err(issue) => view.push("code", .Str(issue.code)),
+    }
+    view.finish()
+}
+
+priv fn check_sections(root: std.json.Value) fails { Problem } {
+    for key in ["custom_provider", "minimax_api", "provider", "defaultModelThinking"] {
+        let value = mcode.j.get(root, key)
+        if !(value is .Null) && !(value is .Object { .. }) {
+            fail problem("Config field $key must be an object.")
+        }
+    }
+    for key in ["defaultModel", "defaultModelVariant", "minimaxModelSource"] {
+        let value = mcode.j.get(root, key)
+        if !(value is .Null) && !(value is .Str { .. }) {
+            fail problem("Config field $key must be a string.")
+        }
+    }
+    let source = mcode.j.text(root, "minimaxModelSource")
+    if !source.is_empty() && source != "token_plan" && source != "minimax_api_key" {
+        fail problem("minimaxModelSource must be token_plan or minimax_api_key.")
+    }
+}
+
+priv fn keys(v: std.json.Value) -> Vec<str> {
+    if v is .Object { keys, .. } { return Vec { items: keys.clone() } }
+    []
+}
+
+priv fn enabled(v: std.json.Value) -> bool {
+    mcode.j.get(v, "enabled") != .Bool(false)
+}
+
+priv fn without(v: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+/// Only expose the skills section to filesystem discovery. A broken profile
+/// must not accidentally enable sources the user intended to turn off.
+pub fn skill_settings(opts: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(profile) = try load(opts) else {
+        return mcode.j.fields([("external", mcode.j.fields([("enabled", .Bool(false))]))])
+    }
+    mcode.j.get(profile.root, "skills")
+}

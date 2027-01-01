@@ -1,0 +1,31 @@
+MiniMax Code
+Copyright 2026 MiniMax Code
+
+This independent Blood port is based on the first-party MiniMax Code project,
+distributed under the MIT license. See LICENSE for the full text.
+
+Upstream reference (v0.9.4)
+https://github.com/MiniMax-AI/minimax-code/tree/17405ed74dc78f592f16e0e486ec6330f31879fc
+
+Blood and PsychoScript
+Copyright (c) 2026 Anomaly
+
+The CLI uses Blood 0.0.22 and its bsqlite, regex, walk, xml and yaml packages.
+The optional run_code worker uses the same Blood release and regex package
+with the pure Blood core of PsychoScript. The two projects share the MIT
+license text in support/psychoscript/LICENSE.anomaly.
+
+Blood v0.0.22
+https://github.com/anomalyco/blood/tree/0d07ddcf89721ce27cff19f8a346029fc0f28937
+
+PsychoScript core
+https://github.com/anomalyco/psychoscript/tree/bd04eeefa43ec70458a5c8a60fe2dea01a18fd16/blood/psychoscript
+
+Unicode character data and property tables
+Copyright © 1991-2026 Unicode, Inc.
+
+Blood's standard library and regex package use Unicode data. The Unicode
+License V3 text is in support/psychoscript/UNICODE-LICENSE.txt.
+
+Blood third-party notices
+https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/THIRD-PARTY-NOTICES.md

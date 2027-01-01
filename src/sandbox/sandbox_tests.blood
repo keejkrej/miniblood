@@ -1,0 +1,72 @@
+namespace mcode.sandbox
+
+test "sandbox settings require a supported explicit policy" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("MINIMAX_DATA_DIR", "/settings")
+        let opts = mcode.j.obj()
+        assert mcode.j.text(settings(opts), "mode") == "off"
+        std.sys.Fs.make_dir_all("/settings")?
+        let path = "/settings/config.yaml"
+        std.sys.write_text(path, "sandbox: { enabled: true }")?
+        assert mcode.j.text(settings(opts), "mode") == "read-only"
+        std.sys.write_text(path, "sandbox: { enabled: true, filesystem: {policy: {mode: workspace_write}} }")?
+        assert mcode.j.text(settings(opts), "mode") == "workspace-write"
+        assert mcode.j.text(settings(mcode.j.put(opts, "sandbox", .Str("off"))), "mode") == "off"
+        for raw in ["null", "true", "{enabled: 1}", "{enable: true}", "{enabled: true, filesystem: {policy: {mode: delete_guard}}}", "{enabled: true, filesystem: {denyWrite: [src]}}"] {
+            std.sys.write_text(path, "sandbox: $raw")?
+            assert !mcode.j.text(settings(opts), "error").is_empty()
+        }
+        assert !mcode.j.text(settings(mcode.j.put(opts, "sandbox", .Str("nope"))), "error").is_empty()
+    }
+}
+
+test "sandbox rejects system roots and ancestors of the home directory" {
+    for base in ["/", "/tmp", "/root", "/home/user", "/home/user/.ssh/keys", "/proc/self", "/work/../etc", "/usr/bin", "/files/profile/subdir"] {
+        assert !allowed_root(base, "/home/user", "/files/profile")
+    }
+    assert allowed_root("/home/user/project", "/home/user", "/files/profile")
+}
+
+test "sandbox wrapper pins the workspace and treats Bash as an opaque argument" {
+    let source = "/proc/123/fd/44"
+    let command = r#"echo "$HOME" > ".file"; printf '%s' '--share-net'"#
+    let host = std.sys.command("/bin/bash")
+    host.env = .Some(["PATH=/workspace", "FAKE_SECRET=do-not-forward"])
+    host.args = ["--noprofile", "--norc", "-c", command.clone()]
+    for mode in ["read-only", "workspace-write"] {
+        let wrapped_cmd = wrapped(host, mode, source, [])
+        assert wrapped_cmd.program == "/bin/bash"
+        assert wrapped_cmd.cwd == "/"
+        assert wrapped_cmd.env == .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        assert wrapped_cmd.args.contains(source)
+        assert wrapped_cmd.args.contains("--disable-userns") && wrapped_cmd.args.contains("--unshare-all")
+        assert wrapped_cmd.args.contains("--ro-bind-fd") == (mode == "read-only")
+        assert wrapped_cmd.args.contains("--bind-fd") == (mode == "workspace-write")
+        assert wrapped_cmd.args[wrapped_cmd.args.len() - 1] == command
+        assert !wrapped_cmd.args.contains("--share-net")
+    }
+}
+
+test "sandbox workspace identity follows the pinned directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("mcode-pinned-")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let workspace = open_root(root)?
+        let prepared = Prepared { cmd: std.sys.command("/bin/bash"), workspace: move workspace }
+        defer close(move prepared)
+        let stat = std.sys.Fs.stat(root)?
+        assert workspace_identity(prepared) == "${stat.dev}:${stat.inode}:${stat.inode_hi}"
+    }
+}
+
+test "sandbox master switch defaults off independently of saved filesystem mode" {
+    for pair in [("read_only", "read-only"), ("workspace_write", "workspace-write")] {
+        let policy = mcode.j.fields([("mode", .Str(pair.0.clone()))])
+        let fs = mcode.j.fields([("policy", policy)])
+        let profile = mcode.j.fields([("filesystem", fs)])
+        assert mcode.j.text(from_profile(profile), "mode") == "off"
+        assert mcode.j.text(from_profile(mcode.j.put(profile, "enabled", .Bool(false))), "mode") == "off"
+        assert mcode.j.text(from_profile(mcode.j.put(profile, "enabled", .Bool(true))), "mode") == pair.1
+    }
+}

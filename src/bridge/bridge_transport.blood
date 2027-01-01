@@ -1,0 +1,208 @@
+namespace mcode.bridge
+
+priv const DESKTOP: str = "/minimax-desktop/api/v1/"
+priv const REQUEST_ERROR: str = "DesktopService request frame must contain a valid id, method, url, and headers."
+priv const BODY_ERROR: str = "DesktopService body must be text or a base64 payload."
+priv const BASE64_ERROR: str = "DesktopService body contains invalid base64."
+
+priv fn window(value: std.json.Value) -> bool {
+    let n = integer(value)
+    n >= 1 && n <= 256
+}
+
+priv fn headers_valid(headers: std.json.Value) -> bool {
+    let .Object { keys, values } = headers else { return false }
+    if keys.len() > 256 || keys.len() != values.len() { return false }
+    for i in 0..values.len() {
+        if !values.get(i).is_str() { return false }
+    }
+    true
+}
+
+priv fn body_error(body: std.json.Value) -> str {
+    if body.is_str() { return "" }
+    if mcode.j.text(body, "encoding") != "base64" { return BODY_ERROR }
+    let .Some(data) = body.get_view("data") else { return BODY_ERROR }
+    let .Some(text) = data.as_str_view() else { return BODY_ERROR }
+    if text.len() % 4 != 0 { return BASE64_ERROR }
+    let decoded = std.enc.base64_decode_vec(text, .Standard) ?? return BASE64_ERROR
+    if std.enc.base64_str(decoded, .Standard) != text { return BASE64_ERROR }
+    ""
+}
+
+priv fn frame_error(frame: std.json.Value) -> str {
+    if !frame.is_object() { return "DesktopService frame must be an object." }
+    let id = mcode.j.text(frame, "id")
+    let valid = !id.is_empty() && id.len() <= 4096
+    match mcode.j.text(frame, "type") {
+        "abort" => {
+            if !valid || (has(frame, "reason") && !mcode.j.get(frame, "reason").is_str()) {
+                return "Invalid DesktopService abort frame."
+            }
+        },
+        "stream-credit" => {
+            if !valid || !window(mcode.j.get(frame, "credits")) {
+                return "Invalid DesktopService stream-credit frame."
+            }
+        },
+        "request" => {
+            if frame.get_view("body") is .Some(body) {
+                let error = body_error(body)
+                if !error.is_empty() { return error }
+            }
+            let method = mcode.j.text(frame, "method")
+            let url = mcode.j.text(frame, "url")
+            if !valid || method.is_empty() || method.len() > 256 || url.is_empty() || url.len() > 16384 ||
+                !headers_valid(mcode.j.get(frame, "headers")) ||
+                (has(frame, "streamWindow") && !window(mcode.j.get(frame, "streamWindow"))) {
+                return REQUEST_ERROR
+            }
+        },
+        _ => return "DesktopService frame type must be request, stream-credit, or abort.",
+    }
+    ""
+}
+
+priv fn http_token(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alnum(c) { continue }
+        match c {
+            '!' | '#' | 36 | '%' | '&' | 39 | '*' | '+' | '-' | '.' | '^' | '_' | 96 | '|' | '~' => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn request_error(frame: std.json.Value, method: str) -> str {
+    let raw = mcode.j.text(frame, "method")
+    if !http_token(raw) { return "'$raw' is not a valid HTTP method." }
+    if method == "CONNECT" || method == "TRACE" || method == "TRACK" {
+        return "'$raw' HTTP method is unsupported."
+    }
+    if mcode.j.get(frame, "headers") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !http_token(keys.get(i)) { return "Headers.append: invalid header name." }
+            let value = mcode.j.strval(values.get(i))
+            // Do not reflect sensitive header values in diagnostics.
+            if value.contains("\n") || value.contains("\r") || value.contains("\x00") {
+                return "Headers.append: invalid header value."
+            }
+        }
+    }
+    if (method == "GET" || method == "HEAD") && has(frame, "body") {
+        return "Request with GET/HEAD method cannot have body."
+    }
+    ""
+}
+
+priv struct Target {
+    path: str
+    query: str
+}
+
+// Resolve only a logical route. Neither the authority nor any URL text is
+// used to open a socket, resolve a hostname or choose a filesystem path.
+priv fn target(raw: str) -> Option<Target> {
+    let absolute = if raw.starts_with("/") { "http://local-runtime.transport$raw" } else { raw.clone() }
+    let url = std.url.parse_view(absolute) ?? return .None
+    if !url.userinfo.is_empty() || (url.scheme != "http" && url.scheme != "https" && url.scheme != "app") {
+        return .None
+    }
+    let path = ""
+    std.enc.push_percent_decode(mut path, url.path) catch { std.Malformed { .. } => return .None }
+    if path.contains("\x00") || path.contains("\\") || path.contains("/../") || path.ends_with("/..") {
+        return .None
+    }
+    if (try path.strip_prefix("/archon/api/v1/")) is .Ok(suffix) {
+        path = "/mavis/api/$suffix"
+    } else if !path.starts_with("/mavis/") && !path.starts_with("/minimax-desktop/api/") {
+        return .None
+    }
+    .Some(Target { path, query: (url.query ?? "").to_owned() })
+}
+
+priv struct Response {
+    status: u64 = 200
+    body: std.json.Value = .Null
+    trace: bool = false
+}
+
+priv fn notify(frame: std.json.Value) needs { std.sys.Stdio } fails { Issue } {
+    let params = mcode.j.fields([("frame", frame.clone())])
+    send(mcode.j.fields([("method", .Str(TRANSPORT)), ("params", params)]))?
+}
+
+priv fn stream_error(id: str, message: str) needs { std.sys.Stdio } fails { Issue } {
+    notify(mcode.j.fields([("type", .Str("stream-error")), ("id", .Str(id.clone())), ("seq", mcode.j.n(1)),
+        ("message", .Str(message.clone()))]))?
+}
+
+priv fn transmit(id: str, reply: Response, head: bool) needs { std.sys.Stdio, std.sys.Random } fails { Issue } {
+    let headers = std.json.object()
+    headers.push("content-type", .Str("application/json"))
+    if reply.trace {
+        if (try std.Uuid.v4()) is .Ok(uuid) { headers.push("trace-id", .Str(uuid.text())) }
+    }
+    let text = if head || reply.body.is_null() { "" } else { reply.body.encode() }
+    if text.len() > MESSAGE_LIMIT {
+        stream_error(id, "App-server response exceeds the 16 MiB limit.")?
+        return
+    }
+    notify(mcode.j.fields([("type", .Str("response-start")), ("id", .Str(id.clone())),
+        ("seq", mcode.j.n(0)), ("status", mcode.j.n(reply.status)), ("headers", headers.finish())]))?
+    // Binary wire chunks can end within a UTF-8 scalar. The receiver decodes
+    // and concatenates the bytes before it parses the entire response.
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let seq: u64 = 1
+    while at < bytes.len() {
+        let end = std.num.min(bytes.len(), at + 65536)
+        let data = std.enc.base64_str(bytes.view_of()[at..end], .Standard)
+        let payload = mcode.j.fields([("encoding", .Str("base64")), ("data", .Str(data))])
+        notify(mcode.j.fields([("type", .Str("stream-chunk")), ("id", .Str(id.clone())),
+            ("seq", mcode.j.n(seq)), ("payload", payload)]))?
+        at = end
+        seq += 1
+    }
+    notify(mcode.j.fields([("type", .Str("stream-done")), ("id", .Str(id.clone())), ("seq", mcode.j.n(seq))]))?
+}
+
+priv fn accepted(id: std.json.Value, request: str) needs { std.sys.Stdio } fails { Issue } {
+    if !id.is_null() {
+        result(id, mcode.j.fields([("accepted", .Bool(true)), ("requestId", .Str(request.clone()))]))?
+    }
+}
+
+priv fn transport(opts: std.json.Value, id: std.json.Value, params: std.json.Value)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Issue } {
+    let frame = mcode.j.get(params, "frame")
+    let issue = frame_error(frame)
+    if !issue.is_empty() {
+        if !id.is_null() { fault(id, -32602, issue)? }
+        return
+    }
+    let request = mcode.j.text(frame, "id")
+    // Only finite responses. As in the host, credit and abort for an ID
+    // with no open stream have no effect and are safe to repeat.
+    if mcode.j.text(frame, "type") != "request" {
+        accepted(id, request)?
+        return
+    }
+    let .Some(url) = target(mcode.j.text(frame, "url")) else {
+        transmit(request, Response { status: 404 }, false)?
+        accepted(id, request)?
+        return
+    }
+    let method = std.text.ascii_upper_str(mcode.j.text(frame, "method"))
+    let error = request_error(frame, method)
+    if !error.is_empty() {
+        stream_error(request, error)?
+        accepted(id, request)?
+        return
+    }
+    accepted(id, request)?
+    transmit(request, route(opts, url, method), method == "HEAD")?
+}

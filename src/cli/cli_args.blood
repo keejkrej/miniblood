@@ -1,0 +1,354 @@
+namespace mcode.cli
+
+priv struct Invalid {
+    message: str
+    exit: u8 = 2
+}
+
+pub struct Args {
+    action: str = "interactive"
+    options: Map<str, str> = Map.new()
+    inherited: Map<str, str> = Map.new()
+    files: Vec<str> = []
+    plugins: Vec<str> = []
+    positionals: Vec<str> = []
+    forwarded: Vec<str> = []
+}
+
+pub fn Args.has(args: Args, key: str) -> bool {
+    args.options.contains(key)
+}
+
+pub fn Args.value(args: Args, key: str) -> str {
+    args.options.get(key) ?? ""
+}
+
+pub fn Args.option(args: Args, key: str, fallback: str) -> str {
+    args.options.get(key) ?? fallback
+}
+
+pub fn Args.first(args: Args) -> str {
+    args.positionals.get(0) ?? ""
+}
+
+pub fn Args.interactive(args: Args) -> bool {
+    args.action == "interactive" || args.action == "init"
+}
+
+priv fn flag_name(s: str) -> str {
+    match s {
+        "-c" => "continue",
+        "-o" => "output-last-message",
+        "-m" => "model",
+        "-h" => "help",
+        "-V" | "-v" => "version",
+        _ => std.text.strip_prefix(s, "--") ?? s.clone(),
+    }
+}
+
+priv fn switch_flag(key: str) -> bool {
+    match key {
+        "help" | "version" | "continue" | "ptc" | "no-ptc" | "plan" | "bunny" => true,
+        _ => false,
+    }
+}
+
+priv fn value_flag(key: str) -> bool {
+    match key {
+        "plugin" | "input" | "input-format" | "cwd" | "file" | "model" | "effort" | "advisor" |
+        "mode" | "prompt-mode" | "session" | "resume" | "config" | "permission" |
+        "timeout" | "max-steps" | "diagnostics-dir" | "output-format" | "output-schema" | "output-last-message" |
+        "system-prompt" | "append-system-prompt" | "system-prompt-file" |
+        "append-system-prompt-file" | "profile" | "tui-mode" | "sandbox" => true,
+        _ => false,
+    }
+}
+
+priv fn delegated(action: str) -> bool {
+    action == "ppt" || action == "app" || action == "app-server" ||
+        action == "provider" || action == "mcp" || action == "plugin" || action == "session"
+}
+
+priv fn set_action(mut args: Args, name: str) {
+    // A subcommand's system prompt takes precedence over an inherited one.
+    for slot in ["system-prompt", "append-system-prompt"] {
+        for key in [slot.clone(), "$slot-file"] {
+            if args.options.remove(key) is .Some(value) {
+                args.inherited.insert(key.clone(), value.clone())
+            }
+        }
+    }
+    args.action = name.clone()
+}
+
+priv fn word(mut args: Args, token: str) fails { Invalid } {
+    if args.positionals.is_empty() {
+        if args.action == "interactive" {
+            match token {
+                "app" | "app-server" | "ppt" | "exec" | "provider" | "mcp" | "plugin" |
+                "session" | "acp" | "init" => {
+                    set_action(mut args, token)
+                    return
+                },
+                "help" => {
+                    args.options.insert("help", "")
+                    return
+                },
+                "git" | "changes" | "projects" | "login" | "logout" | "update" |
+                "telemetry" => {
+                    fail Invalid { message: "Unsupported command '$token'. See mcode --help." }
+                },
+                _ => {},
+            }
+        } else if args.action == "exec" && token == "review" {
+            set_action(mut args, "review")
+            return
+        }
+    }
+    args.positionals.push(token.clone())
+}
+
+// The SDK passes --name=value for values starting with a dash. Do not feed
+// prompt text back through an option parser, even when it came after "--".
+priv fn parse(argv: Vec<str>) -> Args fails { Invalid } {
+    let args = Args {}
+    let literal = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let token = argv[i].clone()
+        i += 1
+        let split = token.find("=") ?? token.len()
+        let key = flag_name(token[0..split].clone())
+        if delegated(args.action) && (literal || !token.starts_with("--") ||
+            (key != "profile" && key != "cwd" && key != "config")) {
+            if token == "--" { literal = true }
+            args.forwarded.push(token.clone())
+            continue
+        }
+        if literal {
+            args.positionals.push(token.clone())
+            continue
+        }
+        if token == "--" {
+            literal = true
+            continue
+        }
+        if !token.starts_with("-") || token == "-" {
+            word(mut args, token)?
+            continue
+        }
+        if switch_flag(key) {
+            if split != token.len() {
+                fail Invalid { message: "--$key does not accept a value." }
+            }
+            args.options.insert(key.clone(), "")
+            continue
+        }
+        if !value_flag(key) {
+            fail Invalid { message: "error: unknown option '${token[0..split]}'\n\n${help(args.action)}", exit: 1 }
+        }
+        let value = ""
+        if split < token.len() {
+            value = token[split + 1..token.len()].clone()
+        } else if key == "session" && args.interactive() &&
+            (i >= argv.len() || argv[i].starts_with("-")) {
+            args.options.insert("picker", "")
+            continue
+        } else {
+            if i >= argv.len() || argv[i].starts_with("--") {
+                fail Invalid { message: "--$key requires a value." }
+            }
+            value = argv[i].clone()
+            i += 1
+        }
+        if key == "file" {
+            args.files.push(value.clone())
+        } else if key == "plugin" {
+            args.plugins.push(value.clone())
+        } else {
+            args.options.insert(key.clone(), value.clone())
+        }
+    }
+    for slot in ["system-prompt", "append-system-prompt"] {
+        if !args.has(slot) && !args.has("$slot-file") {
+            for key in [slot.clone(), "$slot-file"] {
+                if args.inherited.lookup(key) is .Some(v) {
+                    args.options.insert(key.clone(), v.clone())
+                }
+            }
+        }
+    }
+    if !args.has("help") && !args.has("version") { validate(args)? }
+    args
+}
+
+priv fn validate_choice(args: Args, key: str, allowed: Vec<str>) fails { Invalid } {
+    if args.has(key) && !allowed.contains(args.value(key)) {
+        let options = std.text.join(allowed, ", ")
+        fail Invalid { message: "--$key must be one of: $options." }
+    }
+}
+
+priv fn validate(args: Args) fails { Invalid } {
+    if args.positionals.len() > 1 || (!args.positionals.is_empty() &&
+        (args.action == "review" || args.action == "acp")) {
+        fail Invalid { message: "Too many arguments for mcode ${args.action}." }
+    }
+    // Provider mutations always target the active private profile. Reject file
+    // overrides before resolving (and potentially following) a config symlink.
+    if args.action == "provider" && args.has("config") {
+        let action = args.forwarded.get(0) ?? "list"
+        match action {
+            "list" | "test" | "discover" | "help" | "--help" | "-h" => {},
+            _ => fail Invalid { message: "Provider changes cannot use --config. Select the destination with --profile." },
+        }
+    }
+    if args.has("input") && args.value("input") != "-" {
+        fail Invalid { message: "--input currently accepts only \"-\"." }
+    }
+    if !args.positionals.is_empty() && args.has("input") {
+        fail Invalid { message: "The prompt argument and --input cannot be combined." }
+    }
+    if args.has("ptc") && args.has("no-ptc") {
+        fail Invalid { message: "--ptc and --no-ptc cannot be used together." }
+    }
+    if args.has("ptc") && (args.action == "acp" || args.action == "review" || delegated(args.action) ||
+        args.has("plan") || args.value("mode") == "lightweight") {
+        fail Invalid { message: "--ptc requires a standard prompt outside plan mode, review or ACP." }
+    }
+    if args.has("advisor") {
+        let advisor = args.value("advisor").trim()
+        if std.text.ascii_lower_str(advisor) != "off" {
+            let at = advisor.find("/") ?? 0
+            if at == 0 || at + 1 == advisor.len() {
+                fail Invalid { message: "--advisor must use provider/model or off." }
+            }
+            if advisor.contains("#") {
+                fail Invalid { message: "--advisor does not take a #variant; use provider/model or off." }
+            }
+        }
+    }
+    if args.has("bunny") && args.action != "interactive" {
+        fail Invalid { message: "--bunny requires the interactive terminal." }
+    }
+    if args.has("tui-mode") && !args.interactive() {
+        fail Invalid { message: "--tui-mode requires the interactive terminal." }
+    }
+    validate_choice(args, "tui-mode", ["regular", "fullscreen"])?
+    validate_choice(args, "sandbox", ["read-only", "workspace-write", "off"])?
+    if args.has("mode") && args.value("mode") != "standard" && args.value("mode") != "lightweight" {
+        let mode = args.value("mode")
+        fail Invalid { message: "error: option '--mode <mode>' argument '$mode' is invalid. mode must be standard or lightweight\n\n${help(args.action)}", exit: 1 }
+    }
+    validate_choice(args, "prompt-mode", ["tui", "coding", "work"])?
+    if args.value("permission") != "read" {
+        validate_choice(args, "permission", ["ask", "smart", "full", "off"])?
+    }
+    validate_choice(args, "input-format", ["text", "json"])?
+    validate_choice(args, "output-format", ["text", "json", "stream-json"])?
+    if args.value("permission") == "ask" && !args.interactive() && args.action != "acp" {
+        fail Invalid { message: "--permission ask requires an interactive host. Use the TUI or ACP, or choose smart, full, or off." }
+    }
+    if args.has("session") && args.has("continue") {
+        fail Invalid { message: "--session and --continue are mutually exclusive." }
+    }
+    if (args.has("session") && args.has("resume")) ||
+        ((args.has("session") || args.has("resume") || args.has("picker")) && args.has("continue")) {
+        fail Invalid { message: "--session, --continue, and --resume are mutually exclusive." }
+    }
+    if args.has("picker") && args.has("advisor") {
+        fail Invalid { message: "--advisor requires a Session id with --session. Use --session <id> or --continue." }
+    }
+    if args.has("picker") && (args.has("model") || args.has("resume") || args.has("session") || !args.positionals.is_empty()) {
+        fail Invalid { message: "Use --session <id> or --continue to run a task or override the model." }
+    }
+    if args.value("mode") == "lightweight" &&
+        (args.has("session") || args.has("resume") || args.has("picker") || args.has("continue")) {
+        fail Invalid { message: "--mode lightweight requires a new Session." }
+    }
+    for key in ["profile", "model", "effort", "session", "resume", "system-prompt",
+        "system-prompt-file", "append-system-prompt", "append-system-prompt-file"] {
+        if args.has(key) && args.value(key).trim().is_empty() {
+            if key.ends_with("-file") { fail Invalid { message: "--$key requires a path." } }
+            fail Invalid { message: "--$key cannot be empty." }
+        }
+    }
+    if args.has("model") {
+        let model = args.value("model").trim()
+        let slash = model.find("/") ?? 0
+        if slash == 0 || slash + 1 == model.len() || model.ends_with("#") {
+            fail Invalid { message: "--model must use provider/model or provider/model#variant." }
+        }
+    }
+    for key in ["system-prompt", "append-system-prompt"] {
+        if args.has(key) && args.has("$key-file") {
+            fail Invalid { message: "--$key and --$key-file cannot be combined." }
+        }
+    }
+    if args.action != "exec" {
+        for key in ["input", "input-format", "output-schema", "prompt-mode", "diagnostics-dir"] {
+            if args.has(key) {
+                fail Invalid { message: "--$key is supported by mcode exec only." }
+            }
+        }
+        if !args.files.is_empty() && (args.action != "interactive" || args.has("picker")) {
+            fail Invalid { message: "--file requires an interactive prompt or mcode exec." }
+        }
+    }
+    if args.action != "exec" && args.action != "review" &&
+        (args.has("output-format") || args.has("output-last-message")) {
+        fail Invalid { message: "Output options require mcode exec or mcode exec review." }
+    }
+    if args.action == "review" || args.action == "acp" || delegated(args.action) {
+        for key in ["mode", "session", "resume", "picker", "continue"] {
+            if args.has(key) {
+                fail Invalid { message: "--$key cannot be combined with mcode ${args.action}." }
+            }
+        }
+    }
+    if args.files.len() > 20 {
+        fail Invalid { message: "You can attach up to 20 files." }
+    }
+}
+
+priv const MAX_SAFE_INTEGER: u64 = 9007199254740991
+
+priv fn positive(value: str, key: str) -> u64 fails { Invalid } {
+    let text = value.trim()
+    if text.is_empty() {
+        fail Invalid { message: "--$key must be a positive integer." }
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            fail Invalid { message: "--$key must be a positive integer." }
+        }
+    }
+    let count = std.num.parse_u64(text) ?? 0
+    if count == 0 || count > MAX_SAFE_INTEGER {
+        fail Invalid { message: "--$key must be a positive safe integer." }
+    }
+    count
+}
+
+priv fn duration(value: str) -> u64 fails { Invalid } {
+    let s = std.text.ascii_lower_str(value.trim())
+    let digits: u64 = 0
+    while digits < s.len() && std.text.is_ascii_digit(s.byte(digits)) {
+        digits += 1
+    }
+    let factor: u64 = match s[digits..s.len()] {
+        "" | "ms" => 1,
+        "s" => 1000,
+        "m" => 60000,
+        "h" => 3600000,
+        _ => 0,
+    }
+    if digits == 0 || factor == 0 {
+        fail Invalid { message: "--timeout must be a positive duration such as 500ms, 30s, or 2m." }
+    }
+    let amount = std.num.parse_u64(s[0..digits]) ?? 0
+    if amount == 0 || amount > MAX_SAFE_INTEGER / factor {
+        fail Invalid { message: "--timeout must resolve to a positive safe integer in milliseconds." }
+    }
+    amount * factor
+}

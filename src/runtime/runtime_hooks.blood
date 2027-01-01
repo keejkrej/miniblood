@@ -1,0 +1,111 @@
+namespace mcode.runtime
+
+// Hook registrations are profile-private and live for one turn only. Never
+// pass a provider configuration, a raw option map or the catalog to a handler.
+priv struct Hooks {
+    catalog: std.json.Value = .Null
+    common: std.json.Value = .Null
+    show_notices: bool = false
+    started: bool = false
+    resumed: bool = false
+    stop_active: bool = false
+}
+
+priv fn workspace_id(root: str) -> str needs { std.sys.Fs } {
+    let dir = std.sys.Fs.stat(root) ?? return ""
+    if !(dir.kind is .Dir) { return "" }
+    "${dir.dev}:${dir.inode}:${dir.inode_hi}"
+}
+
+priv fn load_hooks(opts: std.json.Value, config: std.json.Value, events: Timeline, session: std.json.Value) -> Hooks
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if !delegate_enabled(opts) { return Hooks {} }
+    let catalog = mcode.hooks.load(opts)
+    if catalog.is_null() { return Hooks {} }
+    let first = mcode.j.get(opts, "firstTurn").as_bool() ?? (!events.interactive || mcode.j.get(session, "messages").len() == 0)
+    Hooks {
+        catalog,
+        common: mcode.j.fields([
+            ("session_id", .Str(events.session.clone())), ("turn_id", .Str(events.turn.clone())),
+            ("prompt_id", .Str(events.turn.clone())), ("model", mcode.j.get(config, "model")),
+            ("permission_mode", mcode.j.get(opts, "permission")), ("effort", mcode.j.get(config, "effort")),
+        ]),
+        show_notices: events.interactive,
+        started: first,
+        resumed: mcode.j.flag(session, "resumed") || mcode.j.flag(opts, "resumed"),
+    }
+}
+
+priv fn notify_hook(hooks: Hooks, event: str, move payload: std.json.ObjectBuilder, budget: Budget) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if hooks.catalog.is_null() || std.tasks.scope_cancelled() || expired(budget) { return .Null }
+    if hooks.common is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) { payload.push(keys.get(i), values.get(i)) }
+    }
+    if budget.timeout != 0 { payload.push("remainingMs", mcode.j.n(remaining(budget))) }
+    let decision = mcode.hooks.dispatch(hooks.catalog, event, payload.finish())
+    if hooks.show_notices {
+        let notice = mcode.j.text(decision, "systemMessage")
+        if !notice.is_empty() { std.sys.Stdio.eprintln("Hook · $event\n$notice") }
+    }
+    decision
+}
+
+priv fn prompt_hooks(hooks: Hooks, prompt: str, budget: Budget) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if hooks.catalog.is_null() { return .Null }
+    let context = ""
+    if hooks.started {
+        let start = std.json.object()
+        start.push("source", .Str(if hooks.resumed { "resume" } else { "startup" }))
+        let notice = notify_hook(hooks, "SessionStart", move start, budget)
+        context = mcode.j.text(notice, "additionalContext")
+    }
+    let user = std.json.object()
+    user.push("prompt", .Str(prompt.clone()))
+    let decision = notify_hook(hooks, "UserPromptSubmit", move user, budget)
+    if context.is_empty() || mcode.j.flag(decision, "blocked") { return decision }
+    let extra = mcode.j.text(decision, "additionalContext")
+    mcode.j.put(decision, "additionalContext", .Str("$context\n$extra"))
+}
+
+priv fn tool_hook(turn: Turn, event: str, id: str, name: str, args: std.json.Value, result: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if turn.hooks.catalog.is_null() { return .Null }
+    // Pre- and post-tool matching must see the concrete MCP route and the
+    // decoded arguments used by execution, even under progressive disclosure.
+    let target = if name == "mcp_invoke" && turn.tools.external_names.contains(name) {
+        mcode.mcp.unwrap(turn.tools.catalog, name, args)
+    } else { std.json.Value.Null }
+    let canonical = mcode.tools.canonical(name)
+    if canonical.is_empty() { canonical = name.clone() }
+    let payload = std.json.object()
+    payload.push("tool_use_id", .Str(id.clone()))
+    payload.push("tool_name", target.get("name") ?? .Str(canonical))
+    payload.push("tool_input", target.get("args") ?? args.clone())
+    if !result.is_null() {
+        payload.push("tool_response", mcode.j.fields([
+            ("content", mcode.j.get(result, "content")), ("isError", mcode.j.get(result, "isError")),
+        ]))
+    }
+    notify_hook(turn.hooks, event, move payload, turn.budget)
+}
+
+priv fn include_feedback(content: str, before: std.json.Value, after: std.json.Value) -> str {
+    let output = content.clone()
+    for notice in [before.clone(), after.clone()] {
+        let guidance = mcode.j.text(notice, "additionalContext")
+        if !guidance.is_empty() { output.push("\n\n[Hook feedback]\n$guidance") }
+    }
+    output
+}
+
+priv fn stop_hook(turn: Turn, text: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if turn.hooks.catalog.is_null() { return "" }
+    let payload = std.json.object()
+    payload.push("stop_hook_active", .Bool(turn.hooks.stop_active))
+    payload.push("last_assistant_message", .Str(text.clone()))
+    let decision = notify_hook(turn.hooks, "Stop", move payload, turn.budget)
+    if turn.hooks.stop_active { "" } else { mcode.j.text(decision, "additionalContext") }
+}

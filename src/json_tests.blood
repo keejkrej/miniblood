@@ -1,0 +1,31 @@
+namespace mcode
+
+test "JSON helpers read typed values and reject mismatches" {
+    let v = j.parse(r#"{"name":"ok","enabled":true,"count":42,"other":"42"}"#)
+    assert j.text(v, "name") == "ok"
+    assert j.flag(v, "enabled")
+    assert !j.flag(v, "count")
+    assert j.num(v, "count") == 42
+    assert j.num(v, "other") == 0
+    assert j.get(v, "missing") == .Null
+    assert j.text(v, "count") == ""
+    assert j.parse("not json") == .Null
+}
+
+test "JSON lists and ordered object updates round trip" {
+    let orig = j.parse(r#"{"a":0,"b":true,"a":2}"#)
+    let next = j.put(orig, "a", j.n(3))
+    assert std.json.encode(next) == r#"{"a":3,"b":true}"#
+    assert j.num(orig, "a") == 2
+    let list = j.arr([j.n(42), next])
+    let output = j.put(j.obj(), "data", list)
+    let values = j.list(j.get(output, "data"))
+    assert values.len() == 2
+    assert j.num(values[1], "a") == 3
+    assert j.arr(j.list(list)) == list
+}
+
+test "JSON fields preserve order and types" {
+    let v = j.fields([("kind", .Str("example")), ("items", j.arr([]))])
+    assert std.json.encode(v) == r#"{"kind":"example","items":[]}"#
+}

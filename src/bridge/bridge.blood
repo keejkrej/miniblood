@@ -1,0 +1,136 @@
+namespace mcode.bridge
+
+priv struct Issue {
+    message: str
+}
+
+priv fn problem(message: str) -> Issue {
+    Issue { message: message.clone() }
+}
+
+priv fn output(text: str) needs { std.sys.Stdio } fails { Issue } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => fail problem("Failed to write stdout.") }
+}
+
+// Errors can contain a peer-supplied diagnostic. Keep terminal controls out of stderr.
+priv fn terminal(text: str) -> str {
+    let line = ""
+    for c in text.chars() {
+        if line.len() >= 4096 { break }
+        if c >= 32 && (c < 127 || c > 159) { std.text.push_char(mut line, c) }
+    }
+    line
+}
+
+priv const PPT_HELP: str = "Usage: mcode ppt [options] [command]\n\nCommands:\n  preview [options]  Send a request to the current Desktop task\n\nOptions:\n  -h, --help         Show this help"
+priv const PREVIEW_HELP: str = "Usage: mcode ppt preview [options]\n\nOptions:\n  --connection <path>  Current task's connection file\n  --request <json>     Versioned request, @file or - for stdin\n  --input <json>       Alias for --request\n  -h, --help           Show this help"
+priv const APP_HELP: str = "Usage: mcode app [options] [path]\n\nOpen a workspace in Desktop (unavailable on Linux).\n\nOptions:\n  -h, --help  Show this help"
+priv const SERVER_HELP: str = "Usage: mcode app-server [options] [command]\n\nRead-only local DesktopService over newline-delimited JSON.\n\nOptions:\n  --stdio             Read stdin and write stdout (default)\n  --listen <uri>      Only stdio:// is supported\n  --workspace <path>  Select a local workspace\n  --data-dir <path>   Select a local profile directory\n  --foreground        Run in this process (default)\n  -h, --help          Show this help"
+
+priv fn usage(name: str, args: Vec<str>) -> str {
+    match name {
+        "app" => APP_HELP,
+        "app-server" => SERVER_HELP,
+        _ => if args.contains("preview") { PREVIEW_HELP } else { PPT_HELP },
+    }
+}
+
+// Parse forwarded flags without interpreting JSON text, '-' or paths as options.
+priv fn options(args: Vec<str>, server: bool) -> Map<str, str> fails { Issue } {
+    let fields: Map<str, str> = Map.new()
+    let index: u64 = 0
+    if !server {
+        if args.is_empty() { fail problem(PPT_HELP) }
+        if args[0] != "preview" { fail problem("error: unknown command '${args[0]}'") }
+        index = 1
+    }
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if server && (arg == "--stdio" || arg == "--foreground") { continue }
+        let split = arg.find("=") ?? arg.len()
+        let key = arg[0..split].clone()
+        let known = if server {
+            key == "--listen" || key == "--workspace" || key == "--data-dir"
+        } else {
+            key == "--connection" || key == "--request" || key == "--input"
+        }
+        if !known {
+            if server && (key == "daemon" || key == "proxy") {
+                fail problem("mcode app-server supports foreground stdio only.")
+            }
+            fail problem("error: unknown option '$key'")
+        }
+        let value = if split < arg.len() {
+            arg[split + 1..arg.len()].clone()
+        } else {
+            if index >= args.len() { fail problem("error: option '$key' argument missing") }
+            index += 1
+            args[index - 1].clone()
+        }
+        if fields.contains(key) { fail problem("Option $key was specified twice.") }
+        fields.insert(key.clone(), value.clone())
+    }
+    fields
+}
+
+priv fn startup(opts: std.json.Value, flags: Map<str, str>) -> std.json.Value
+    needs { std.sys.Fs } fails { Issue } {
+    if (flags.get("--listen") ?? "stdio://") != "stdio://" {
+        fail problem("mcode app-server supports foreground stdio only.")
+    }
+    let settings = opts.clone()
+    // Paths can be selected by the operator at startup, never by a transport frame.
+    for pair in [("--workspace", "cwd"), ("--data-dir", "dataDir")] {
+        let .Some(raw) = flags.lookup(pair.0) else { continue }
+        if raw.trim().is_empty() { fail problem("${pair.0} requires a directory.") }
+        let path = std.sys.Fs.resolve(raw) catch {
+            std.sys.IoError { .. } => fail problem("Cannot resolve ${pair.0}."),
+        }
+        let stat = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { .. } => fail problem("Cannot access ${pair.0}."),
+        }
+        if !(stat.kind is .Dir) { fail problem("${pair.0} requires a directory.") }
+        settings = mcode.j.put(settings, pair.1, .Str(path))
+    }
+    settings
+}
+
+priv fn dispatch(name: str, opts: std.json.Value, args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc }
+    fails { Issue } {
+    if args.contains("--help") || args.contains("-h") || (args.get(0) ?? "") == "help" {
+        output(usage(name, args))?
+        return
+    }
+    if name == "ppt" {
+        preview(options(args, false)?)?
+    } else if name == "app-server" {
+        serve(startup(opts, options(args, true)?)?)?
+    } else {
+        fail problem("Desktop launch is unavailable in this build.")
+    }
+}
+
+pub fn command(name: str, opts: std.json.Value, args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc } {
+    if name == "app" && !args.contains("--help") && !args.contains("-h") {
+        if std.os.target() is .Linux {
+            std.sys.Stdio.eprintln("MiniMax Code Desktop is available on macOS and Windows only; linux is not supported.")
+        } else {
+            std.sys.Stdio.eprintln("Desktop launch is unavailable in this build.")
+        }
+        return 3
+    }
+    dispatch(name, opts, args) catch {
+        Issue { message } => {
+            if message == PPT_HELP || message.ends_with(PREVIEW_HELP) {
+                std.sys.Stdio.eprintln(message)
+            } else {
+                std.sys.Stdio.eprintln(terminal(message))
+            }
+            return 1
+        },
+    }
+    0
+}
