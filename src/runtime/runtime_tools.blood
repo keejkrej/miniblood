@@ -60,6 +60,7 @@ priv struct Toolbox {
     advisor: std.json.Value = .Null
     web_names: Vec<str> = []
     external_names: Vec<str> = []
+    managed: ManagedTools = ManagedTools {}
     catalog: std.json.Value = .Null
     state: mcode.tools.State = mcode.tools.State {}
 }
@@ -253,6 +254,11 @@ priv fn dispatch(mut tools: Toolbox, id: str, name: str, args: std.json.Value, o
     if !args.is_object() { return rejected("Tool arguments must be a JSON object.") }
     if std.tasks.scope_cancelled() { return rejected("Turn cancelled before this tool could run.") }
     if expired(budget) { return rejected("Turn timed out before this tool could run.") }
+    if tools.managed.names.contains(name) {
+        let refusal = authorize(tools.access, "shell", id, name, args, opts, budget, approve)
+        if !refusal.is_null() { return refusal }
+        return managed_call(tools.managed, tools.root, owner, name, args, budget)
+    }
     if tools.background && tools.job_controls.contains(name) {
         return mcode.jobs.control(jobs, owner, name, args, remaining(budget))
     }

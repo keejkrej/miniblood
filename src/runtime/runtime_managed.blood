@@ -1,0 +1,85 @@
+namespace mcode.runtime
+
+// Catalog and worker are installed together by the host. A workspace
+// provider file cannot select a worker or change its account region.
+priv struct ManagedTools {
+    worker: str = ""
+    region_name: str = ""
+    identity: str = ""
+    names: Vec<str> = []
+}
+
+priv fn managed_name(name: str) -> bool {
+    match name {
+        "images_understand" | "image_synthesize" | "images_search_and_download" | "image_reverse_search" |
+        "submit_video_generation" | "query_video_generation" | "gen_videos" | "batch_text_to_video" |
+        "batch_image_to_video" | "videos_understand" | "get_voice_list" | "batch_text_to_audio" |
+        "batch_text_to_music" | "synthesize_speech" | "batch_synthesize_speech" | "audios_understand" |
+        "transcribe_audio" | "space_list" | "space_stat" | "space_search" | "space_download" |
+        "space_download_url" | "space_upload" | "space_mkdir" | "space_move" | "space_rename" |
+        "space_delete" | "space_favorite" | "space_quota" => true,
+        _ => false,
+    }
+}
+
+priv fn register_managed(mut tools: Toolbox, config: std.json.Value) needs { std.sys.Env, std.sys.Fs } {
+    if !permits(tools.access, "shell") { return }
+    let worker = std.sys.Env.var("MINIBLOOD_MANAGED_TOOLS") ?? return
+    if !worker.starts_with("/") { return }
+    let base = mcode.j.text(config, "baseURL")
+    let region_name = if base == mcode.providers.managed_base("cn") { "cn" }
+        else if base == mcode.providers.managed_base("en") { "en" } else { return }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$worker.json", 262144) ?? return
+    let definitions = mcode.j.list(mcode.j.parse(data.to_str() ?? ""))
+    let identity = workspace_id(tools.root)
+    if identity.is_empty() { return }
+    let catalog = ManagedTools { worker, region_name, identity }
+    for definition in definitions {
+        let function = mcode.j.get(definition, "function")
+        let name = mcode.j.text(function, "name")
+        if !managed_name(name) || catalog.names.contains(name) || !mcode.j.get(function, "parameters").is_object() { return }
+        catalog.names.push(name)
+    }
+    for definition in definitions { tools.definitions.push(definition.clone()) }
+    tools.managed = move catalog
+}
+
+priv fn managed_call(catalog: ManagedTools, root: str, owner: str, name: str, args: std.json.Value, budget: Budget)
+    -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if workspace_id(root) != catalog.identity { return rejected("Managed tool workspace changed.") }
+    let input = mcode.j.fields([("session", .Str(owner.clone())), ("name", .Str(name.clone())), ("args", args.clone())]).encode()
+    if input.len() > 1048576 { return rejected("Managed tool arguments exceed 1 MiB.") }
+    let cmd = std.sys.command(catalog.worker)
+    cmd.cwd = root.clone()
+    cmd.args = [catalog.region_name.clone()]
+    let ms = if budget.timeout == 0 { 1800000 } else { std.num.min<u64>(remaining(budget), 1800000) }
+    cmd.timeout_ns = ms * 1000000
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) catch { _ => return rejected("Cannot start managed tools worker.") }
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(input) catch { _ => return rejected("Cannot send managed tool arguments.") }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    let timer = std.time.Timer.start()
+    loop {
+        if std.tasks.scope_cancelled() || timer.elapsed_ms() >= ms || expired(budget) {
+            return rejected("Managed tool interrupted. Check remote state before retrying.")
+        }
+        let count = child.read_stdout_within(mut bytes, 50000000) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { continue }
+                return rejected("Managed tool output unavailable.")
+            }
+        }
+        if count == 0 { break }
+        if bytes.len() > 1048576 { return rejected("Managed tool output exceeds 1 MiB.") }
+    }
+    let .Ok(.Some(.Code(0))) = try child.wait_within(1000000000) else { return rejected("Managed tool worker failed.") }
+    let reply = mcode.j.parse(bytes.to_str() ?? "")
+    if !mcode.j.get(reply, "content").is_str() || mcode.j.get(reply, "isError").as_bool().is_none() {
+        return rejected("Invalid managed tool response.")
+    }
+    reply
+}
